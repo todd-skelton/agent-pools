@@ -12,8 +12,24 @@ use std::collections::{HashMap, HashSet};
 
 const HOUR_MS: f64 = 3_600_000.0;
 const DAY_MS: f64 = 24.0 * HOUR_MS;
+
 /// Codex resets only: an account whose own refill is under a day away keeps its credit.
 pub const EARLY_MIN_REFILL_MS: f64 = DAY_MS;
+
+/// Only a listed, dated general reset can drive dispatch. Do not use a credit
+/// count, a model grant, or the forecast's extrapolated inventory here.
+pub(crate) fn live_reset_expiry(a: &Value) -> Option<f64> {
+    if a["provider"] != "codex" || a["creditsKnown"] != true || a["disabled"] == true || a["usageStale"] == true {
+        return None;
+    }
+    let first = a["credits"].as_array()?.first()?;
+    let expiry = js::expiry_ms(js::coalesce([first.get("expires_at"), first.get("expiresAt")]));
+    expiry.is_finite().then_some(expiry)
+}
+
+pub(crate) fn reset_dispatch_ready(a: &Value) -> bool {
+    a["status"] == "available" && a["routingStatus"] == "ready" && a["remaining"].as_f64().is_some_and(|r| r > 0.0)
+}
 
 /// One account as routing reads it, from a pool-state account (`/api/status` shape).
 #[derive(Clone, Debug)]
@@ -276,6 +292,16 @@ pub fn rank_accounts<'a>(
         })
     });
     out
+}
+
+/// Reset dispatch is only a preference for new work, never for redeeming.
+pub fn rank_new_sessions<'a>(accounts: &'a [Account], plan: Option<&HashMap<String, f64>>) -> Vec<&'a Account> {
+    let mut order = rank_accounts(accounts, plan);
+    if let Some(plan) = plan {
+        order.sort_by_key(|a| !(a.provider.as_deref() == Some("codex")
+            && a.status_is(&["available"]) && plan.contains_key(&a.id)));
+    }
+    order
 }
 
 /// `refillNeedMs(a, pool, demand, now, drainFirst)`: how long account `a` needs to use up a

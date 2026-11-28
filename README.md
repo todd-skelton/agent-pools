@@ -106,8 +106,22 @@ The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) b
 historical current-policy forecast. `/api/summary` includes the same block and the overview
 shows the schedule, account deadlines, recurring supply, finite-horizon supply including
 known banked benefits, extra useful work needed, and differences from the legacy baseline. The existing
-`pace`, `creditPlan`, provider state, balance, routing prices and redemption automation are
+`pace`, `creditPlan`, provider shortage state, routing prices and redemption automation are
 unchanged. Legacy `pace.maxUnits` is a burst reference, not an optimum.
+
+For Codex, `resetDispatch` separates what to do now from the shortage forecast. When a
+known reset is projected to lapse and the recommended schedule avoids a lapse on that
+holder by draining it now, prefer eligible queued work on the earliest-expiring ready
+holder. Check the positive schedule segment, real credit, available quota, and deadline on
+each forecast. In active mode the pool rechecks the credit and account before ranking new
+sessions. Existing dispatchers see a temporary Codex balance across their configured
+eligible rows, not a change to model admission. Shadow mode previews without acting.
+The ordinary balance resumes without carrying the override into its ramp history. If a
+fresh weekly reading confirms the holder reached the configured headroom and still lists
+that credit expiry, the existing before-lapse redemption policy may consider it; roster,
+runway, refusal, cooldown and automation checks remain in force.
+`until` is the end of this preference, not an instruction to redeem. Without a usable
+holder the API reports lapse risk only; no work is launched or counted by the forecast.
 
 Guidance uses a deterministic, bounded search over hourly simulations: account priorities,
 OpenAI redemption gates (resets restart the clock), Claude drain-first choices (refills keep

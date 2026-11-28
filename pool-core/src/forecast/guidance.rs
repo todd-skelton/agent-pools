@@ -425,6 +425,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
         let redemptions: Vec<f64> = recommended.run.result.redemptions.iter().filter(|r| r.id == a.id).map(|r| r.at).collect();
         let deadline = redemptions.first().copied();
         let gain = redemptions.len() as f64;
+        let lapses = |run: &Run| run.result.lapses.iter().filter(|e| e.id == a.id).count();
         let current_redemptions: Vec<f64> = current.run.result.redemptions.iter().filter(|r| r.id == a.id).map(|r| r.at).collect();
         let observed_redemptions: Vec<f64> = observed.run.result.redemptions.iter().filter(|r| r.id == a.id).map(|r| r.at).collect();
         let conflict = observed_redemptions != current_redemptions && observed.run.value() - current.run.value() > tolerance;
@@ -445,6 +446,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
         }).collect();
         json!({
             "accountId": a.id, "action": action, "deadline": deadline.map(js::iso),
+            "baselineLapses": lapses(&current.run), "recommendedLapses": lapses(&recommended.run),
             "legacyBaselineAction": if current_redemptions.is_empty() { "wait" } else { "redeem-when-pool-out" },
             "currentDemandAction": if !enabled { "automation-off" } else if observed_redemptions.is_empty() { "wait" } else { "redeem-when-out-by" },
             "currentDemandDeadline": observed_redemptions.first().copied().map(js::iso),
@@ -498,7 +500,7 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
         let enabled = automation && policy.is_none_or(|p| p.enabled);
         let runway = policy.and_then(|p| p.max_runway_percent).unwrap_or_else(|| default_max_runway_percent(provider));
         let key = js::digest(&json!([FORMAT, supply.iter().map(|a| json!([a.id, a.weight, a.used, a.reset_at, a.period_ms, a.first_use, a.floating, a.refill, a.unmodeled_credits, a.credits.iter().map(|c| if c.is_finite() { Some(*c) } else { None }).collect::<Vec<_>>(), a.stale, a.caps.iter().map(|c| json!([c.used, c.reset_at, c.period_ms, c.floating])).collect::<Vec<_>>()])).collect::<Vec<_>>(), accounts.iter().filter(|a| a["provider"] == *provider).map(|a| json!([a["id"], a["modelCreditCount"]])).collect::<Vec<_>>(), enabled, runway, f["demand"]["unitsPerHour"], (now / HOUR).floor(), f["pace"], config.to_value()]));
-        let key = js::digest(&json!([key, f["creditPlan"]]));
+        let key = js::digest(&json!([key, f["creditPlan"], "account-lapses/v1"]));
         let prev = previous.and_then(|d| d["providers"][provider]["guidance"].as_object());
         if let Some(prev) = prev {
             let at = js::date_parse_value(prev.get("computedAt"));

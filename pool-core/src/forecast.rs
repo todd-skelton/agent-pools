@@ -16,9 +16,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 pub mod guidance;
+mod dispatch;
 
-/// The live forecast adds advisory benefit scheduling without changing the
-/// historical policy forecast, its decision digest, or any routing input.
+/// Keep shortage projections separate from time-limited reset dispatch decisions.
 #[allow(clippy::too_many_arguments)]
 pub fn build_guided_forecast(
     accounts: &[Value], samples: &[Value], config: &ForecastConfig, now: f64,
@@ -26,6 +26,7 @@ pub fn build_guided_forecast(
 ) -> Value {
     let mut doc = build_forecast(accounts, samples, config, now, previous, policies, automation);
     guidance::enrich(&mut doc, accounts, samples, config, now, previous, policies, automation);
+    dispatch::apply(&mut doc, accounts, now);
     doc
 }
 
@@ -2434,7 +2435,8 @@ pub fn build_forecast(
         .iter()
         .map(|(p, f)| (p.clone(), f["state"].clone()))
         .collect();
-    let balance = next_balance(js::get(previous, "balance"), &states, config, now);
+    let prev_balance = js::get(previous, "balance");
+    let balance = next_balance(js::get(prev_balance, "withoutResetDispatch").or(prev_balance), &states, config, now);
     let model_window_states: Map<String, Value> = out
         .iter()
         .map(|(p, f)| {
@@ -2487,10 +2489,35 @@ pub fn lapsing_holders(forecast: Option<&Value>, provider: &str, now: f64) -> Op
     }
 }
 
+/// The redemption lifecycle still owns all gates. Only nominate a dispatch
+/// holder when a new quota reading confirms it has actually reached its limit.
+pub fn live_lapsing_holders(forecast: Option<&Value>, provider: &str, now: f64, accounts: &[Value], headroom: f64) -> Option<HashSet<String>> {
+    let mut holders = lapsing_holders(forecast, provider, now);
+    if provider != "codex" { return holders; }
+    if let Some(plan) = drain_first_of(forecast, provider, now) {
+        for a in accounts {
+            let Some(id) = a["id"].as_str() else { continue };
+            let Some(expiry) = plan.get(id) else { continue };
+            if crate::routing::live_reset_expiry(a) == Some(*expiry)
+                && crate::routing::account_out(&crate::routing::Account::from_value(a), "weekly", headroom) {
+                holders.get_or_insert_with(HashSet::new).insert(id.to_owned());
+            }
+        }
+    }
+    holders
+}
+
 /// `drainFirstOf(forecast, provider, now)`: account id to credit expiry (ms) for the plan's
 /// drain-first holders whose expiry is still ahead.
 pub fn drain_first_of(forecast: Option<&Value>, provider: &str, now: f64) -> Option<std::collections::HashMap<String, f64>> {
     let p = fresh_provider(forecast, provider, now)?;
+    if provider == "codex" {
+        let d = &p["resetDispatch"];
+        let expiry = js::date_parse_value(d.get("creditExpiresAt"));
+        if forecast?["mode"] != "active" || d["action"] != "route-eligible-work"
+            || !(js::date_parse_value(d.get("until")) > now && expiry > now) { return None; }
+        return Some([(d["accountId"].as_str()?.to_owned(), expiry)].into());
+    }
     let list = js::values(js::get(js::get(Some(p), "creditPlan"), "drainFirst").filter(|v| v.is_array()));
     let mut out = std::collections::HashMap::new();
     for d in list {

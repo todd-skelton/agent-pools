@@ -157,8 +157,8 @@ impl Publisher {
         }
     }
 
-    pub fn plan(&self, provider: &str, now: f64) -> Option<std::collections::HashSet<String>> {
-        forecast::lapsing_holders(self.inner.lock().unwrap().previous.as_ref(), provider, now)
+    pub fn plan(&self, provider: &str, now: f64, accounts: &[Value], headroom: f64) -> Option<std::collections::HashSet<String>> {
+        forecast::live_lapsing_holders(self.inner.lock().unwrap().previous.as_ref(), provider, now, accounts, headroom)
     }
 
     pub fn refill_demand(&self, provider: &str, now: f64) -> Option<Value> {

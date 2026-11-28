@@ -28,7 +28,7 @@ pub mod obj;
 use crate::js;
 use crate::providers::{self, PROVIDERS};
 use crate::resets::ResetPolicy;
-use crate::routing::{rank_accounts, Account, Policy};
+use crate::routing::{rank_new_sessions, Account, Policy};
 use crate::summary::current_account;
 use obj::{at, del, put, str_at};
 use serde_json::{json, Map, Value};
@@ -287,6 +287,12 @@ pub fn live_drain_first(plan: Option<&HashMap<String, f64>>, accounts: &[&Value]
         if js::truthy(at(a, "disabled")) || !js::truthy(at(a, "creditsKnown")) {
             continue;
         }
+        if a["provider"] == "codex" {
+            if crate::routing::reset_dispatch_ready(a) && crate::routing::live_reset_expiry(a) == Some(until) {
+                out.insert(id, until);
+            }
+            continue;
+        }
         let next = js::values(at(a, "credits")).into_iter().next().filter(|c| js::truthy(Some(c)));
         if let Some(next) = next {
             let exp = js::expiry_ms(js::coalesce([at(next, "expires_at"), at(next, "expiresAt")]));
@@ -424,7 +430,7 @@ impl Refresh {
                 .filter(|&i| str_at(&accounts[i], "provider") == Some(p.id) && !js::truthy(at(&accounts[i], "disabled")))
                 .collect();
             let routing: Vec<Account> = idx.iter().map(|&i| Account::from_value(&accounts[i])).collect();
-            let order: Vec<usize> = rank_accounts(&routing, boosts[p.id].as_ref())
+            let order: Vec<usize> = rank_new_sessions(&routing, boosts[p.id].as_ref())
                 .into_iter()
                 .map(|r| idx[routing.iter().position(|x| std::ptr::eq(x, r)).expect("ranked from this slice")])
                 .collect();
@@ -470,7 +476,8 @@ impl Refresh {
                     None => {}
                 }
             }
-            policies.push(CyclePolicy { reset, refill_demand, drain_first: boosts[p.id].clone() });
+            let drain_first = if reset.redemption == "refill" { boosts[p.id].clone() } else { None };
+            policies.push(CyclePolicy { reset, refill_demand, drain_first });
         }
         let policy_of = |id: &str| policies.iter().find(|p| p.reset.provider == id);
         for p in PROVIDERS.iter() {
