@@ -548,6 +548,9 @@ impl<'a> Ctx<'a> {
                 _ => Vec::new(),
             };
             let conserve_short = s_eq(get(f, "state"), "conserve") && truthy(get(pr, "firstOutageAt"));
+            if let Some((title, detail)) = self.reset_dispatch(&p) {
+                items.push(Item::new(Tone::Warn, Some(&p), title.into(), detail, vec![]));
+            }
             if conserve_short {
                 let bal = get(get(self.sv(), "capacity"), "balance");
                 let mut detail = format!("Demand is {}x weekly supply. ", num_v(get(pr, "demandToNaturalSupply"), 2));
@@ -614,7 +617,7 @@ impl<'a> Ctx<'a> {
                     if truthy(get(pr, "creditsModeled")) { format!(", after banked {t}s") } else { String::new() }
                 );
                 let why = format!(
-                    "The pool only routes among accounts of the provider a request names; it cannot move work between providers. The balance on /api/capacity is a signal the model-routing skill and dispatch-lane.ps1 read when they start new lanes. The pace plan is the same kind of signal: how fast to use {0} to get the most out of it. Running short loses nothing; quota is lost only when a window resets unused or a {t} lapses. Inside the pool, the only lever is more {0} supply.",
+                    "The pool routes among accounts of the requested provider. The balance on /api/capacity guides new eligible lanes. A future {0} shortage can coexist with a reason to use an expiring {t} today.",
                     self.pname(&p)
                 );
                 items.push(
@@ -892,7 +895,7 @@ impl<'a> Ctx<'a> {
         if let Some(g) = self.benefit_guidance(p) {
             if n(g.get("capacityGainUnits")) < 0.05 { return String::new(); }
             return format!(
-                "Recommended capacity gain: {} account-weeks by {}. This schedule delivers {} additional account-weeks of useful work, not a minimum workload claim. This is advisory; throughput feasibility is unverified and automation is unchanged. ",
+                "Recommended capacity gain: {} account-weeks by {}. This schedule models {} additional account-weeks of useful work, not a minimum workload claim. Throughput feasibility is unverified. ",
                 num(n(g.get("recommendedGainUnits")), 1), self.dt(g.get("until")), num(n(g.get("extraWorkNeededUnits")), 1)
             );
         }
@@ -1038,6 +1041,18 @@ impl<'a> Ctx<'a> {
             && at <= self.now && self.now - at < 15.0 * 60000.0 && expires > self.now).then_some(g)
     }
 
+    fn reset_dispatch(&self, p: &str) -> Option<(&'static str, String)> {
+        let d = self.f(p)?.get("resetDispatch")?;
+        self.benefit_guidance(p)?;
+        if d["action"] == "route-eligible-work" && js::date_parse_value(d.get("until")) > self.now {
+            let who = self.find_account(d.get("accountId")).map_or_else(|| text(d.get("accountId")), label);
+            Some((if d["mode"] == "shadow" { "Preview: route eligible Codex work" } else { "Route eligible Codex work" },
+                  format!("Favor {who} through {}. Its reset expires {}. Use queued work only; redemption still waits for the normal checks.", self.dt(d.get("until")), self.dt(d.get("creditExpiresAt")))))
+        } else {
+            Some(("Codex resets at risk", format!("{} projected to lapse at the current pace. No current reset dispatch preference; do not create work to consume them.", cat(d.get("baselineLapses")))))
+        }
+    }
+
     fn guidance_ladder(&self, p: &str, g: &Value) -> Ladder {
         let row = |label: &str, value: String, note: String, main: bool| LRow {
             label: label.into(), value, value_tone: None, note, main, assume: false, title: None,
@@ -1054,6 +1069,9 @@ impl<'a> Ctx<'a> {
             row("Additional work in schedule", aw(n(g.get("extraWorkNeededUnits"))), format!("by {}; not a minimum workload claim", self.dt(g.get("until"))), false),
         ];
         let steady = get(g.get("bestFound"), "steadyUnitsPerHour").and_then(Value::as_f64);
+        if let Some((title, detail)) = self.reset_dispatch(p) {
+            rows.insert(0, row("Dispatch now", title.into(), detail, true));
+        }
         rows.push(row("Tested steady alternative", steady.map_or_else(|| "Front-load work now".into(), wk), "lowest tested steady pace near the best-found result; may need different account priorities; feasibility unverified".into(), false));
         for segment in arr(get(best, "segments")) {
             let span = format!("{} to {}", self.dt(segment.get("from")), self.dt(segment.get("until")));
@@ -1075,7 +1093,7 @@ impl<'a> Ctx<'a> {
             rows.push(row(&who, format!("{}{deadline}", text(a.get("action")).replace('-', " ")), format!("extra-work schedule; at current demand: {}{}. {}; {plan}; advisory only", text(a.get("currentDemandAction")).replace('-', " "), if truthy(a.get("currentDemandDeadline")) { format!(" {}", self.dt(a.get("currentDemandDeadline"))) } else { String::new() }, if a["differsFromLegacyBaseline"] == true { "same-demand policy differs from legacy baseline" } else { "no material same-demand difference from legacy baseline" }), false));
         }
         let mut note = format!(
-            "Bounded search, {} evaluations. Known general credits only; no future grants. Rates are finite and modeled, not measured throughput. Delivered work, terminal quota and credits are separate; redeeming is not usage. Legacy burst reference: {} account-weeks, not an optimum. Baseline is bare simulate, not a replay of creditPlan, real-time redemption gates or future replanning. Routing and redemption automation are unchanged.",
+            "Bounded search, {} evaluations. Known general credits only; no future grants. Rates are finite and modeled, not measured throughput. Delivered work, terminal quota and credits are separate; redeeming is not usage. Legacy burst reference: {} account-weeks, not an optimum. Baseline is bare simulate, not a replay of creditPlan, real-time redemption gates or future replanning. Only a current reset dispatch action changes routing; redemption checks are unchanged.",
             cat(g.get("evaluations")), num(n(get(g.get("benchmark"), "legacyBurstUnits")), 1)
         );
         if g["budgetExhausted"] == true { note += " Search budget reached; a better schedule may exist."; }

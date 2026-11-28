@@ -84,16 +84,30 @@ fn inputs() -> (Vec<Value>, forecast::ForecastConfig, f64) {
 }
 
 #[test]
-fn guided_forecast_preserves_every_policy_field_and_is_deterministic() {
+fn guided_forecast_is_deterministic_and_preserves_the_underlying_shortage_forecast() {
     let (accounts, mut config, now) = inputs();
     config.min_observed_hours = 0.0;
     let old = forecast::build_forecast(&accounts, &[], &config, now, None, &[], true);
     let mut new = forecast::build_guided_forecast(&accounts, &[], &config, now, None, &[], true);
     let again = forecast::build_guided_forecast(&accounts, &[], &config, now, None, &[], true);
     assert_eq!(new, again);
+    // Only the effective dispatch balance can differ. Reconstruct its expected
+    // decision from the ordinary forecast and the published holder, including the digest.
+    if new["balance"]["reason"] == "expiring-codex-reset" {
+        let dispatch = &new["providers"]["codex"]["resetDispatch"];
+        let mut decision = old["decision"].clone();
+        decision["balance"]["toward"] = json!("codex");
+        decision["balance"]["steps"] = new["balance"]["steps"].clone();
+        decision["resetDispatch"] = json!({"accountId":dispatch["accountId"], "creditExpiresAt":dispatch["creditExpiresAt"]});
+        assert_eq!(new["decision"], decision);
+        assert_eq!(new["decisionDigest"], js::digest(&decision));
+        assert_eq!(new["balance"]["withoutResetDispatch"], old["balance"]);
+        for key in ["balance","decision","decisionDigest"] { new[key] = old[key].clone(); }
+    }
     let mut count = 0;
     for f in new["providers"].as_object_mut().unwrap().values_mut() {
         let g = f.as_object_mut().unwrap().remove("guidance").unwrap();
+        f.as_object_mut().unwrap().remove("resetDispatch");
         assert_eq!(g["optimal"], false);
         assert_eq!(g["feasibility"], "unverified");
         assert!(g["recommended"]["requiredPeakUnitsPerHour"].as_f64().unwrap() <= g["bestFound"]["requiredPeakUnitsPerHour"].as_f64().unwrap());
@@ -112,7 +126,7 @@ fn guided_forecast_preserves_every_policy_field_and_is_deterministic() {
         count += 1;
     }
     assert_eq!(count, 2);
-    assert_eq!(old, new, "guidance changes no existing field, including pace and decisionDigest");
+    assert_eq!(old, new, "ordinary forecast, shortage, pace and credit plan are preserved");
 }
 
 #[test]
@@ -212,6 +226,44 @@ fn unknown_and_stale_account_evidence_suppresses_guidance() {
     for a in &mut accounts { a["usageStale"] = json!(true); }
     let doc = forecast::build_guided_forecast(&accounts, &[], &config, now, None, &[], true);
     for f in doc["providers"].as_object().unwrap().values() { assert!(f.get("guidance").is_none()); }
+}
+
+#[test]
+fn expiring_resets_and_a_later_shortage_drive_different_decisions() {
+    let now = 500000.0 * HOUR;
+    let at = |hours: f64| now + hours * HOUR;
+    let mut accounts: Vec<Value> = [
+        ("a-pro.json", 1, 156, vec![78,342,662]),
+        ("b-pro.json", 7, 87, vec![52,79,342,662]),
+        ("c-pro.json", 48, 160, vec![343,662]),
+        ("d-prolite.json", 40, 42, vec![79,343,662]),
+    ].into_iter().map(|(id,used,renew,expiries)| json!({
+        "id":id,"provider":"codex","status":"available","routingStatus":"ready","creditsKnown":true,
+        "remaining":100-used,"credits":expiries.iter().map(|h| json!({"expiresAt":js::iso(at(*h as f64))})).collect::<Vec<_>>(),
+        "quotaWindows":[{"id":"codex:primary_window","common":true,"used":used,"durationSeconds":604800,"resetAt":at(renew as f64)}]
+    })).collect();
+    accounts.push(json!({"id":"other","provider":"claude","status":"available","quotaWindows":[
+        {"id":"limit:1","common":true,"scope":"All models","durationSeconds":604800,"used":10,"resetAt":at(55.0)}]}));
+    let samples: Vec<_> = (0..=110).map(|i| json!({"provider":"codex","accountId":"a-pro.json",
+        "window":"codex:primary_window","at":js::iso(at(i as f64-111.0)),"used":5*(1+i%19)})).collect();
+    let config = forecast::ForecastConfig { mode:"active".into(), min_observed_hours:0.0, ..Default::default() };
+    let doc = forecast::build_guided_forecast(&accounts, &samples, &config, now, None, &[], true);
+    let f = &doc["providers"]["codex"];
+    assert_eq!(f["state"], "conserve");
+    assert!(js::date_parse_value(f["projection"].get("firstOutageAt")) > now);
+    assert_eq!(f["resetDispatch"]["accountId"], "b-pro.json", "{}", f["guidance"]["accounts"]);
+    assert_eq!(doc["balance"]["toward"], "codex");
+    let summary = pool_core::summary::build_summary(&json!({"accounts":accounts}), &[("codex","Codex")], Some(&doc), None, now);
+    assert_eq!(summary["providers"]["codex"]["forecast"]["resetDispatch"], f["resetDispatch"]);
+    let stale = pool_core::summary::build_summary(&json!({"accounts":accounts}), &[("codex","Codex")], Some(&doc), None, js::date_parse_value(doc.get("staleAfter")));
+    assert!(stale["providers"]["codex"]["forecast"].get("resetDispatch").is_none());
+
+    let next = forecast::build_guided_forecast(&accounts, &samples, &config, now + 1000.0, Some(&doc), &[], false);
+    let mut ordinary = doc.clone();
+    ordinary["balance"] = doc["balance"]["withoutResetDispatch"].clone();
+    let baseline = forecast::build_forecast(&accounts, &samples, &config, now + 1000.0, Some(&ordinary), &[], false);
+    assert!(next["providers"]["codex"].get("resetDispatch").is_none());
+    assert_eq!(next["balance"], baseline["balance"], "a prior override is not ordinary ramp history");
 }
 
 #[test]

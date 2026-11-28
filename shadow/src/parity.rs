@@ -355,6 +355,10 @@ pub struct ForecastInputs<'a> {
 
 /// `build_forecast` as the publisher calls it at `t`, from the files.
 pub fn forecast_at(inp: &ForecastInputs, t: f64) -> Value {
+    forecast_at_version(inp, t, true)
+}
+
+fn forecast_at_version(inp: &ForecastInputs, t: f64, guided: bool) -> Value {
     let settings = inp.install.settings();
     let (config, _problems) = forecast::forecast_config(settings.get("capacityForecast"));
     let samples = inp
@@ -366,7 +370,8 @@ pub fn forecast_at(inp: &ForecastInputs, t: f64) -> Value {
     };
     let policies = resets::reset_policies(&settings);
     let automation = inp.pool.get("resetAutomation") != Some(&json!(false));
-    forecast::build_guided_forecast(
+    let build = if guided { forecast::build_guided_forecast } else { forecast::build_forecast };
+    build(
         &accounts,
         &samples,
         &config,
@@ -390,17 +395,10 @@ pub fn check_forecast(live: &Value, inp: &ForecastInputs, now: f64) -> Check {
         );
     }
     let started = std::time::Instant::now();
-    let mut built = forecast_at(inp, t);
-    // Historical Node documents predate advisory guidance. Compare their full
-    // original contract; new documents must match guidance as well.
-    if let Some(providers) = built["providers"].as_object_mut() {
-        for (provider, f) in providers {
-            if live["providers"][provider].get("guidance").is_none()
-                && inp.previous.and_then(|d| d["providers"][provider].get("guidance")).is_none() {
-                f.as_object_mut().unwrap().remove("guidance");
-            }
-        }
-    }
+    // Replay historical Node documents using their own policy. Modern documents
+    // compare the complete forecast, including dispatch and its decision digest.
+    let has_guidance = |d: &Value| d["providers"].as_object().is_some_and(|ps| ps.values().any(|p| p.get("guidance").is_some()));
+    let built = forecast_at_version(inp, t, has_guidance(live) || inp.previous.is_some_and(has_guidance));
     Check::compared(
         Kind::Forecast,
         subject,

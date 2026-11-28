@@ -354,8 +354,8 @@ impl Io for FileIo {
         }
     }
 
-    fn credit_plan(&self, _accounts: &[Value], policy: &CyclePolicy, now: f64) -> Option<Result<Option<HashSet<String>>, Failure>> {
-        Some(Ok(self.publisher.plan(&policy.reset.provider, now)))
+    fn credit_plan(&self, accounts: &[Value], policy: &CyclePolicy, now: f64) -> Option<Result<Option<HashSet<String>>, Failure>> {
+        Some(Ok(self.publisher.plan(&policy.reset.provider, now, accounts, policy.reset.headroom_percent)))
     }
 
     fn refill_demand(&self, policy: &ResetPolicy, now: f64) -> Option<Result<Option<Value>, Failure>> {
