@@ -458,12 +458,23 @@ export async function buildUsageReports({ rows, samples = [], accounts = [], pri
   for (const a of accounts) for (const w of a.quotaWindows ?? []) {
     if (w.common !== false || !Number.isFinite(w.durationSeconds) || w.durationSeconds < 86400) continue;
     const key = JSON.stringify([a.provider, w.scope, w.id]);
-    if (!limits.has(key)) limits.set(key, { provider: a.provider, scope: w.scope, window: w.id, accounts: new Set() });
+    if (!limits.has(key)) limits.set(key, { provider: a.provider, scope: w.scope, window: w.id, weekly: true, accounts: new Set() });
+    limits.get(key).weekly &&= w.durationSeconds === 604800;
     limits.get(key).accounts.add(a.id);
   }
   for (const limit of limits.values()) {
     const { provider, scope, window } = limit;
     const models = Object.entries(registry?.identities ?? {}).filter(([, m]) => m.provider === provider && String(m.family).toLowerCase() === String(scope).toLowerCase()).map(([id]) => id).sort();
+    if (provider === "claude" && String(scope).toLowerCase() === "fable" && limit.weekly) {
+      const configured = Object.entries(config.modelLimits?.[provider] ?? {}).find(([name]) => name.toLowerCase() === "fable")?.[1];
+      const kind = configured?.kind ?? "cap";
+      modelLimits.push({ provider, scope, window, models, kind,
+        shareOfCommon: kind === "unknown" ? null : configured?.shareOfCommon ?? (kind === "cap" ? 0.5 : null),
+        shareBasis: kind === "cap" ? "model" : kind === "reserve" ? "pooled" : null,
+        source: configured ? "config" : "policy", observations: 0,
+        note: configured ? "Configured in usageLedger.modelLimits." : "Fable's weekly cap is half the all-models quota." });
+      continue;
+    }
     const modelSet = new Set(models);
     const units = new Map(), coverage = new Map();
     for (const id of limit.accounts) {

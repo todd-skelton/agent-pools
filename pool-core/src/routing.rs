@@ -142,7 +142,7 @@ const CLAUDE_SESSION: &str = "five_hour";
 const CLAUDE_FABLE_WEEKLY: &str = "seven_day_overage_included";
 // Anthropic's Fable launch offer refunds the weekly usage spent on Fable, whose cap is half
 // the shared weekly quota: https://support.claude.com/en/articles/17506494
-const CLAUDE_FABLE_WEEKLY_SHARE: f64 = 0.5;
+pub(crate) const CLAUDE_FABLE_WEEKLY_SHARE: f64 = 0.5;
 
 /// Added usable capacity in weekly percentage points, and the refill share for the runway check.
 /// Wait for the cap the credit clears unless the credit is within a day of expiry.

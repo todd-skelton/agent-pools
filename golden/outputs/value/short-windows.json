@@ -160,12 +160,12 @@
     "claude-fable-5",
     "claude-fable-5-1"
    ],
-   "kind": "unknown",
-   "shareOfCommon": null,
-   "shareBasis": null,
-   "source": "unknown",
-   "observations": 5,
-   "note": "Needs at least 6 account-buckets over 24 hours with this scope's priced requests and quota readings; has 5 over 48 h."
+   "kind": "cap",
+   "shareOfCommon": 0.5,
+   "shareBasis": "model",
+   "source": "policy",
+   "observations": 0,
+   "note": "Fable's weekly cap is half the all-models quota."
   }
  ],
  "actualCost": {

@@ -1568,6 +1568,7 @@ pub fn build_usage_reports(
         });
     }
     struct Limit<'v> {
+        weekly: bool,
         provider: Option<&'v Value>,
         scope: Option<&'v Value>,
         window: Option<&'v Value>,
@@ -1588,11 +1589,13 @@ pub fn build_usage_reports(
             let provider = js::get(Some(a), "provider");
             let key = stream_key(provider, js::get(w, "scope"), js::get(w, "id"));
             let limit = limits.entry(&key, || Limit {
+                weekly: true,
                 provider,
                 scope: js::get(w, "scope"),
                 window: js::get(w, "id"),
                 accounts: Vec::new(),
             });
+            limit.weekly &= js::finite(js::get(w, "durationSeconds")) == Some(crate::quota::WEEK_SECONDS);
             let id = text(js::get(Some(a), "id"));
             if !limit.accounts.contains(&id) {
                 limit.accounts.push(id);
@@ -1619,6 +1622,23 @@ pub fn build_usage_reports(
                 .map(|(id, _)| id)
                 .collect(),
         );
+        if provider == "claude" && scope_text == "fable" && limit.weekly {
+            // This weekly cap is a known share, not a fit to the account's recent traffic.
+            let configured = config.model_limits.iter().find(|(p, _)| *p == provider)
+                .and_then(|(_, scopes)| scopes.iter().find(|(name, _)| name.eq_ignore_ascii_case("fable")))
+                .map(|(_, o)| o);
+            let kind = configured.and_then(|o| o.kind.as_deref()).unwrap_or("cap");
+            let share = configured.and_then(|o| o.share_of_common)
+                .or_else(|| (kind == "cap").then_some(crate::routing::CLAUDE_FABLE_WEEKLY_SHARE));
+            model_limits.push(json!({
+                "provider": provider, "scope": limit.scope, "window": limit.window, "models": models,
+                "kind": kind, "shareOfCommon": share.filter(|_| kind != "unknown"),
+                "shareBasis": match kind { "cap" => Some("model"), "reserve" => Some("pooled"), _ => None },
+                "source": if configured.is_some() { "config" } else { "policy" }, "observations": 0,
+                "note": if configured.is_some() { "Configured in usageLedger.modelLimits." } else { "Fable's weekly cap is half the all-models quota." }
+            }));
+            continue;
+        }
         let model_set: HashSet<&str> = models.iter().map(String::as_str).collect();
         let mut units: HashMap<String, f64> = HashMap::new();
         let mut coverage: HashMap<&str, HashSet<i64>> = HashMap::new();

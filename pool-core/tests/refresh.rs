@@ -296,6 +296,51 @@ fn texts(vs: &[Value]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn refresh_installs_and_withdraws_the_refill_preference_without_redeeming() {
+    use pool_core::refresh::adapters::CLAUDE_USAGE_URL;
+    let doc = traces();
+    let fixture = &doc["traces"].as_array().unwrap().iter().find(|t| t["name"] == "claude-weekly-out-claims-one-reset").unwrap()["scenario"];
+    let mut files = fixture["files"].clone();
+    for f in files.as_array_mut().unwrap() { f["pool_refill_route"] = Value::Null; }
+    let mut routes = fixture["routes"].as_object().unwrap().clone();
+    let usage = routes.get_mut(CLAUDE_USAGE_URL).unwrap();
+    for w in usage["limits"].as_array_mut().unwrap() { w["percent"] = json!(20); }
+    usage["seven_day"]["utilization"] = json!(20);
+    usage["five_hour"]["utilization"] = json!(20);
+    let grant = &mut usage["cedar_ember"]["grants"][0];
+    grant["clears"] = json!(["five_hour","seven_day_overage_included"]);
+    grant["percent_used"] = json!({"seven_day":20,"seven_day_overage_included":20});
+    let fake = Fake {
+        clock: Mutex::new(doc["t0"].as_f64().unwrap()), files: Mutex::new(files),
+        routes: Mutex::new(routes), counts: Default::default(), hooks: Default::default(), trace: Default::default(),
+        uuids: Default::default(), config: json!({"resetPolicy":{"claude":{"otherModelBudgetPercent":{"fixture-launch-grant":50}}}}),
+        versions: json!({}), org: Some("a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d".into()),
+    };
+    let mut state = json!({"accounts":[], "resetAutomation":false});
+    migrate_state(&mut state);
+    let mut refresh = Refresh::new(Default::default(), &state);
+    refresh.refresh(&mut state, &fake).await;
+    let patch = |calls: &[Value]| calls.iter().find(|c| c["endpoint"] == "auth-files/fields" && c["body"].get("pool_refill_route").is_some()).map(|c| c["body"].clone());
+    let body = patch(&fake.trace.lock().unwrap().calls).expect("preference PATCH for a ready holder");
+    assert_eq!(body["pool_refill_route"]["family"], "fable");
+    assert_eq!(body["pool_refill_route"]["allowOther"], true);
+    let mut files = fake.files.lock().unwrap();
+    let file = files.as_array_mut().unwrap().iter_mut().find(|f| f["name"] == body["name"]).unwrap();
+    file["pool_refill_route"] = body["pool_refill_route"].clone();
+    drop(files);
+    *fake.clock.lock().unwrap() += 60_000.0;
+    fake.trace.lock().unwrap().calls.clear();
+    refresh.refresh(&mut state, &fake).await;
+    assert!(!fake.trace.lock().unwrap().calls.iter().any(|c| c["body"]["name"] == body["name"] && c["body"].get("pool_refill_route").is_some()));
+    fake.routes.lock().unwrap()[CLAUDE_USAGE_URL]["cedar_ember"]["grants"] = json!([]);
+    fake.trace.lock().unwrap().calls.clear();
+    refresh.refresh(&mut state, &fake).await;
+    let trace = fake.trace.lock().unwrap();
+    assert_eq!(patch(&trace.calls).unwrap()["pool_refill_route"], Value::Null);
+    assert!(!trace.calls.iter().any(|c| c["body"]["url"].as_str().is_some_and(|u| u.ends_with("/reset_rate_limits"))));
+}
+
+#[tokio::test]
 async fn manual_refills_use_only_the_confirmed_offer_and_journal_once() {
     use pool_core::refresh::{adapters::CLAUDE_USAGE_URL, manual::{Refill, Scope}};
     let doc = traces();

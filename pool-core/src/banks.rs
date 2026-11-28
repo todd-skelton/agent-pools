@@ -58,6 +58,9 @@ pub struct ClaudeCredit {
 /// are full refills only; `model_credits` and `model_count` are the model-scoped grants.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ClaudeBank {
+    /// Routing can fill a limit before the provider permits claiming the named grant.
+    #[serde(skip)]
+    pub routing_grant: Option<ClaudeCredit>,
     pub credits: Vec<ClaudeCredit>,
     pub count: f64,
     pub note: Option<String>,
@@ -170,6 +173,7 @@ pub fn claude_bank(block: Option<&Value>, now: f64) -> Option<ClaudeBank> {
             .sum()
     };
     Some(ClaudeBank {
+        routing_grant: named.filter(|g| scoped_clears(g).is_some()).map(credit),
         credits: full_next,
         count: left(false),
         model_credits: model_next,
@@ -189,6 +193,39 @@ pub fn claude_bank(block: Option<&Value>, now: f64) -> Option<ClaudeBank> {
             None
         },
     })
+}
+
+/// A short lease prevents old bank information steering requests if the supervisor stops.
+/// Round the lease down to whole minutes to avoid rewriting credentials on every poll.
+pub(crate) fn scoped_route(grant: &ClaudeCredit, now: f64, other_budget: Option<f64>) -> Option<Value> {
+    let clears = grant.clears.as_ref()?;
+    let mut scopes = clears.iter().filter(|s| s.as_str() != "five_hour");
+    let key = scopes.next()?;
+    if scopes.next().is_some() { return None; }
+    let family = match key.as_str() {
+        "seven_day_overage_included" | "seven_day_fable" => "fable",
+        "seven_day_opus" => "opus",
+        "seven_day_sonnet" => "sonnet",
+        "seven_day_haiku" => "haiku",
+        _ => return None,
+    };
+    let percent = grant.percent_used.as_ref()?;
+    let used = percent[key].as_f64()?;
+    if !(0.0..100.0).contains(&used) { return None; }
+    let expiry = js::date_parse_value(Some(&grant.expires_at));
+    if !expiry.is_finite() || expiry <= now { return None; }
+    let until = expiry.min((now / 60_000.0).floor() * 60_000.0 + crate::summary::STATUS_MAX_AGE_MS);
+    let mut route = serde_json::json!({ "family": family, "until": js::iso(until) });
+    if family == "fable" {
+        let share = crate::routing::CLAUDE_FABLE_WEEKLY_SHARE;
+        if let (Some(budget), Some(all)) = (other_budget, percent["seven_day"].as_f64()) {
+            let other = all - used * share;
+            if (0.0..100.0).contains(&all) && other >= 0.0 && other < budget.min(100.0 * (1.0 - share)) {
+                route["allowOther"] = Value::Bool(true);
+            }
+        }
+    }
+    Some(route)
 }
 
 #[cfg(test)]
@@ -222,6 +259,36 @@ mod tests {
         assert_eq!(bank.model_credits.len(), 1);
         assert_eq!(bank.model_credits[0].clears.as_deref(), Some(&["seven_day_overage_included".to_string()][..]));
         assert_eq!(bank.model_credits[0].percent_used, Some(json!({ "seven_day_overage_included": 13, "seven_day": 100 })));
+    }
+
+    #[test]
+    fn named_single_model_grant_can_steer_before_it_can_be_claimed() {
+        let mut fable = grant("launch", &["five_hour", "seven_day_overage_included"], json!({
+            "seven_day_overage_included": 40, "seven_day": 69
+        }));
+        fable["use_requires_limit"] = json!(true);
+        let bank = claude_bank(Some(&block(vec![fable.clone()], "launch")), NOW).unwrap();
+        assert!(bank.model_credits.is_empty());
+        let g = bank.routing_grant.unwrap();
+        let route = scoped_route(&g, NOW, None).unwrap();
+        assert_eq!(route["family"], "fable");
+        assert!(route["allowOther"].is_null());
+        assert!(js::date_parse_value(route.get("until")) <= NOW + 300_000.0);
+        assert_eq!(scoped_route(&g, NOW, Some(50.0)).unwrap()["allowOther"], true);
+        assert!(scoped_route(&g, NOW, Some(49.0)).unwrap()["allowOther"].is_null());
+        for keys in [json!(["seven_day"]), json!(["five_hour"]), json!(["unrecognized"]), json!(["seven_day_opus", "seven_day_sonnet"])] {
+            fable["clears"] = keys;
+            let bank = claude_bank(Some(&block(vec![fable.clone()], "launch")), NOW).unwrap();
+            assert!(bank.routing_grant.and_then(|g| scoped_route(&g, NOW, Some(50.0))).is_none());
+        }
+        let mut opus = grant("another", &["seven_day_opus"], json!({"seven_day_opus": 10, "seven_day": 20}));
+        let offer = |g: &Value| claude_bank(Some(&block(vec![g.clone()], "another")), NOW).unwrap()
+            .routing_grant.and_then(|g| scoped_route(&g, NOW, Some(50.0)));
+        let route = offer(&opus).unwrap();
+        assert_eq!(route["family"], "opus");
+        assert!(route["allowOther"].is_null());
+        opus["percent_used"]["seven_day_opus"] = json!(100);
+        assert!(offer(&opus).is_none());
     }
 
     #[test]
