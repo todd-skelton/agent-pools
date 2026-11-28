@@ -18,6 +18,8 @@ pub struct ResetPolicy {
     pub redeem_before_lapse: bool,
     /// Refill providers only.
     pub max_runway_percent: Option<f64>,
+    /// Shared weekly percentage points other models may use, keyed by the scoped grant ID.
+    pub other_model_budgets: std::collections::BTreeMap<String, f64>,
     /// `expectedCount`: `Infinity` when the roster size is unknown or invalid.
     pub expected_count: f64,
     pub problems: Vec<String>,
@@ -37,6 +39,9 @@ impl ResetPolicy {
             m.insert("maxRunwayPercent".into(), json!(p));
         }
         m.insert("expectedCount".into(), json!(self.expected_count));
+        if !self.other_model_budgets.is_empty() {
+            m.insert("otherModelBudgetPercent".into(), json!(self.other_model_budgets));
+        }
         m.insert("problems".into(), json!(self.problems));
         Value::Object(m)
     }
@@ -97,7 +102,24 @@ pub fn reset_policy(
     let expected = js::number(expected_count)
         .filter(|n| n.is_finite() && n.fract() == 0.0 && *n > 0.0)
         .unwrap_or(f64::INFINITY);
+    let mut other_model_budgets = std::collections::BTreeMap::new();
+    if id == "claude" {
+        if let Some(value) = js::get(input, "otherModelBudgetPercent") {
+            if let Some(map) = value.as_object() {
+                for (grant, v) in map {
+                    if let Some(percent) = v.as_f64().filter(|v| (0.0..=50.0).contains(v)) {
+                        other_model_budgets.insert(grant.clone(), percent);
+                    } else {
+                        problems.push(format!("resetPolicy.claude.otherModelBudgetPercent.{grant} must be between 0 and 50; using 0"));
+                    }
+                }
+            } else {
+                problems.push("resetPolicy.claude.otherModelBudgetPercent must map grant IDs to percentages; using 0".into());
+            }
+        }
+    }
     ResetPolicy {
+        other_model_budgets,
         provider: id.into(),
         redemption: adapter.redemption.as_str(),
         enabled: enabled.as_bool().unwrap_or(d.enabled),

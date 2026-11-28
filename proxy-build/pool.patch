@@ -294,7 +294,7 @@ index 0000000000000000000000000000000000000000..176a6c37d5113d96cfdc7a79f6519d5f
 +	}
 +}
 diff --git a/internal/api/handlers/management/auth_files.go b/internal/api/handlers/management/auth_files.go
-index 258893cdb9828d41975c22e400ad93803072c00e..360e363445a0ecd0d56a692076f5edcbd17e60b0 100644
+index 258893cdb9828d41975c22e400ad93803072c00e..c804d995b97aefccdf64b58e80ab3d90896dd52c 100644
 --- a/internal/api/handlers/management/auth_files.go
 +++ b/internal/api/handlers/management/auth_files.go
 @@ -16,6 +16,7 @@ import (
@@ -335,6 +335,17 @@ index 258893cdb9828d41975c22e400ad93803072c00e..360e363445a0ecd0d56a692076f5edcb
  	if path != "" {
  		entry["path"] = path
  		entry["source"] = "file"
+@@ -395,6 +412,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth) gin.H {
+ 		entry["id_token"] = claims
+ 	}
+ 	// Expose priority from Attributes (set by synthesizer from JSON "priority" field).
++	if auth.Provider == "claude" {
++		// The presence of this field also advertises support to the supervisor.
++		entry["pool_refill_route"] = auth.Metadata["pool_refill_route"]
++	}
+ 	// Fall back to Metadata for auths registered via UploadAuthFile (no synthesizer).
+ 	if p := strings.TrimSpace(authAttribute(auth, "priority")); p != "" {
+ 		if parsed, err := strconv.Atoi(p); err == nil {
 diff --git a/internal/api/handlers/management/auth_files_refresh_error_test.go b/internal/api/handlers/management/auth_files_refresh_error_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..f969fe4354daa4cbfc58781055cfc770fe59931c
@@ -13587,7 +13598,7 @@ index d983422da8ccfb3e0f382072c0500bf115890fab..507db2784e97c49bf8d173b5cb274f03
  			}
  			m.auths[id] = current
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
-index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63b2b104c9 100644
+index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..cb081901f5861f7ebd4bb2f141b6c7d6e86aaf7f 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
 @@ -58,6 +58,9 @@ type authSelectionEligibility struct {
@@ -13634,19 +13645,119 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  func (m *Manager) syncSchedulerFromSnapshot(auths []*Auth) {
  	if m == nil || m.scheduler == nil {
  		return
-@@ -934,6 +952,11 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
+@@ -518,12 +536,43 @@ func (m *Manager) availableAuthsForRouteModelAcrossPriorities(auths []*Auth, pro
+ 	return m.availableAuthsForRouteModelWithPriorityMode(auths, provider, routeModel, now, true)
+ }
+ 
++// A refill is a preference among already eligible accounts, never permission to use one.
++func refillFamily(auth *Auth, now time.Time) string {
++	if auth == nil || auth.Provider != "claude" {
++		return ""
++	}
++	route, _ := auth.Metadata["pool_refill_route"].(map[string]any)
++	family, _ := route["family"].(string)
++	switch family {
++	case "fable", "opus", "sonnet", "haiku":
++	default:
++		return ""
++	}
++	raw, _ := route["until"].(string)
++	until, err := time.Parse(time.RFC3339, raw)
++	if err != nil || !now.Before(until) {
++		return ""
++	}
++	return family
++}
++
+ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, provider, routeModel string, now time.Time, allPriorities bool) ([]*Auth, error) {
+ 	if len(auths) == 0 {
+ 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
+ 	}
+ 
+ 	availableByPriority := make(map[int][]*Auth)
++	bestTier := -2
++	claudePool := provider == "claude"
++	if provider == "mixed" {
++		claudePool = true
++		for _, a := range auths {
++			if a == nil || a.Provider != "claude" {
++				claudePool = false
++				break
++			}
++		}
++	}
+ 	cooldownCount := 0
+ 	unauthorizedCount := 0
+ 	var earliest time.Time
+@@ -531,7 +580,31 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
+ 		checkModel := m.selectionModelForAuth(candidate, routeModel)
+ 		blocked, reason, next := isAuthBlockedForModel(candidate, checkModel, now)
+ 		if !blocked {
++			tier := 0
++			if claudePool && checkModel != "" {
++				if family := refillFamily(candidate, now); family != "" {
++					tier = -1
++					model := strings.TrimPrefix(strings.ToLower(canonicalModelKey(checkModel)), "claude-")
++					if model == family || strings.HasPrefix(model, family+"-") {
++						tier = 1
++					} else if route, ok := candidate.Metadata["pool_refill_route"].(map[string]any); ok && family == "fable" && route["allowOther"] == true {
++						tier = 0
++					}
++				}
++			}
++			if tier < bestTier {
++				continue
++			}
++			if tier > bestTier {
++				clear(availableByPriority)
++				bestTier = tier
++			}
+ 			priority := authPriority(candidate)
++			// When only reserved accounts remain, keep the first-ranked holder
++			// filling its model cap and draw other work from the opposite end.
++			if tier < 0 {
++				priority = ^priority
++			}
+ 			availableByPriority[priority] = append(availableByPriority[priority], candidate)
+ 			continue
+ 		}
+@@ -578,7 +651,7 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
+ 		return nil, WithCause(&Error{Code: "auth_unavailable", Message: "no auth available"}, lastCandidateErr)
+ 	}
+ 
+-	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil
++	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities && bestTier == 0), nil
+ }
+ 
+ // availableAuthsForSelector reports the candidates handed to priority-scoped consumers such as
+@@ -934,7 +1007,25 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
  	if !okStrategy {
  		return nil, false, nil
  	}
+-	return m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, tried)
 +	// The built-in scheduler shards by registered model and a tool route is on
 +	// no credential's list: let the caller's selector pick from candidates.
 +	if authSelectionEligibilityForRequest(ctx, opts).toolRoute {
 +		return nil, false, nil
 +	}
- 	return m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, tried)
++	selected, handled, errPick := m.pickViaBuiltinScheduler(ctx, strategy, providerKey, providers, model, opts, tried)
++	if selected != nil && pickSchedulerAuthByID(candidates, selected.ID) == nil {
++		// The delegate's scalar-priority shard does not know the refill tier.
++		now := time.Now()
++		if refillFamily(selected, now) != "" {
++			return nil, false, nil
++		}
++		for _, a := range candidates {
++			if refillFamily(a, now) != "" {
++				return nil, false, nil
++			}
++		}
++	}
++	return selected, handled, errPick
  }
  
-@@ -1155,7 +1178,7 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
+ func (m *Manager) authSupportsRouteModel(registryRef *registry.ModelRegistry, auth *Auth, routeModel string) bool {
+@@ -1155,7 +1246,7 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
  		if _, ok := providerSet[providerKey]; !ok {
  			continue
  		}
@@ -13655,7 +13766,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  			continue
  		}
  		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
-@@ -1247,7 +1270,7 @@ func (m *Manager) retryAllowed(attempt int, providers []string, model string, el
+@@ -1247,7 +1338,7 @@ func (m *Manager) retryAllowed(attempt int, providers []string, model string, el
  		if _, ok := providerSet[providerKey]; !ok {
  			continue
  		}
@@ -13664,7 +13775,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  			continue
  		}
  		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
-@@ -1330,7 +1353,11 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
+@@ -1330,7 +1421,11 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
  	}
  	eligibility := authSelectionEligibilityForRequest(ctx, opts)
  	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -13677,7 +13788,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  		return 0, false
  	}
  	wait, found := m.closestCooldownWaitWithAttempted(providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, status, attempted)
-@@ -1402,7 +1429,8 @@ func isCredentialRetryRoundStatus(status int) bool {
+@@ -1402,7 +1497,8 @@ func isCredentialRetryRoundStatus(status int) bool {
  		http.StatusInternalServerError,
  		http.StatusBadGateway,
  		http.StatusServiceUnavailable,
@@ -13687,7 +13798,16 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  		return true
  	default:
  		return false
-@@ -1624,7 +1652,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
+@@ -1577,7 +1673,7 @@ func (m *Manager) routeAwareSelectionRequired(auth *Auth, routeModel string) boo
+ 	if auth == nil || strings.TrimSpace(routeModel) == "" {
+ 		return false
+ 	}
+-	return m.selectionModelKeyForAuth(auth, routeModel) != canonicalModelKey(routeModel)
++	return refillFamily(auth, time.Now()) != "" || m.selectionModelKeyForAuth(auth, routeModel) != canonicalModelKey(routeModel)
+ }
+ 
+ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+@@ -1624,7 +1720,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
  		if _, used := tried[candidate.ID]; used {
  			continue
  		}
@@ -13696,7 +13816,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  			continue
  		}
  		candidates = append(candidates, candidate)
-@@ -1846,10 +1874,12 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
+@@ -1846,10 +1942,12 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
  	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
  	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
  
@@ -13711,7 +13831,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  	if strings.TrimSpace(model) != "" {
  		m.mu.RLock()
  		for _, candidate := range m.auths {
-@@ -1957,7 +1987,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+@@ -1957,7 +2055,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
  		if _, ok := m.executors[providerKey]; !ok {
  			continue
  		}
@@ -13720,7 +13840,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  			continue
  		}
  		candidates = append(candidates, candidate)
-@@ -2018,7 +2048,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
+@@ -2018,7 +2116,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
  	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
  	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
  
@@ -13729,7 +13849,7 @@ index a03edd9dc56ac82b5d4c58f42bd7014f081ffac5..5c1a5d143a6e34d5fea12a68bbfe7a63
  		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
  	}
  
-@@ -2181,13 +2211,16 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
+@@ -2181,13 +2279,16 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
  				continue
  			}
  		}
@@ -14354,6 +14474,94 @@ index 0000000000000000000000000000000000000000..95ca0b3e6d83c74f7d123ba174519513
 +		if !errors.Is(errRecover, ErrQuotaRecoveryConflict) || changed {
 +			t.Fatalf("changed=%v error=%v", changed, errRecover)
 +		}
++	}
++}
+diff --git a/sdk/cliproxy/auth/refill_route_test.go b/sdk/cliproxy/auth/refill_route_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea7b7a0ed93595723c449256097924dd9279a686
+--- /dev/null
++++ b/sdk/cliproxy/auth/refill_route_test.go
+@@ -0,0 +1,82 @@
++package auth
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
++	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
++)
++
++func TestRefillRoutingManagerDispatch(t *testing.T) {
++	ctx := context.Background()
++	reg := registry.GetGlobalRegistry()
++	for _, id := range []string{"refill-held", "refill-ordinary"} {
++		reg.RegisterClient(id, "claude", []*registry.ModelInfo{{ID: "claude-fable-5"}, {ID: "claude-opus-5"}})
++		t.Cleanup(func() { reg.UnregisterClient(id) })
++	}
++	for _, plugin := range []bool{false, true} {
++		m := NewManager(nil, &FillFirstSelector{}, nil)
++		m.executors["claude"] = schedulerTestExecutor{}
++		for _, a := range []*Auth{
++			{ID: "refill-ordinary", Provider: "claude", Attributes: map[string]string{"priority": "100"}},
++			{ID: "refill-held", Provider: "claude", Attributes: map[string]string{"priority": "90"}, Metadata: map[string]any{"pool_refill_route": map[string]any{"family": "fable", "until": time.Now().Add(time.Minute).Format(time.RFC3339)}}},
++		} {
++			if _, err := m.Register(ctx, a); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if plugin {
++			m.SetPluginScheduler(&fakePluginScheduler{resp: pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinRoundRobin}, handled: true})
++		}
++		for _, tc := range []struct{ model, tried, want string }{
++			{"claude-fable-5", "", "refill-held"}, {"claude-opus-5", "", "refill-ordinary"},
++			{"claude-fable-5", "refill-held", "refill-ordinary"}, {"claude-opus-5", "refill-ordinary", "refill-held"},
++		} {
++			tried := map[string]struct{}{tc.tried: {}}
++			got, _, _, err := m.pickNextMixed(ctx, []string{"claude"}, tc.model, cliproxyexecutor.Options{}, tried)
++			if err != nil || got == nil || got.ID != tc.want {
++				t.Fatalf("plugin=%t %s tried=%s: got %v, %v; want %s", plugin, tc.model, tc.tried, got, err, tc.want)
++			}
++		}
++	}
++}
++
++func TestRefillRouting(t *testing.T) {
++	now := time.Now()
++	m := NewManager(nil, nil, nil)
++	reserved := &Auth{ID: "reserved", Provider: "claude", Attributes: map[string]string{"priority": "99"}, Metadata: map[string]any{"pool_refill_route": map[string]any{"family": "fable", "until": now.Add(time.Hour).Format(time.RFC3339)}}}
++	ordinary := &Auth{ID: "ordinary", Provider: "claude", Attributes: map[string]string{"priority": "100"}}
++	pair := []*Auth{ordinary, reserved}
++	check := func(model string, auths []*Auth, at time.Time, want string) {
++		t.Helper()
++		for _, affinity := range []bool{false, true} {
++			got, err := m.availableAuthsForRouteModelWithPriorityMode(auths, "claude", model, at, affinity)
++			if err != nil || len(got) == 0 || got[0].ID != want || (at == now && len(got) != 1) {
++				t.Fatalf("%s affinity=%t: got %v, err %v; want %s", model, affinity, got, err, want)
++			}
++		}
++	}
++	check("claude-fable-5-1(high)", pair, now, "reserved")
++	check("claude-opus-5", pair, now, "ordinary")
++	check("claude-opus-5", pair[1:], now, "reserved")
++	ordinary.Disabled = true
++	check("claude-opus-5", pair, now, "reserved")
++	ordinary.Disabled = false
++	reserved.Disabled = true
++	check("claude-fable-5", pair, now, "ordinary")
++	reserved.Disabled = false
++	check("claude-fable-5", pair, now.Add(2*time.Hour), "ordinary")
++	ordinary.Metadata = reserved.Metadata
++	check("claude-fable-5", pair, now, "ordinary")
++	check("claude-opus-5", pair, now, "reserved")
++	ordinary.Metadata = nil
++	reserved.Attributes["priority"] = "101"
++	reserved.Metadata["pool_refill_route"].(map[string]any)["allowOther"] = true
++	got, err := m.availableAuthsForRouteModel(pair, "claude", "claude-opus-5", now)
++	if err != nil || len(got) != 1 || got[0] != reserved {
++		t.Fatalf("within configured spare share: normal priority should win, got %v, %v", got, err)
 +	}
 +}
 diff --git a/sdk/cliproxy/auth/refresh_failure.go b/sdk/cliproxy/auth/refresh_failure.go

@@ -86,6 +86,7 @@ pub fn model_recovery_blocked(provider: &str, usage: &Value, normalized: &Usage,
 
 /// One reset bank (`Bank` in providers.mjs): `known: false` means not reported, never zero.
 pub struct Bank {
+    pub route: Option<Value>,
     pub known: bool,
     pub credits: Value,
     pub count: Value,
@@ -97,11 +98,11 @@ pub struct Bank {
 }
 
 /// `adapter.readBank(io, file, usage, now)`. Never fails: an unreadable bank is unknown.
-pub async fn read_bank<I: Io>(cycle: &Cycle<'_, I>, file: &Value, usage: &Value, now: f64) -> Bank {
+pub async fn read_bank<I: Io>(cycle: &Cycle<'_, I>, file: &Value, usage: &Value, now: f64, policy: Option<&crate::resets::ResetPolicy>) -> Bank {
     let none = || (json!([]), json!(0));
     if str_at(file, "provider") == Some("codex") {
         let (model_credits, model_count) = none();
-        let unknown = Bank { known: false, credits: json!([]), count: json!(0), note: None, model_credits: model_credits.clone(), model_count: model_count.clone() };
+        let unknown = Bank { route: None, known: false, credits: json!([]), count: json!(0), note: None, model_credits: model_credits.clone(), model_count: model_count.clone() };
         let Ok(data) = cycle.read(file, CODEX_CREDITS_URL, None, Map::new()).await else {
             return unknown;
         };
@@ -116,6 +117,7 @@ pub async fn read_bank<I: Io>(cycle: &Cycle<'_, I>, file: &Value, usage: &Value,
         ])
         .map_or(credits.len() as f64, |v| js::to_number(Some(v)));
         return Bank {
+            route: None,
             known: matches!(at(&data, "credits"), Some(Value::Array(_))),
             credits: Value::Array(credits),
             count: num(count),
@@ -126,13 +128,17 @@ pub async fn read_bank<I: Io>(cycle: &Cycle<'_, I>, file: &Value, usage: &Value,
     }
     let Some(bank) = claude_bank(at(usage, "cedar_ember"), now) else {
         let (model_credits, model_count) = none();
-        return Bank { known: false, credits: json!([]), count: json!(0), note: Some("Reset bank not reported".into()), model_credits, model_count };
+        return Bank { route: None, known: false, credits: json!([]), count: json!(0), note: Some("Reset bank not reported".into()), model_credits, model_count };
     };
     let count = num(bank.count);
     let model_count = num(bank.model_count);
     let offered = !bank.credits.is_empty() || !bank.model_credits.is_empty();
-    if offered && claude_organization(cycle.io.auth_file(file).await.as_ref()).is_none() {
+    let route = bank.routing_grant.as_ref().and_then(|g| {
+        crate::banks::scoped_route(g, now, policy.and_then(|p| p.other_model_budgets.get(&g.id)).copied())
+    });
+    if (offered || route.is_some()) && claude_organization(cycle.io.auth_file(file).await.as_ref()).is_none() {
         return Bank {
+            route: None,
             known: true,
             credits: json!([]),
             count,
@@ -142,7 +148,7 @@ pub async fn read_bank<I: Io>(cycle: &Cycle<'_, I>, file: &Value, usage: &Value,
         };
     }
     let list = |c: &[crate::banks::ClaudeCredit]| jsify(serde_json::to_value(c).unwrap_or(json!([])));
-    Bank { known: true, credits: list(&bank.credits), count, note: bank.note, model_credits: list(&bank.model_credits), model_count }
+    Bank { route, known: true, credits: list(&bank.credits), count, note: bank.note, model_credits: list(&bank.model_credits), model_count }
 }
 
 /// The model-scoped bank on an account: set while it holds any, removed otherwise, so an

@@ -415,12 +415,14 @@ impl Refresh {
             None => return Err(Failure::new("Cannot read properties of undefined (reading 'filter')")),
             Some(_) => return Err(Failure::new("(intermediate value).files.filter is not a function")),
         };
+        let loaded = io.load_policies().await;
+        let claude_policy = loaded.iter().find(|r| r.provider == "claude");
         let mut accounts = {
             let cycle = Cycle { io, refresh: self };
             let saved: &Value = state;
             futures_util::future::join_all(files.iter().map(|f| {
                 let force_plan = str_at(f, "id").is_some_and(|id| force_plans.contains(id));
-                self.refresh_account(&cycle, saved, f, force_plan)
+                self.refresh_account(&cycle, saved, f, force_plan, claude_policy)
             })).await
         };
         let now = io.now();
@@ -455,12 +457,29 @@ impl Refresh {
                 .collect();
             for (rank, i) in order.into_iter().enumerate() {
                 let priority = 100 - rank as i64;
+                let mut body = Map::new();
+                if let Some(current) = files[i].get("pool_refill_route") {
+                    let a = &accounts[i];
+                    let desired = if a["creditsKnown"] == true && a["status"] == "available" && a["routingStatus"] == "ready" {
+                        &a["refillRoute"]
+                    } else {
+                        &Value::Null
+                    };
+                    let until = js::date_parse_value(current.get("until"));
+                    let lease_still_good = !desired.is_null()
+                        && current["family"] == desired["family"] && current["allowOther"] == desired["allowOther"]
+                        && until > now + 60_000.0 && until <= js::date_parse_value(desired.get("until"));
+                    if current != desired && !lease_still_good {
+                        body.insert("pool_refill_route".into(), desired.clone());
+                    }
+                }
                 if !obj::strict_eq(at(&accounts[i], "priority"), Some(&json!(priority))) {
-                    let mut body = Map::new();
+                    body.insert("priority".into(), json!(priority));
+                }
+                if !body.is_empty() {
                     if let Some(n) = at(&accounts[i], "name") {
                         body.insert("name".into(), n.clone());
                     }
-                    body.insert("priority".into(), json!(priority));
                     io.management("auth-files/fields", Some(&Value::Object(body)), Some("PATCH")).await?;
                     put(&mut accounts[i], "priority", json!(priority));
                 }
@@ -483,7 +502,6 @@ impl Refresh {
         put(state, "accounts", Value::Array(accounts.clone()));
         put(state, "checkedAt", json!(js::iso(now)));
         put(state, "error", Value::Null);
-        let loaded = io.load_policies().await;
         let mut policies: Vec<CyclePolicy> = Vec::new();
         for p in PROVIDERS.iter() {
             let Some(reset) = loaded.iter().find(|r| r.provider == p.id).cloned() else { continue };
@@ -588,7 +606,7 @@ impl Refresh {
     }
 
     /// One account's read (`refreshAccount`). Never fails: every failure is on the account.
-    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value, force_plan: bool) -> Value {
+    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value, force_plan: bool, claude_policy: Option<&ResetPolicy>) -> Value {
         let io = cycle.io;
         let mut a = adapters::create_account(file);
         let saved = js::values(at(state, "accounts"))
@@ -628,7 +646,10 @@ impl Refresh {
             Err(e) => self.recovery_error(io, &mut a, e).await,
         }
         if let Some(usage) = usage.filter(|u| js::truthy(Some(u))) {
-            let bank = adapters::read_bank(cycle, file, &usage, io.now()).await;
+            let bank = adapters::read_bank(cycle, file, &usage, io.now(), claude_policy).await;
+            if let Some(route) = bank.route {
+                put(&mut a, "refillRoute", route);
+            }
             put(&mut a, "creditsKnown", json!(bank.known));
             put(&mut a, "credits", bank.credits);
             put(&mut a, "creditCount", bank.count);
