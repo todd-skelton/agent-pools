@@ -451,6 +451,18 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
         assert_eq!(new["planCheckedAt"], old["planCheckedAt"], "other plan reads stay cached");
     }
     assert_eq!(fake.trace.lock().unwrap().saves.last().unwrap()["accounts"][1]["plan"], accounts[1]["plan"]);
+    // An ordinary poll also rechecks billing when usage reports a different tier.
+    // A coarse hint alone must not become the account's weight.
+    let mut routes = fake.routes.lock().unwrap();
+    let usage = routes.values_mut().find(|v| v.get("rate_limit").is_some()).unwrap();
+    usage["plan_type"] = json!("changed-hint");
+    let subscription = routes.iter_mut().find(|(k, _)| k.ends_with("subscriptions?account_id=acct-2")).unwrap().1;
+    subscription["plan_type"] = json!("plus");
+    drop(routes);
+    *fake.clock.lock().unwrap() += 1_000.0;
+    refresh.refresh(&mut state, &fake).await;
+    assert_eq!(state["accounts"][1]["weeklyPlanWeight"]["plan"], "plus");
+    assert_eq!(state["accounts"][1]["weeklyPlanWeight"]["weight"], 1.0);
 }
 
 fn sorted(vs: &[Value]) -> Vec<String> {

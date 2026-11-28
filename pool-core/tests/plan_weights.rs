@@ -1,11 +1,45 @@
 use pool_core::forecast::{replay_samples, supply_for};
 use pool_core::{
     forecast, js,
-    plan_weight::{resolve, FIELD},
+    plan_weight::{assign, resolve, weekly_allowance, FIELD, OBSERVATION},
     refresh::{adapters::claude_plan, notify::usage_samples},
     value,
 };
 use serde_json::{json, Map, Value};
+
+#[test]
+fn learns_and_revises_an_unlisted_tier_from_common_weekly_allowances() {
+    let now = 1_800_000_000_000.;
+    let obs = |plan, usd| {
+        json!({"provider":"claude","plan":{"plan":plan},
+        "weeklyAllowanceObservation":{"plan":plan,"usd":usd,"observedAt":js::iso(now)}})
+    };
+    let peer = json!({"provider":"claude","plan":{"plan":"future"}});
+    let mut a = [obs("pro", 15), obs("future", 105), peer];
+    let config = json!({});
+    assign(&mut a, &config, now, forecast::HOUR);
+    assert_eq!(a[1][FIELD], a[2][FIELD]);
+    assert_eq!(a[1][FIELD]["weight"], 7.);
+    assert_eq!(a[1][FIELD]["source"], "provider-weekly");
+    a[1][OBSERVATION]["usd"] = json!(135);
+    assign(&mut a, &config, now, forecast::HOUR);
+    assert_eq!(a[2][FIELD]["weight"], 9.);
+    assign(&mut a, &config, now + 2. * forecast::HOUR, forecast::HOUR);
+    assert!(a[2][FIELD]["weight"].is_null());
+    a[2][OBSERVATION] = obs("future", 30)[OBSERVATION].clone();
+    assign(&mut a, &config, now, forecast::HOUR);
+    assert_eq!(a[1][FIELD]["source"], "conflicting-weekly-allowances");
+    assert_eq!(a[1][FIELD], a[2][FIELD]);
+    assign(&mut a, &json!({"claude:future":8}), now, forecast::HOUR);
+    assert_eq!(a[1][FIELD]["weight"], 8.);
+    assert_eq!(a[1][FIELD], a[2][FIELD]);
+    let usage = json!({"seven_day":{"limit_dollars":null,"used_dollars":12},
+        "extra_usage":{"monthly_limit":300},"seven_day_opus":{"limit_dollars":90}});
+    assert_eq!(weekly_allowance(&json!("claude"), &usage), None);
+    let usage = json!({"seven_day":{"limit_dollars":100}});
+    assert_eq!(weekly_allowance(&json!("claude"), &usage), Some(100.));
+    assert_eq!(weekly_allowance(&json!("codex"), &usage), None);
+}
 
 fn account(id: &str, plan: &str, weight: Value) -> Value {
     json!({"provider":"codex","id":id,"plan":{"plan":plan},

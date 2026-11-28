@@ -1781,7 +1781,8 @@ impl<'a> Ctx<'a> {
             let baseline = if a["provider"] == "codex" { "Plus" } else { "Pro" };
             rows.push(kv("Plan weight", match pool_core::plan_weight::units(stamp) {
                 Some(w) => format!("{}x {baseline} weekly allowance ({})", js::number_to_string(w), match stamp["source"].as_str() {
-                    Some("tier-estimate") => "estimated", Some("plan-config") => "configured", Some("baseline") => "baseline", _ => "published"
+                    Some("tier-estimate") => "estimated", Some("plan-config") => "configured", Some("baseline") => "baseline",
+                    Some("provider-weekly") => "provider allowance", _ => "published"
                 }),
                 None => match (a["provider"].as_str(), stamp["plan"].as_str()) {
                     (Some(p), Some(t)) => format!("Unknown weekly allowance; check capacityForecast.planWeights[{p}:{t}]"),

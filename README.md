@@ -114,7 +114,17 @@ weekly multipliers are 5 and 10, respectively. These are not model-specific or f
 
 For a new or revised tier, set `capacityForecast.planWeights["<provider>:<reported plan>"]`
 in `state/install.json` to its weekly allowance divided by the provider's baseline.
-The next refresh applies the change to **every** matching account; no restart or rename
+Claude tiers can also be calibrated automatically when `seven_day.limit_dollars` is
+reported. The pool compares only positive, recent all-model weekly allowances with a
+same-provider Pro baseline (or consistent published/configured anchors); a reading from
+one account applies to peers on the same tier. A changed allowance triggers a billing
+recheck. Nulls, expired observations and conflicting denominators are not a calibration.
+Explicit plan settings take precedence.
+
+For Codex, a changed `plan_type` on a usage poll requests a fresh billing read.
+The usage hint can be less specific than billing, so it never assigns a tier on its own.
+
+The next refresh applies a configured change to **every** matching account; no restart or rename
 is needed. Pro 500 (`codex:promax`) and other tiers without a supported weekly ratio show
 unknown until configured. An enabled account with an unknown weight suppresses weighted
 guidance for that provider, not ordinary account availability. Prices never supply a ratio.
