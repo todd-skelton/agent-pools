@@ -210,9 +210,10 @@ pub fn Action<'a>(a: &'a Act, sm: bool) -> impl Render {
             Act::Go { text, view: View::Overview, anchor: None } => <Button variant={look(false)} size={size}><a href={url::Overview}>{text}</a></Button>,
             Act::Go { text, view: View::Policy, anchor: None } => <Button variant={look(false)} size={size}><a href={url::Policy}>{text}</a></Button>,
             Act::Live { text, primary, writable: false, .. } => <Button variant={look(*primary)} size={size}><button type="button" disabled title={READ_ONLY}>{text}</button></Button>,
-            Act::Live { text, primary, does: Does::Refresh { open }, .. } => {
+            Act::Live { text, primary, does: Does::Refresh { open, plan }, .. } => {
                 <form class={Form} method="post" action={url::RefreshNow}>
                     if let Some(id) = open { <input type="hidden" name="open" value={id}> }
+                    if *plan { <input type="hidden" name="plan" value="true"> }
                     <Button variant={look(*primary)} size={size}><button type="submit">{text}</button></Button>
                 </form>
             }

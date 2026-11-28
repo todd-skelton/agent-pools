@@ -370,8 +370,15 @@ impl Refresh {
     /// An explicit Claude refill is checked against the confirmed snapshot, then against
     /// the newly read provider offer. Only this cycle owns the journal.
     pub async fn refresh_with_refill<I: Io>(&mut self, state: &mut Value, io: &I, manual: Option<&manual::Refill>) -> Outcome {
+        self.refresh_with_requests(state, io, manual, &HashSet::new()).await
+    }
+
+    /// Run a normal cycle, ignoring the plan cache for the requested account IDs only.
+    pub async fn refresh_with_requests<I: Io>(
+        &mut self, state: &mut Value, io: &I, manual: Option<&manual::Refill>, force_plans: &HashSet<String>,
+    ) -> Outcome {
         let confirmed = manual.is_some_and(|r| r.confirmed_in(state, io.now()));
-        match self.cycle(state, io, manual, confirmed).await {
+        match self.cycle(state, io, manual, confirmed, force_plans).await {
             Ok(outcome) => outcome,
             Err(e) => {
                 put(state, "error", json!(e.message));
@@ -391,7 +398,9 @@ impl Refresh {
         }
     }
 
-    async fn cycle<I: Io>(&mut self, state: &mut Value, io: &I, manual: Option<&manual::Refill>, confirmed: bool) -> Result<Outcome, Failure> {
+    async fn cycle<I: Io>(
+        &mut self, state: &mut Value, io: &I, manual: Option<&manual::Refill>, confirmed: bool, force_plans: &HashSet<String>,
+    ) -> Result<Outcome, Failure> {
         let listing = io.management("auth-files", None, None).await?;
         let files: Vec<Value> = match at(&listing, "files") {
             Some(Value::Array(fs)) => fs
@@ -406,7 +415,10 @@ impl Refresh {
         let mut accounts = {
             let cycle = Cycle { io, refresh: self };
             let saved: &Value = state;
-            futures_util::future::join_all(files.iter().map(|f| self.refresh_account(&cycle, saved, f))).await
+            futures_util::future::join_all(files.iter().map(|f| {
+                let force_plan = str_at(f, "id").is_some_and(|id| force_plans.contains(id));
+                self.refresh_account(&cycle, saved, f, force_plan)
+            })).await
         };
         let now = io.now();
         for a in accounts.iter_mut() {
@@ -569,7 +581,7 @@ impl Refresh {
     }
 
     /// One account's read (`refreshAccount`). Never fails: every failure is on the account.
-    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value) -> Value {
+    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value, force_plan: bool) -> Value {
         let io = cycle.io;
         let mut a = adapters::create_account(file);
         let saved = js::values(at(state, "accounts"))
@@ -621,7 +633,7 @@ impl Refresh {
                 put(&mut a, "creditsUpdatedAt", json!(cycle.iso()));
             }
         }
-        self.refresh_plan(cycle, &mut a, file, previous_plan.as_ref()).await;
+        self.refresh_plan(cycle, &mut a, file, previous_plan.as_ref(), force_plan).await;
         a
     }
 
@@ -633,7 +645,7 @@ impl Refresh {
 
     /// `refreshPlan(a, file, previous)`: the plan and price every `planTtlMs` (or
     /// `planRetryMs` after a failure), the last known plan kept in between and on failure.
-    async fn refresh_plan<I: Io>(&self, cycle: &Cycle<'_, I>, a: &mut Value, file: &Value, previous: Option<&Value>) {
+    async fn refresh_plan<I: Io>(&self, cycle: &Cycle<'_, I>, a: &mut Value, file: &Value, previous: Option<&Value>, force: bool) {
         for k in ["plan", "planCheckedAt", "planError"] {
             if let Some(v) = previous.and_then(|p| at(p, k)).filter(|v| js::truthy(Some(v))) {
                 put(a, k, v.clone());
@@ -645,7 +657,7 @@ impl Refresh {
         }
         let last = js::coalesce([at(a, "planCheckedAt")]).map_or(f64::NAN, |v| js::date_parse_value(Some(v)));
         let wait = if js::truthy(at(a, "planError")) { o.plan_retry_ms } else { o.plan_ttl_ms };
-        if last.is_finite() && cycle.now() - last < wait {
+        if !force && last.is_finite() && cycle.now() - last < wait {
             return;
         }
         put(a, "planCheckedAt", json!(cycle.iso()));

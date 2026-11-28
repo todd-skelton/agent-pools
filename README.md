@@ -301,6 +301,10 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   submit-on-paste. Measured on 2026-10-27: Codex and Claude sign-ins started from the copy's
   pages reached the stand-in (`codex-auth-url`, `oauth-callback`, `anthropic-auth-url`), each
   start and a row's "Refresh usage" ran a cycle, and the banner followed a navigation;
+- after a subscription change, open its row on **Accounts** and select **Refresh plan** to
+  bypass that account's plan cache in the next cycle. **Plan last read** shows the last
+  successful check; if the provider read fails, the row keeps the previous plan and shows
+  the error. **Refresh usage** continues to use the normal plan cache;
 - the proxy watch (pool-service.mjs `checkProxy`, every 10 s): the stand-in's health, its outage
   hold counters (`holds` on `/api/status`, `holdSince` saved with the state, start and clear
   logged and toasted), and the first refresh when the proxy was not up at start;

@@ -450,24 +450,35 @@ async fn build_summary(shadow: &Shared) -> corten::Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// What a refresh form sends: the account whose row it was on, to go back to.
+/// The account whose row to return to, and whether to force a plan read for it.
 #[derive(serde::Deserialize)]
 struct RefreshInput {
     open: Option<String>,
+    #[serde(default)]
+    plan: bool,
 }
 
 /// `POST /refresh`: a refresh cycle now, on a copy (`run-copy`), then back to the overview, or
 /// to the account's row when the form was on one; the read-only shadow has no write side and
 /// answers 404.
 async fn refresh_now(req: Req, State(shadow): State<Shared>, _owner: Caller<Owner>, Form(input): Form<RefreshInput>) -> HtmlResult {
-    let Some(trigger) = shadow.writer.get() else {
+    let Some(copy) = shadow.copy.get() else {
         return Err(corten::Error::new("This shadow only reads; refresh on the live dashboard").with_status(StatusCode::NOT_FOUND));
     };
-    if shadow.copy.get().is_some_and(|c| c.closing()) {
+    if copy.closing() {
         return Err(corten::Error::new("Service stopping").with_status(StatusCode::SERVICE_UNAVAILABLE));
     }
-    trigger.request();
-    match input.open.as_deref().filter(|id| !id.is_empty()) {
+    let open = input.open.as_deref().filter(|id| !id.is_empty());
+    if input.plan {
+        let id = open.ok_or_else(|| corten::Error::new("Select an account to refresh its plan").with_status(StatusCode::BAD_REQUEST))?;
+        if !js::values(copy.io.memory.pool().get("accounts")).iter().any(|a| a["id"] == id && !js::truthy(a.get("disabled"))) {
+            return Err(corten::Error::new("Active account not found").with_status(StatusCode::NOT_FOUND));
+        }
+        copy.trigger.refresh_plan(id);
+    } else {
+        copy.trigger.request();
+    }
+    match open {
         Some(id) => req.redirect(&url::Accounts { filter: None, open: Some(id) }.at(crate::dash::views::AcctId(id))),
         None => req.redirect(&url::Overview),
     }

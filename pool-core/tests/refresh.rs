@@ -361,6 +361,48 @@ async fn manual_refills_use_only_the_confirmed_offer_and_journal_once() {
     }
 }
 
+#[tokio::test]
+async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
+    let doc = traces();
+    let fixture = &doc["traces"].as_array().unwrap().iter().find(|t| t["name"] == "plan-reads").unwrap()["scenario"];
+    let fake = Fake {
+        clock: Mutex::new(doc["t0"].as_f64().unwrap()), files: Mutex::new(fixture["files"].clone()),
+        routes: Mutex::new(fixture["routes"].as_object().unwrap().clone()), counts: Default::default(),
+        hooks: Default::default(), trace: Default::default(), uuids: Default::default(),
+        config: json!({}), versions: fixture["versions"].clone(), org: None,
+    };
+    let mut state = json!({"accounts":[], "resetAutomation":false});
+    migrate_state(&mut state);
+    let mut refresh = Refresh::new(Options { read_plans: true, ..Default::default() }, &state);
+    refresh.refresh(&mut state, &fake).await;
+    let original = state["accounts"].as_array().unwrap().clone();
+    let id = original[1]["id"].as_str().unwrap();
+    let force = HashSet::from([id.to_owned()]);
+    assert_eq!(original[1]["plan"]["plan"], "prolite");
+    let url = fake.routes.lock().unwrap().iter().find(|(_, v)| v["plan_type"] == "prolite").unwrap().0.clone();
+    fake.routes.lock().unwrap().insert(url.clone(), json!({"status_code":403,"body":"{}"}));
+    *fake.clock.lock().unwrap() += 1_000.0;
+    refresh.refresh_with_requests(&mut state, &fake, None, &force).await;
+    let account = &state["accounts"][1];
+    assert!(account["planError"].is_string(), "the forced provider read failed");
+    assert_eq!(account["plan"], original[1]["plan"], "keep the last successful read");
+    assert_eq!(account["planCheckedAt"], js::iso(fake.now()));
+    fake.routes.lock().unwrap().insert(url, json!({"plan_type":"pro","billing_period":"monthly","billing_currency":"USD"}));
+    *fake.clock.lock().unwrap() += 1_000.0;
+    refresh.refresh(&mut state, &fake).await;
+    assert!(state["accounts"][1]["planError"].is_string(), "ordinary refresh honors retry backoff");
+    refresh.refresh_with_requests(&mut state, &fake, None, &force).await;
+    let accounts = state["accounts"].as_array().unwrap();
+    assert_eq!(accounts[1]["plan"]["label"], "ChatGPT Pro 200");
+    assert_eq!(accounts[1]["plan"]["price"]["usdPerMonth"], 200);
+    assert_eq!(accounts[1]["plan"]["readAt"], js::iso(fake.now()));
+    assert!(accounts[1].get("planError").is_none());
+    for (new, old) in accounts.iter().zip(&original).filter(|(a, _)| a["id"] != id) {
+        assert_eq!(new["planCheckedAt"], old["planCheckedAt"], "other plan reads stay cached");
+    }
+    assert_eq!(fake.trace.lock().unwrap().saves.last().unwrap()["accounts"][1]["plan"], accounts[1]["plan"]);
+}
+
 fn sorted(vs: &[Value]) -> Vec<String> {
     let mut t = texts(vs);
     t.sort();

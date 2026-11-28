@@ -17,8 +17,9 @@ pub mod models;
 pub mod publisher;
 pub mod report;
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -121,7 +122,8 @@ pub struct Trigger {
     requested: AtomicBool,
     running: AtomicBool,
     notify: Notify,
-    refills: std::sync::Mutex<Refills>,
+    refills: Mutex<Refills>,
+    plans: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -139,8 +141,7 @@ impl Trigger {
         let (tx, rx) = tokio::sync::oneshot::channel();
         refills.active_account = Some(request.account.clone());
         refills.queued = Some((request, tx));
-        self.requested.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.wake();
         Some(rx)
     }
 
@@ -152,13 +153,24 @@ impl Trigger {
         refills.results.get(account).cloned()
     }
 
+    /// Queue the account even if a cycle is already running and may have read its plan.
+    pub fn refresh_plan(&self, account: &str) {
+        if self.plans.lock().unwrap().insert(account.to_owned()) {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
     /// Asks for a cycle now. False when one is already running (the request joins it).
     pub fn request(&self) -> bool {
         if self.running.load(Ordering::SeqCst) {
             return false;
         }
-        self.requested.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.wake();
         true
     }
 }
@@ -221,7 +233,8 @@ impl<F: Fn() + Send> Check for Cycle<F> {
         // The proxy watch's holdSince, as the one state object pool-service.mjs shares holds it.
         self.health.apply(&mut self.state);
         let manual = self.trigger.refills.lock().unwrap().queued.take();
-        let outcome = self.refresh.refresh_with_refill(&mut self.state, &*self.io, manual.as_ref().map(|m| &m.0)).await;
+        let plans = std::mem::take(&mut *self.trigger.plans.lock().unwrap());
+        let outcome = self.refresh.refresh_with_requests(&mut self.state, &*self.io, manual.as_ref().map(|m| &m.0), &plans).await;
         if let Some((request, tx)) = manual {
             let result = request.result(&self.state);
             let mut refills = self.trigger.refills.lock().unwrap();
