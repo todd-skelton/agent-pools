@@ -35,7 +35,7 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Does {
     /// A refresh cycle (`refreshNow`), then back to the account's row when there is one.
-    Refresh { open: Option<String> },
+    Refresh { open: Option<String>, plan: bool },
     /// The sign-in steps (`openSignin(p, id)`).
     Signin { provider: Option<String>, account: Option<String> },
 }
@@ -156,7 +156,7 @@ impl<'a> Ctx<'a> {
 
     /// `act(text, "refresh")`
     pub fn refresh(&self, text: impl Into<String>, open: Option<String>) -> Act {
-        Act::Live { text: text.into(), primary: false, does: Does::Refresh { open }, writable: self.writable }
+        Act::Live { text: text.into(), primary: false, does: Does::Refresh { open, plan: false }, writable: self.writable }
     }
 
     /// `act(text, "signin", { p, id })`
@@ -1443,7 +1443,7 @@ pub struct Detail {
     pub plan: Vec<KV>,
     pub notes: Vec<String>,
     pub id: String,
-    /// "Refresh usage", then "Sign in again" (primary) or "Reconnect".
+    /// Usage and plan refreshes, and sign-in.
     pub acts: Vec<Act>,
 }
 
@@ -1718,6 +1718,9 @@ impl<'a> Ctx<'a> {
             Some(pr) => KV { key: "Price".into(), value: format!("{}/mo", usd(pr.usd, 0)), note: Some(format!("({})", source_text(&pr.source))) },
             None => kv("Price", "unknown".into()),
         });
+        if self.writable && truthy(get(plan, "readAt")) {
+            rows.push(kv("Plan last read", self.dt(get(plan, "readAt"))));
+        }
         if truthy(get(plan, "renewsAt")) {
             rows.push(kv(if s_eq(get(plan, "status"), "ends") { "Ends" } else { "Renews" }, self.dt(get(plan, "renewsAt"))));
         }
@@ -1772,6 +1775,22 @@ impl<'a> Ctx<'a> {
         .filter(|s| !s.is_empty())
         .collect();
         let ml = a.get("modelList");
+        let id = a.get("id").and_then(Value::as_str);
+        let mut acts = vec![self.refresh("Refresh usage", id.map(str::to_string))];
+        if self.writable && let Some(id) = id.filter(|id| !id.is_empty() && !truthy(a.get("disabled"))) {
+            acts.push(Act::Live {
+                text: "Refresh plan".into(),
+                primary: false,
+                does: Does::Refresh { open: Some(id.into()), plan: true },
+                writable: true,
+            });
+        }
+        acts.push(self.signin(
+            if reauth_needed(a) { "Sign in again" } else { "Reconnect" },
+            reauth_needed(a),
+            a.get("provider").and_then(Value::as_str),
+            id,
+        ));
         Detail {
             review_refill: self.writable && a["provider"] == "claude" && a["disabled"] != true
                 && a["creditsKnown"] == true && (n(a.get("creditCount")) > 0.0 || n(a.get("modelCreditCount")) > 0.0),
@@ -1782,15 +1801,7 @@ impl<'a> Ctx<'a> {
             plan: rows,
             notes,
             id: text(a.get("id")),
-            acts: vec![
-                self.refresh("Refresh usage", a.get("id").and_then(Value::as_str).map(str::to_string)),
-                self.signin(
-                    if reauth_needed(a) { "Sign in again" } else { "Reconnect" },
-                    reauth_needed(a),
-                    a.get("provider").and_then(Value::as_str),
-                    a.get("id").and_then(Value::as_str),
-                ),
-            ],
+            acts,
         }
     }
 

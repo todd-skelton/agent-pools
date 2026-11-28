@@ -119,6 +119,27 @@ async fn overlapping_requests_share_one_check_and_the_delay_starts_on_completion
 }
 
 #[tokio::test(start_paused = true)]
+async fn plan_requests_during_a_check_wake_the_next_cycle() {
+    let trigger = Arc::new(Trigger::default());
+    let mut check = Scripted::new([]);
+    let finish = Arc::new(Notify::new());
+    check.hold = Some(finish.clone());
+    let task = spawn(trigger.clone(), delays(120, 30, 3), true, check.clone()).await;
+    settle().await;
+    assert_eq!(check.calls(), secs(&[0]));
+    trigger.refresh_plan("a.json");
+    trigger.refresh_plan("a.json");
+    trigger.refresh_plan("b.json");
+    assert_eq!(*trigger.plans.lock().unwrap(), std::collections::HashSet::from(["a.json".to_owned(), "b.json".to_owned()]));
+    tokio::time::sleep(S).await;
+    assert_eq!(check.calls(), secs(&[0]), "the active check is not interrupted");
+    finish.notify_one();
+    settle().await;
+    assert_eq!(check.calls(), secs(&[0, 1]), "the queued accounts do not wait for the next timer");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_degraded_check_comes_back_after_the_short_delay_and_a_clean_one_after_the_full_one() {
     let check = Scripted::new([(true, false), (false, false), (false, true), (false, false)]);
     let task = spawn(Arc::new(Trigger::default()), delays(120, 30, 3), true, check.clone()).await;

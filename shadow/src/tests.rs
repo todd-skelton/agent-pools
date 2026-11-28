@@ -289,6 +289,9 @@ async fn pages_render() {
     let (status, page) = get(router(&t), &format!("/accounts?open={id}")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Quota windows") && page.contains(&format!("<code>{id}</code>")), "{id} is open");
+    assert!(!page.contains(r#"name="plan" value="true""#), "read-only rows do not post plan refreshes");
+    let (status, _, _) = send_form(router(&t), "/refresh", &format!("plan=true&open={}", enc(&id))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, page) = get(router(&t), "/parity").await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page.contains("Recent checks"));
@@ -597,9 +600,22 @@ async fn a_copys_dashboard_signs_in_and_refreshes_through_the_stand_in() {
     assert!(home.contains(r#"<div id="finish" class="dash__finish" hidden></div>"#), "cancelled");
 
     let id = shadow.install.json("state/pool-state.json").unwrap()["accounts"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (status, row) = get(app.clone(), &format!("/accounts?open={}", enc(&id))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(row.contains("Refresh plan") && row.contains(r#"name="plan" value="true""#) && row.contains("Plan last read"));
     let (status, _, location) = send_form(app.clone(), "/refresh", &format!("open={}", enc(&id))).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(location.as_deref().is_some_and(|l| l.starts_with("/accounts?open=") && l.contains("#acct-")), "{location:?}");
+    let plan = format!("plan=true&open={}", enc(&id));
+    let (status, _, plan_location) = send_form(app.clone(), "/refresh", &plan).await;
+    assert_eq!((status, plan_location), (StatusCode::SEE_OTHER, location));
+    for (body, expected) in [("plan=true", StatusCode::BAD_REQUEST), ("plan=true&open=missing.json", StatusCode::NOT_FOUND)] {
+        assert_eq!(send_form(app.clone(), "/refresh", body).await.0, expected);
+    }
+    let forged = Request::builder().method("POST").uri("/refresh").header("host", "localhost")
+        .header("origin", "https://example.invalid").header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(plan)).unwrap();
+    assert_eq!(app.clone().oneshot(forged).await.unwrap().status(), StatusCode::FORBIDDEN);
     let (status, _, location) = send_form(app.clone(), "/refresh", "").await;
     assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/")));
     std::fs::remove_file(t.dir.join("logs/fake-proxy.jsonl")).unwrap();
@@ -688,6 +704,7 @@ async fn the_tailnet_reads_and_only_its_owner_writes() {
         assert_eq!(status(app.clone(), send("GET", "/refill", login, form, "")).await, StatusCode::FORBIDDEN);
         assert_eq!(status(app.clone(), send("POST", "/refill", login, form, "account=a&grant=g&scope=full&observed=x")).await, StatusCode::FORBIDDEN);
         assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "")).await, StatusCode::FORBIDDEN, "{login:?}");
+        assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "plan=true&open=missing.json")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/signin", login, form, "provider=codex")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/api/refresh", login, "application/json", "{}")).await, StatusCode::FORBIDDEN, "{login:?}");
     }
