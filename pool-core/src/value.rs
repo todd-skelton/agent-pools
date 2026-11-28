@@ -714,7 +714,7 @@ impl<'a> WeightTimeline<'a> {
         }
         for e in result.epochs.values_mut() {
             e.sort_by(|a, b| a.0.total_cmp(&b.0));
-            e.dedup_by(|a, b| a.1 == b.1);
+            e.dedup_by(|a, b| plan_weight::same_basis(Some(a.1), Some(b.1)));
         }
         result
     }
@@ -2037,7 +2037,7 @@ pub fn build_usage_reports(
                 }).sum();
             let used_units = if !history.versioned.contains(provider.as_str()) {
                 current_weight.unwrap_or(f64::NAN) * used_percent / 100.0
-            } else if missing || current_weight.is_none() { f64::NAN } else { known_units };
+            } else if missing || (current_weight.is_none() && known_units == 0.0) { f64::NAN } else { known_units };
             let predicted = (agg.unpriced == 0.0).then(|| est_units(&provider, &agg.usd_by_model)).flatten();
             let (monthly, plan_price_source) = plan_price(&id, &provider);
             let plan_per_window = monthly.map(|m| ((m * 12.0) / 52.0) * weeks);

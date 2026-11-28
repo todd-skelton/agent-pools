@@ -154,7 +154,7 @@ pub fn usage_samples(previous: &[Value], accounts: &[Value], at_ms: f64) -> Vec<
         }
         let before = previous.iter().rev().find(|p| key(p) == key(a));
         let stamp = a.get(crate::plan_weight::FIELD);
-        let same_basis = before.and_then(|b| b.get(crate::plan_weight::FIELD)) == stamp
+        let same_basis = crate::plan_weight::same_basis(before.and_then(|b| b.get(crate::plan_weight::FIELD)), stamp)
             && !(stamp.is_some() && before.is_some_and(|b| b["usageStale"] == true || b["status"] == "unknown" || b["disabled"] == true));
         for w in js::values(at(a, "quotaWindows")) {
             let Some(used) = js::finite(at(w, "used")) else { continue };

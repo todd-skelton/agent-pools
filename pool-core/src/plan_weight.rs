@@ -6,6 +6,16 @@ use std::collections::HashMap;
 pub const FIELD: &str = "weeklyPlanWeight";
 pub const OBSERVATION: &str = "weeklyAllowanceObservation";
 
+/// A new source for the same tier and numeric allowance does not change the
+/// denominator. Missing stamps, on the other hand, are the old unit system.
+pub fn same_basis(left: Option<&Value>, right: Option<&Value>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a["plan"] == b["plan"] && units(a) == units(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Only the common seven-day allowance is comparable. Not extra_usage, a model cap,
 /// remaining dollars, checkout price or a reset credit's price.
 pub fn weekly_allowance(provider: &Value, usage: &Value) -> Option<f64> {

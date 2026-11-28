@@ -361,7 +361,7 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
         let Some((prev_used, prev_reset, prev_basis)) = prev else {
             continue;
         };
-        if prev_basis != stamped { continue; }
+        if !plan_weight::same_basis(prev_basis, stamped) { continue; }
         let moved =
             matches!((reset_at, prev_reset), (Some(r), Some(p)) if (r - p).abs() > RESET_JITTER_MS);
         let delta = if moved || used < prev_used {
