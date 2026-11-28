@@ -141,6 +141,7 @@ impl Fake {
 }
 
 impl Io for Fake {
+    fn plan_weights(&self) -> Option<Value> { self.hook("planWeights") }
     fn now(&self) -> f64 {
         *self.clock.lock().unwrap()
     }
@@ -416,6 +417,7 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
         hooks: Default::default(), trace: Default::default(), uuids: Default::default(),
         config: json!({}), versions: fixture["versions"].clone(), org: None,
     };
+    fake.hooks.lock().unwrap().insert("planWeights".into(), json!({"codex:pro":18}));
     let mut state = json!({"accounts":[], "resetAutomation":false});
     migrate_state(&mut state);
     let mut refresh = Refresh::new(Options { read_plans: true, ..Default::default() }, &state);
@@ -424,6 +426,7 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
     let id = original[1]["id"].as_str().unwrap();
     let force = HashSet::from([id.to_owned()]);
     assert_eq!(original[1]["plan"]["plan"], "prolite");
+    assert_eq!(original[1]["weeklyPlanWeight"]["weight"], 10.0);
     let url = fake.routes.lock().unwrap().iter().find(|(_, v)| v["plan_type"] == "prolite").unwrap().0.clone();
     fake.routes.lock().unwrap().insert(url.clone(), json!({"status_code":403,"body":"{}"}));
     *fake.clock.lock().unwrap() += 1_000.0;
@@ -431,6 +434,7 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
     let account = &state["accounts"][1];
     assert!(account["planError"].is_string(), "the forced provider read failed");
     assert_eq!(account["plan"], original[1]["plan"], "keep the last successful read");
+    assert_eq!(account["weeklyPlanWeight"], original[1]["weeklyPlanWeight"]);
     assert_eq!(account["planCheckedAt"], js::iso(fake.now()));
     fake.routes.lock().unwrap().insert(url, json!({"plan_type":"pro","billing_period":"monthly","billing_currency":"USD"}));
     *fake.clock.lock().unwrap() += 1_000.0;
@@ -439,6 +443,7 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
     refresh.refresh_with_requests(&mut state, &fake, None, &force).await;
     let accounts = state["accounts"].as_array().unwrap();
     assert_eq!(accounts[1]["plan"]["label"], "ChatGPT Pro 200");
+    assert_eq!(accounts[1]["weeklyPlanWeight"]["weight"], 18.0);
     assert_eq!(accounts[1]["plan"]["price"]["usdPerMonth"], 200);
     assert_eq!(accounts[1]["plan"]["readAt"], js::iso(fake.now()));
     assert!(accounts[1].get("planError").is_none());

@@ -1326,15 +1326,15 @@ pub fn build_usage_reports(
 
     // Sample streams (weekly all-models window per provider) per account.
     let mut sample_streams: Ordered<Vec<Reading>> = Ordered::default();
-    for s in samples {
-        let s = Some(s);
+    for sample in samples {
+        let s = Some(sample);
         let weekly = match js::get(s, "provider").and_then(Value::as_str) {
             Some("claude") => "limit:1",
             Some("codex") => "codex:primary_window",
             _ => continue,
         };
-        let weekly_match = if s.unwrap().get(FIELD).is_some() {
-            s.unwrap()["common"] == true && s.unwrap()["durationSeconds"].as_f64() == Some(604800.0)
+        let weekly_match = if sample.get(FIELD).is_some() {
+            crate::forecast::common_weekly_window(sample)
         } else { js::get(s, "window").and_then(Value::as_str) == Some(weekly) };
         if !weekly_match {
             continue;

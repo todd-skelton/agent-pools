@@ -330,17 +330,19 @@ pub fn claude_plan(profile: &Value) -> Option<Value> {
     let tier = js::get(org, "rate_limit_tier").and_then(Value::as_str).unwrap_or("");
     let kind = js::get(org, "organization_type").and_then(Value::as_str).unwrap_or("");
     let account = at(profile, "account");
-    let plan = if !tier.is_empty() {
-        // Keep future tier identities instead of folding every new Max tier into "max".
-        tier.strip_prefix("default_claude_").unwrap_or(tier)
-    } else if kind == "claude_ultra" {
-        "ultra"
-    } else if kind == "claude_max" || js::get(account, "has_claude_max") == Some(&Value::Bool(true)) {
+    // A specific rate tier distinguishes subscriptions inside an umbrella organization
+    // type. Generic rate metadata doesn't supersede the reported subscription.
+    let plan = if !matches!(tier, "" | "default" | "default_claude_ai") {
+        tier.strip_prefix("default_claude_ai_")
+            .or_else(|| tier.strip_prefix("default_claude_")).unwrap_or(tier)
+    } else if let Some(plan) = kind.strip_prefix("claude_").filter(|s| !s.is_empty() && *s != "ai") {
+        plan
+    } else if js::get(account, "has_claude_max") == Some(&Value::Bool(true)) {
         "max"
-    } else if kind == "claude_pro" || js::get(account, "has_claude_pro") == Some(&Value::Bool(true)) {
+    } else if js::get(account, "has_claude_pro") == Some(&Value::Bool(true)) {
         "pro"
     } else {
-        kind.strip_prefix("claude_").filter(|s| !s.is_empty())?
+        return None;
     };
     let (label, amount) = match plan {
         "pro" => ("Claude Pro", Some(20)),

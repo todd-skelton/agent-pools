@@ -212,6 +212,10 @@ fn inside(path: &Path, dir: &Path) -> bool {
 }
 
 impl Io for FileIo {
+    fn check_forecast_basis(&self, accounts: &[Value]) {
+        self.publisher.check_basis(accounts);
+    }
+
     fn plan_weights(&self) -> Option<Value> {
         let mut last = self.plan_weights.lock().unwrap();
         if let Some(settings) = self.install() {

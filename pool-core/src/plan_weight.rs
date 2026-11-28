@@ -1,11 +1,21 @@
 //! Weekly capacity in units of one Plus (Codex) or Pro (Claude) allowance.
 //! The observation, not today's billing record, owns the denominator of a percentage.
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const FIELD: &str = "weeklyPlanWeight";
 
+pub fn roster_basis(accounts: &[Value]) -> Option<Value> {
+    let catalog: Map<_, _> = accounts
+        .iter()
+        .filter_map(|a| Some((a["id"].as_str()?.to_owned(), a.get(FIELD)?.clone())))
+        .collect();
+    (!catalog.is_empty()).then_some(Value::Object(catalog))
+}
+
 pub fn units(stamp: &Value) -> Option<f64> {
-    stamp["weight"].as_f64().filter(|n| n.is_finite() && *n > 0.0)
+    stamp["weight"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0)
 }
 
 /// `capacityForecast.planWeights` is keyed by provider and billing plan, never auth ID.

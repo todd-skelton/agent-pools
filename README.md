@@ -123,7 +123,8 @@ Every new quota sample records its plan and resolved weight. A changed plan or w
 starts a new series, even if the percentage did not move. The forecast starts learning
 from stamped readings rather than mixing old and new units. Archived, unstamped reports
 retain the original account-week scale and `capacityForecast.weights` overrides; do not
-compare those totals directly with the new scale. In a mixed historical value window,
+compare those totals directly with the new scale. Absolute forecast settings such as
+`spendEnterUnits` and `spendExitUnits` are now in baseline units. In a mixed value window,
 `knownQuotaUnitsUsed` is the stamped subtotal; `quotaUnitsUsed` is null when observed
 usage could not be weighted.
 

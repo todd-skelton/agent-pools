@@ -1180,6 +1180,8 @@ impl<'a> Ctx<'a> {
         let missing_weight = live.iter().any(|a| !self.weight(a).is_finite());
         let runway = if missing_weight {
             Stat { tone: Some(Tone::Warn), label: "Runway".into(), value: "?".into(), sub: "weekly plan weight unknown".into() }
+        } else if s_eq(state, "unknown") && live.iter().any(|a| a.get(pool_core::plan_weight::FIELD).is_some()) {
+            Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "insufficient weekly quota observations".into() }
         } else if !truthy(state) {
             Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "no forecast yet".into() }
         } else if truthy(get(pr, "firstOutageAt")) {
@@ -1781,7 +1783,10 @@ impl<'a> Ctx<'a> {
                 Some(w) => format!("{}x {baseline} weekly allowance ({})", js::number_to_string(w), match stamp["source"].as_str() {
                     Some("tier-estimate") => "estimated", Some("plan-config") => "configured", Some("baseline") => "baseline", _ => "published"
                 }),
-                None => "Unknown weekly allowance".into(),
+                None => match (a["provider"].as_str(), stamp["plan"].as_str()) {
+                    (Some(p), Some(t)) => format!("Unknown weekly allowance; check capacityForecast.planWeights[{p}:{t}]"),
+                    _ => "Unknown weekly allowance; refresh the account plan".into(),
+                },
             }));
         }
         if let Some(w) = waste.filter(|w| truthy(w.get("windowsEnded"))) {

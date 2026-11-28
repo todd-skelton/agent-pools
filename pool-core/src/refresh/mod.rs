@@ -63,6 +63,8 @@ pub trait Io: Sync {
     /// The live writer supplies a plan catalog (empty uses built-ins). Historical
     /// cycle replays without this hook retain their original unit system.
     fn plan_weights(&self) -> Option<Value> { None }
+    /// Do not use the last forecast's early redemption or drain plan across a tier change.
+    fn check_forecast_basis(&self, _accounts: &[Value]) {}
     /// Milliseconds since the epoch.
     fn now(&self) -> f64;
     /// `management(endpoint, body?, method?)`: the proxy's management API, which injects an
@@ -433,6 +435,7 @@ impl Refresh {
                 a[crate::plan_weight::FIELD] = crate::plan_weight::resolve(a, config);
             }
         }
+        io.check_forecast_basis(&accounts);
         let mut boosts: HashMap<&str, Option<HashMap<String, f64>>> = HashMap::new();
         for p in PROVIDERS.iter() {
             let plan = match io.drain_first(p.id, now) {

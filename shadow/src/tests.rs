@@ -113,6 +113,31 @@ fn guided_forecast_parity_summary_and_dashboard_show_the_same_advisory_contract(
 }
 
 #[test]
+fn dashboard_uses_current_plan_before_value_report_catches_up() {
+    let mut pool = read("inputs/pool-state.json");
+    let now = pool_core::js::date_parse_value(read("inputs/manifest.json").get("now"));
+    let value = read("outputs/value/deployed.json");
+    let accounts = pool["accounts"].as_array_mut().unwrap();
+    let a = accounts.iter_mut().find(|a| a["plan"]["plan"] == "prolite").unwrap();
+    let id = a["id"].as_str().unwrap().to_owned();
+    a["plan"]["plan"] = serde_json::json!("pro");
+    a["plan"]["label"] = serde_json::json!("ChatGPT Pro 200");
+    let render = |mut pool: serde_json::Value, config| {
+        for a in pool["accounts"].as_array_mut().unwrap() {
+            a[pool_core::plan_weight::FIELD] = pool_core::plan_weight::resolve(a, &config);
+        }
+        let data = crate::dash::Data { s: pool.into(), v: Some(value.clone().into()), now,
+            z: crate::dash::fmt::Zone::from_env(), writable: false, signin: None, service: false };
+        crate::dash::fragments(&data,None,Some(&id))
+    };
+    let doc = render(pool.clone(), serde_json::json!({}));
+    assert!(doc["accounts"].as_str().unwrap().contains("20x Plus weekly allowance (estimated)"));
+    let doc = render(pool, serde_json::json!({"codex:pro":null}));
+    assert!(doc["accounts"].as_str().unwrap().contains("Unknown weekly allowance"));
+    assert!(!doc["prov-codex"].as_str().unwrap().contains("No shortfall"));
+}
+
+#[test]
 fn value_check_matches_the_golden_report() {
     let t = snapshot("value", true);
     let install = t.install();

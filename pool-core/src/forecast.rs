@@ -47,7 +47,7 @@ const INF: f64 = f64::INFINITY;
 const CLAUDE_WEEKLY_SELECTOR: &str = "limit:1";
 const CLAUDE_WEEKLY_KEY: &str = "__claude_weekly";
 
-fn claude_weekly_window(w: &Value) -> bool {
+pub(crate) fn common_weekly_window(w: &Value) -> bool {
     js::truthy(js::get(Some(w), "common"))
         && js::finite(js::get(Some(w), "durationSeconds")) == Some(WEEK_SECONDS)
 }
@@ -56,7 +56,7 @@ fn replay_window(provider: Option<&str>, raw: &str, source: Option<&Value>) -> S
     if provider != Some("claude") {
         return raw.to_string();
     }
-    if source.is_some_and(claude_weekly_window) {
+    if source.is_some_and(common_weekly_window) {
         CLAUDE_WEEKLY_KEY.to_string()
     } else {
         raw.to_string()
@@ -308,8 +308,8 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
     let versioned: HashSet<_> = accounts.iter().chain(samples).filter(|v| v.get(FIELD).is_some())
         .filter_map(|v| v["provider"].as_str()).collect();
     let mut out = Replay::default();
-    for s in samples {
-        let s = Some(s);
+    for sample in samples {
+        let s = Some(sample);
         let Some(used) = js::finite(js::get(s, "used")) else {
             continue;
         };
@@ -318,8 +318,8 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
         };
         let provider = js::get(s, "provider");
         let account = js::get(s, "accountId");
-        let source = accounts
-            .iter()
+        let stamped = sample.get(FIELD);
+        let source = stamped.map(|_| sample).or_else(|| accounts.iter()
             .find(|a| {
                 js::get(Some(a), "id").and_then(Value::as_str)
                     == account.and_then(Value::as_str)
@@ -328,13 +328,12 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             })
             .and_then(|a| js::get(Some(a), "quotaWindows"))
             .and_then(|ws| ws.as_array())
-            .and_then(|ws| ws.iter().find(|w| js::get(Some(w), "id").and_then(Value::as_str) == Some(raw_window)));
-        let stamped = s.and_then(|v| v.get(FIELD));
+            .and_then(|ws| ws.iter().find(|w| js::get(Some(w), "id").and_then(Value::as_str) == Some(raw_window))));
         let plan_units = stamped.and_then(plan_weight::units);
-        let window = if stamped.is_some() && provider.and_then(Value::as_str) == Some("codex") && s.unwrap()["common"] == true {
-            if claude_weekly_window(s.unwrap()) { "codex:primary_window" } else { "__codex_nonweekly" }.to_string()
+        let window = if stamped.is_some() && provider.and_then(Value::as_str) == Some("codex") && sample["common"] == true {
+            if common_weekly_window(sample) { "codex:primary_window" } else { "__codex_nonweekly" }.to_string()
         } else {
-            replay_window(provider.and_then(Value::as_str), raw_window, if stamped.is_some() { s } else { source })
+            replay_window(provider.and_then(Value::as_str), raw_window, source)
         };
         let at = js::date_parse_value(js::get(s, "at"));
         if !at.is_finite() {
@@ -607,9 +606,9 @@ pub fn supply_for(
             let w = windows.iter().find(|x| {
                 let x = Some(*x);
                 let selected = if semantic_weekly && a.and_then(|a| a.get(FIELD)).is_some() {
-                    x.is_some_and(claude_weekly_window)
+                    x.is_some_and(common_weekly_window)
                 } else if semantic_weekly && provider == "claude" && window == CLAUDE_WEEKLY_SELECTOR {
-                    x.is_some_and(claude_weekly_window)
+                    x.is_some_and(common_weekly_window)
                 } else if provider == "claude" && !semantic_weekly {
                     !js::truthy(js::get(x, "common"))
                         && js::get(x, "id").and_then(Value::as_str) == Some(window)
@@ -663,7 +662,7 @@ pub fn supply_for(
                 windows
                     .iter()
                     .filter_map(|cap| {
-                        if claude_weekly_window(cap) {
+                        if common_weekly_window(cap) {
                             return None;
                         }
                         let duration = js::finite(js::get(Some(cap), "durationSeconds"))?;
@@ -2362,10 +2361,9 @@ pub fn build_forecast(
     reset_automation: bool,
 ) -> Value {
     let replay = replay_samples(samples, &config.weights, accounts);
-    let catalog: Map<_, _> = accounts.iter().filter(|a| a.get(FIELD).is_some())
-        .filter_map(|a| Some((a["id"].as_str()?.to_owned(), a[FIELD].clone()))).collect();
+    let basis = plan_weight::roster_basis(accounts);
     // Do not carry pace, decisions, or dwell history across incompatible unit systems.
-    let previous = previous.filter(|p| p.get("planWeightBasis") == (!catalog.is_empty()).then(|| Value::Object(catalog.clone())).as_ref());
+    let previous = previous.filter(|p| p.get("planWeightBasis") == basis.as_ref());
     let mut ids: Vec<&str> = Vec::new();
     for a in accounts {
         if let Some(p) = js::get(Some(a), "provider").and_then(Value::as_str) {
@@ -2499,7 +2497,7 @@ pub fn build_forecast(
         "balance": balance,
         "providers": out,
     });
-    if !catalog.is_empty() { doc["planWeightBasis"] = Value::Object(catalog); }
+    if let Some(basis) = basis { doc["planWeightBasis"] = basis; }
     doc
 }
 

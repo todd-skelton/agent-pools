@@ -56,7 +56,8 @@ pub fn external_redemptions(previous: &[Value], accounts: &[Value], resets: Opti
         // A Map keeps the last account with a key.
         let Some(p) = previous.iter().rev().find(|p| key(p) == key(a)) else { continue };
         let count = |x: &Value| js::to_number(at(x, "creditCount"));
-        if !verified(p) || !verified(a) || count(a) >= count(p) {
+        if !verified(p) || !verified(a) || count(a) >= count(p)
+            || p.get(crate::plan_weight::FIELD) != a.get(crate::plan_weight::FIELD) {
             continue;
         }
         let (Some(w0), Some(w1)) = (weekly(p), weekly(a)) else { continue };

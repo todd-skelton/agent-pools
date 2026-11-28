@@ -113,6 +113,14 @@ fn rand_u32() -> u32 {
 pub type Logged = Vec<(String, Value)>;
 
 impl Publisher {
+    pub fn check_basis(&self, accounts: &[Value]) {
+        let basis = pool_core::plan_weight::roster_basis(accounts);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.previous.as_ref().is_some_and(|p| p.get("planWeightBasis") != basis.as_ref()) {
+            inner.previous = None;
+        }
+    }
+
     /// Seeded with the last published document, when it is a forecast (as `memory` loaded it).
     pub fn new(root: PathBuf, memory: std::sync::Arc<super::memory::Memory>) -> Publisher {
         let previous = memory.forecast().map(|d| (*d).clone());
