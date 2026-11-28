@@ -35,6 +35,7 @@ pub struct FileIo {
     zone: Zone,
     versions: Mutex<(f64, HashMap<String, String>)>,
     policies: Mutex<(Option<Vec<ResetPolicy>>, String)>,
+    plan_weights: Mutex<Option<Value>>,
     /// Toasts are shown on the desktop (the service itself), not written to `logs/toasts.jsonl`.
     desktop_toasts: bool,
 }
@@ -96,6 +97,7 @@ impl FileIo {
             zone: Zone::from_env(),
             versions: Mutex::new((f64::NEG_INFINITY, HashMap::new())),
             policies: Mutex::new((None, String::new())),
+            plan_weights: Mutex::new(None),
             desktop_toasts: false,
         }
     }
@@ -210,6 +212,18 @@ fn inside(path: &Path, dir: &Path) -> bool {
 }
 
 impl Io for FileIo {
+    fn check_forecast_basis(&self, accounts: &[Value]) {
+        self.publisher.check_basis(accounts);
+    }
+
+    fn plan_weights(&self) -> Option<Value> {
+        let mut last = self.plan_weights.lock().unwrap();
+        if let Some(settings) = self.install() {
+            *last = Some(settings["capacityForecast"].get("planWeights").cloned().unwrap_or_else(|| json!({})));
+        }
+        Some(last.clone().unwrap_or(Value::Null))
+    }
+
     fn now(&self) -> f64 {
         now_ms()
     }

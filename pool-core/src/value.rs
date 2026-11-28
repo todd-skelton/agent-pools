@@ -9,6 +9,7 @@
 
 use crate::forecast::{capacity_weight, plan_of};
 use crate::js;
+use crate::plan_weight::{self, FIELD};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -691,6 +692,57 @@ pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
     }
     out
 }
+
+/// Samples carry the basis that was in force when read. Ledger headers do not:
+/// join them to the last observation, never to the account's current subscription.
+#[derive(Default)]
+struct WeightTimeline<'a> {
+    epochs: HashMap<&'a str, Vec<(f64, &'a Value)>>,
+    versioned: HashSet<&'a str>,
+}
+
+impl<'a> WeightTimeline<'a> {
+    fn new(accounts: &'a [Value], samples: &'a [Value]) -> Self {
+        let mut result = Self::default();
+        for v in accounts.iter().chain(samples).filter(|v| v.get(FIELD).is_some()) {
+            if let Some(p) = v["provider"].as_str() { result.versioned.insert(p); }
+        }
+        for s in samples {
+            let (Some(id), Some(basis)) = (s["accountId"].as_str(), s.get(FIELD)) else { continue };
+            let t = js::date_parse_value(s.get("at"));
+            if t.is_finite() { result.epochs.entry(id).or_default().push((t, basis)); }
+        }
+        for e in result.epochs.values_mut() {
+            e.sort_by(|a, b| a.0.total_cmp(&b.0));
+            e.dedup_by(|a, b| plan_weight::same_basis(Some(a.1), Some(b.1)));
+        }
+        result
+    }
+
+    fn epoch(&self, id: &str, at: f64) -> Option<(usize, &Value)> {
+        let epochs = self.epochs.get(id)?;
+        let i = epochs.partition_point(|(t, _)| *t <= at).checked_sub(1)?;
+        Some((i, epochs[i].1))
+    }
+
+    fn increments(&self, id: &str, stream: &[Reading]) -> QuotaIncrements {
+        if !self.epochs.contains_key(id) { return quota_increments(stream); }
+        let mut out = QuotaIncrements::default();
+        for part in stream.chunk_by(|a, b| self.epoch(id, a.at).map(|e| e.0) == self.epoch(id, b.at).map(|e| e.0)) {
+            let inc = quota_increments(part);
+            out.increments.extend(inc.increments);
+            out.window_ends.extend(inc.window_ends);
+            out.refills.extend(inc.refills);
+        }
+        out
+    }
+
+    fn known_interval(&self, id: &str, provider: &str, from: f64, to: f64) -> bool {
+        if !self.versioned.contains(provider) { return true; }
+        let (Some((i, start)), Some((j, _))) = (self.epoch(id, from), self.epoch(id, to)) else { return false };
+        i == j && plan_weight::units(start).is_some()
+    }
+}
 // --- fitting -------------------------------------------------------------------------------
 
 /// A least-squares fit: coefficients and R² (`None` where the JavaScript has `null`).
@@ -1065,7 +1117,12 @@ pub fn build_usage_reports(
             .filter(|p| !p.is_null());
         text(own.or(fallback))
     };
-    let weight_of = |id: &str, provider: &str| capacity_weight(provider, id, weights);
+    let history = WeightTimeline::new(accounts, samples);
+    let weight_at = |id: &str, provider: &str, at: f64| {
+        if history.versioned.contains(provider) {
+            history.epoch(id, at).and_then(|(_, w)| plan_weight::units(w))
+        } else { Some(capacity_weight(provider, id, weights)) }
+    };
 
     let mut header_streams: Ordered<Vec<Reading>> = Ordered::default();
     let mut cells: Ordered<Cell> = Ordered::default();
@@ -1269,14 +1326,17 @@ pub fn build_usage_reports(
 
     // Sample streams (weekly all-models window per provider) per account.
     let mut sample_streams: Ordered<Vec<Reading>> = Ordered::default();
-    for s in samples {
-        let s = Some(s);
+    for sample in samples {
+        let s = Some(sample);
         let weekly = match js::get(s, "provider").and_then(Value::as_str) {
             Some("claude") => "limit:1",
             Some("codex") => "codex:primary_window",
             _ => continue,
         };
-        if js::get(s, "window").and_then(Value::as_str) != Some(weekly) {
+        let weekly_match = if sample.get(FIELD).is_some() {
+            crate::forecast::common_weekly_window(sample)
+        } else { js::get(s, "window").and_then(Value::as_str) == Some(weekly) };
+        if !weekly_match {
             continue;
         }
         let at = js::date_parse_value(js::get(s, "at"));
@@ -1314,10 +1374,10 @@ pub fn build_usage_reports(
         let headers = header_streams.get(id).unwrap_or(&empty);
         let sampled = sample_streams.get(id).unwrap_or(&empty);
         let start = headers.first().map_or(f64::INFINITY, |h| h.at);
-        let from_samples = quota_increments(sampled);
-        let from_headers = quota_increments(headers);
+        let from_samples = history.increments(id, sampled);
+        let from_headers = history.increments(id, headers);
         let early: Vec<Reading> = sampled.iter().copied().filter(|o| o.at < start).collect();
-        let mut fit_increments = quota_increments(&early).increments;
+        let mut fit_increments = history.increments(id, &early).increments;
         fit_increments.extend(from_headers.increments.iter().copied());
         let has_samples = !sampled.is_empty();
         account_usage.entry(id, || AccountUsage {
@@ -1355,7 +1415,7 @@ pub fn build_usage_reports(
             if inc.at < fit_from {
                 continue;
             }
-            let w = weight_of(id, &provider);
+            let Some(w) = weight_at(id, &provider, inc.at) else { continue };
             cell_of(&mut cells, &provider, id, (inc.at / bucket_ms).floor()).units +=
                 (w * inc.percent) / 100.0;
         }
@@ -1364,7 +1424,8 @@ pub fn build_usage_reports(
     let current_bucket = (now / bucket_ms).floor();
     let fit_cells: Vec<&Cell> = cells
         .values()
-        .filter(|c| c.bucket < current_bucket && !c.has_unpriced)
+        .filter(|c| c.bucket < current_bucket && !c.has_unpriced
+            && history.known_interval(&c.acct, &c.provider, c.bucket * bucket_ms, (c.bucket + 1.0) * bucket_ms - 1.0))
         .collect();
 
     let mut fits: Ordered<Value> = Ordered::default();
@@ -1649,7 +1710,7 @@ pub fn build_usage_reports(
                 .unwrap_or_default();
             js::sort_by(&mut stream, |a, b| a.at - b.at);
             coverage.insert(id.as_str(), coverage_of(&stream));
-            for inc in quota_increments(&stream).increments {
+            for inc in history.increments(id, &stream).increments {
                 if inc.at < fit_from {
                     continue;
                 }
@@ -1657,7 +1718,9 @@ pub fn build_usage_reports(
                     "{id}|{}",
                     js::number_to_string((inc.at / bucket_ms).floor())
                 );
-                *units.entry(key).or_insert(0.0) += weight_of(id, &provider) * inc.percent / 100.0;
+                if let Some(w) = weight_at(id, &provider, inc.at) {
+                    *units.entry(key).or_insert(0.0) += w * inc.percent / 100.0;
+                }
             }
         }
         let scope_usd = |c: &Cell| {
@@ -1955,14 +2018,26 @@ pub fn build_usage_reports(
             let provider = text(js::get(Some(a), "provider"));
             let agg = accounts_agg.get(&id).unwrap_or(&empty_agg);
             let usage = account_usage.get(&id);
-            let weight = weight_of(&id, &provider);
+            let current_weight = match a.get(FIELD) {
+                Some(stamp) => plan_weight::units(stamp),
+                None => Some(capacity_weight(&provider, &id, weights)),
+            };
             let used_percent = usage
                 .map(|u| u.increments.as_slice())
                 .unwrap_or(&[])
                 .iter()
                 .filter(|i| i.at >= window_start)
                 .fold(0.0, |s, i| s + i.percent);
-            let used_units = (weight * used_percent) / 100.0;
+            let mut missing = false;
+            let known_units: f64 = usage.into_iter().flat_map(|u| &u.increments)
+                .filter(|i| i.at >= window_start).filter_map(|i| {
+                    let weight = weight_at(&id, &provider, i.at);
+                    missing |= weight.is_none();
+                    weight.map(|w| w * i.percent / 100.0)
+                }).sum();
+            let used_units = if !history.versioned.contains(provider.as_str()) {
+                current_weight.unwrap_or(f64::NAN) * used_percent / 100.0
+            } else if missing || (current_weight.is_none() && known_units == 0.0) { f64::NAN } else { known_units };
             let predicted = (agg.unpriced == 0.0).then(|| est_units(&provider, &agg.usd_by_model)).flatten();
             let (monthly, plan_price_source) = plan_price(&id, &provider);
             let plan_per_window = monthly.map(|m| ((m * 12.0) / 52.0) * weeks);
@@ -1974,7 +2049,11 @@ pub fn build_usage_reports(
             if let Some(p) = js::get(Some(a), "provider") {
                 row.insert("provider".into(), p.clone());
             }
-            row.insert("weight".into(), js::number_value(weight));
+            row.insert("weight".into(), json!(current_weight));
+            if let Some(stamp) = a.get(FIELD) {
+                row.insert(FIELD.into(), stamp.clone());
+                row.insert("knownQuotaUnitsUsed".into(), round(known_units, 4));
+            }
             row.insert("requests".into(), json!(agg.requests));
             row.insert("failedRequests".into(), json!(agg.failed));
             row.insert("unpricedRequests".into(), json!(agg.unpriced));
@@ -2314,7 +2393,6 @@ pub fn build_usage_reports(
                     e.at >= waste_from && !e.early && !(provider == "codex" && e.last_used <= 0.0)
                 })
                 .collect();
-            let weight = weight_of(&id, &provider);
             let refills = usage
                 .map(|u| u.refills.as_slice())
                 .unwrap_or(&[])
@@ -2331,7 +2409,7 @@ pub fn build_usage_reports(
                 "unusedUnits".into(),
                 round(
                     ends.iter().fold(0.0, |s, e| {
-                        s + (weight * js::max([0.0, 100.0 - e.last_used])) / 100.0
+                        s + (weight_at(&id, &provider, e.at).unwrap_or(f64::NAN) * js::max([0.0, 100.0 - e.last_used])) / 100.0
                     }),
                     4,
                 ),

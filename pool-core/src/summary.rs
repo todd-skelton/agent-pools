@@ -227,6 +227,7 @@ pub fn summary_account(a: &Value, value_row: Option<&Value>) -> Value {
     m.insert("status".into(), status);
     m.insert("usageUpdatedAt".into(), or_null(g("usageUpdatedAt")));
     m.insert("plan".into(), plan_value);
+    put(&mut m, crate::plan_weight::FIELD, g(crate::plan_weight::FIELD));
     m.insert(
         "priceUsdPerMonth".into(),
         js::coalesce([js::get(price, "usdPerMonth"), value_price])
@@ -508,6 +509,7 @@ pub fn build_summary(
                 .collect();
             let mut fm = Map::new();
             put(&mut fm, "state", js::get(f, "state"));
+            for k in ["reason", "unknownWeightAccounts"] { put(&mut fm, k, js::get(f, k)); }
             fm.insert("stale".into(), json!(js::truthy(js::get(f, "stale"))));
             fm.insert(
                 "demandUnitsPerHour".into(),

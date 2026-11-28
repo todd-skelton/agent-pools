@@ -191,6 +191,9 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn weight(&self, a: &Value) -> f64 {
+        if let Some(stamp) = a.get(pool_core::plan_weight::FIELD) {
+            return pool_core::plan_weight::units(stamp).unwrap_or(f64::NAN);
+        }
         or(get(self.value_row(a), "weight"), 1.0)
     }
 
@@ -1174,7 +1177,12 @@ impl<'a> Ctx<'a> {
         let t = self.term(p);
         let ratio = get(pr, "demandToNaturalSupply");
         let state = get(f, "state");
-        let runway = if !truthy(state) {
+        let missing_weight = live.iter().any(|a| !self.weight(a).is_finite());
+        let runway = if missing_weight {
+            Stat { tone: Some(Tone::Warn), label: "Runway".into(), value: "?".into(), sub: "weekly plan weight unknown".into() }
+        } else if s_eq(state, "unknown") && live.iter().any(|a| a.get(pool_core::plan_weight::FIELD).is_some()) {
+            Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "insufficient weekly quota observations".into() }
+        } else if !truthy(state) {
             Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "no forecast yet".into() }
         } else if truthy(get(pr, "firstOutageAt")) {
             let after = if truthy(get(pr, "creditsModeled")) {
@@ -1200,7 +1208,7 @@ impl<'a> Ctx<'a> {
                 tone: (ratio_n > 1.2).then_some(Tone::Warn),
                 label: "Demand".into(),
                 value: if js::nullish(ratio) { "?".into() } else { format!("{}x {}", num(ratio_n, 2), if self.benefit_guidance(p).is_some() { "recurring" } else { "supply" }) },
-                sub: format!("{} acct-weeks per week", num(or(get(get(f, "demand"), "unitsPerHour"), 0.0) * 168.0, 1)),
+                sub: if missing_weight { "weekly plan weight unknown".into() } else { format!("{} acct-weeks per week", num(or(get(get(f, "demand"), "unitsPerHour"), 0.0) * 168.0, 1)) },
             },
             runway,
             Stat {
@@ -1218,6 +1226,7 @@ impl<'a> Ctx<'a> {
         ];
         let supply = live
             .iter()
+            .filter(|_| !missing_weight)
             .map(|a| {
                 let left = weekly(a).map_or(0.0, |w| (100.0 - n(w.get("used"))).max(0.0));
                 SupplySlice { weight: self.weight(a), left, title: format!("{}: {}% left", label(a), js::round(left)) }
@@ -1258,8 +1267,8 @@ impl<'a> Ctx<'a> {
             cost: cost_line,
             state: state_of(state),
             state_title: format!("Capacity forecast state{}", if truthy(get(f, "since")) { format!(" since {}", self.dt(get(f, "since"))) } else { String::new() }),
-            remaining: num(remaining, 1),
-            total: num(total, 1),
+            remaining: if missing_weight { "?".into() } else { num(remaining, 1) },
+            total: if missing_weight { "?".into() } else { num(total, 1) },
             supply,
             stats,
             ladder: self.ladder(p),
@@ -1653,7 +1662,9 @@ impl<'a> Ctx<'a> {
         let w = self.weight(a);
         Cell::Plan {
             name: if name.is_empty() { "?".into() } else { name },
-            weight: (w != 1.0).then(|| format!("{}x", js::number_to_string(w))),
+            weight: if !w.is_finite() { Some("weight unknown".into()) } else if a[pool_core::plan_weight::FIELD]["source"] == "tier-estimate" {
+                Some(format!("~{}x", js::number_to_string(w)))
+            } else { (w != 1.0).then(|| format!("{}x", js::number_to_string(w))) },
             sub: (!subs.is_empty()).then(|| subs.join(" · ")),
             tip: tip.join("; "),
         }
@@ -1762,7 +1773,22 @@ impl<'a> Ctx<'a> {
                     note: Some(if js::nullish(v.get("actualUsdPerRequest")) { "(idle)".into() } else { format!("({}/request)", usd_v(v.get("actualUsdPerRequest"), 4)) }),
                 });
             }
-            rows.push(kv("Plan weight", format!("{} account-week", cat(v.get("weight")))));
+            if a.get(pool_core::plan_weight::FIELD).is_none() {
+                rows.push(kv("Plan weight", format!("{} account-week", cat(v.get("weight")))));
+            }
+        }
+        if let Some(stamp) = a.get(pool_core::plan_weight::FIELD) {
+            let baseline = if a["provider"] == "codex" { "Plus" } else { "Pro" };
+            rows.push(kv("Plan weight", match pool_core::plan_weight::units(stamp) {
+                Some(w) => format!("{}x {baseline} weekly allowance ({})", js::number_to_string(w), match stamp["source"].as_str() {
+                    Some("tier-estimate") => "estimated", Some("plan-config") => "configured", Some("baseline") => "baseline",
+                    Some("provider-weekly") => "provider allowance", _ => "published"
+                }),
+                None => match (a["provider"].as_str(), stamp["plan"].as_str()) {
+                    (Some(p), Some(t)) => format!("Unknown weekly allowance; check capacityForecast.planWeights[{p}:{t}]"),
+                    _ => "Unknown weekly allowance; refresh the account plan".into(),
+                },
+            }));
         }
         if let Some(w) = waste.filter(|w| truthy(w.get("windowsEnded"))) {
             rows.push(kv("Unused at window end", format!("{} acct-weeks over {} windows", num_v(w.get("unusedUnits"), 2), cat(w.get("windowsEnded")))));

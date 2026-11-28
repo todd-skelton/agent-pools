@@ -100,6 +100,44 @@ those have not changed what the report shows.
 
 ### The dashboard
 
+#### Weekly plan weights
+
+One unit is one baseline weekly allowance within a provider: Plus for Codex, Pro for
+Claude. It is not a dollar amount, a task count, or a way to compare work across providers.
+The live writer keys weights on the reported billing tier, not the credential filename.
+The dashboard, forecast, summary and value report share the same `weeklyPlanWeight`.
+Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
+5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
+The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)
+and [Ultra (formerly Max 20x)](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan)
+weekly multipliers are 5 and 10, respectively. These are not model-specific or five-hour limits.
+
+For a new or revised tier, set `capacityForecast.planWeights["<provider>:<reported plan>"]`
+in `state/install.json` to its weekly allowance divided by the provider's baseline.
+Claude tiers can also be calibrated automatically when `seven_day.limit_dollars` is
+reported. The pool compares only positive, recent all-model weekly allowances with a
+same-provider Pro baseline (or consistent published/configured anchors); a reading from
+one account applies to peers on the same tier. A changed allowance triggers a billing
+recheck. Nulls, expired observations and conflicting denominators are not a calibration.
+Explicit plan settings take precedence.
+
+For Codex, a changed `plan_type` on a usage poll requests a fresh billing read.
+The usage hint can be less specific than billing, so it never assigns a tier on its own.
+
+The next refresh applies a configured change to **every** matching account; no restart or rename
+is needed. Pro 500 (`codex:promax`) and other tiers without a supported weekly ratio show
+unknown until configured. An enabled account with an unknown weight suppresses weighted
+guidance for that provider, not ordinary account availability. Prices never supply a ratio.
+
+Every new quota sample records its plan and resolved weight. A changed plan or weight
+starts a new series, even if the percentage did not move. The forecast starts learning
+from stamped readings rather than mixing old and new units. Archived, unstamped reports
+retain the original account-week scale and `capacityForecast.weights` overrides; do not
+compare those totals directly with the new scale. Absolute forecast settings such as
+`spendEnterUnits` and `spendExitUnits` are now in baseline units. In a mixed value window,
+`knownQuotaUnitsUsed` is the stamped subtotal; `quotaUnitsUsed` is null when observed
+usage could not be weighted.
+
 #### Reset and refill guidance
 
 The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) beside the

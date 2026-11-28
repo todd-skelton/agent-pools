@@ -60,6 +60,11 @@ impl Failure {
 /// What a cycle needs from the outside: the proxy's management API, the logs, persistence and
 /// the clock, plus the capacity forecast's hooks (each `None` when not wired).
 pub trait Io: Sync {
+    /// The live writer supplies a plan catalog (empty uses built-ins). Historical
+    /// cycle replays without this hook retain their original unit system.
+    fn plan_weights(&self) -> Option<Value> { None }
+    /// Do not use the last forecast's early redemption or drain plan across a tier change.
+    fn check_forecast_basis(&self, _accounts: &[Value]) {}
     /// Milliseconds since the epoch.
     fn now(&self) -> f64;
     /// `management(endpoint, body?, method?)`: the proxy's management API, which injects an
@@ -414,18 +419,23 @@ impl Refresh {
         };
         let loaded = io.load_policies().await;
         let claude_policy = loaded.iter().find(|r| r.provider == "claude");
+        let plan_weights = io.plan_weights();
         let mut accounts = {
             let cycle = Cycle { io, refresh: self };
             let saved: &Value = state;
             futures_util::future::join_all(files.iter().map(|f| {
                 let force_plan = str_at(f, "id").is_some_and(|id| force_plans.contains(id));
-                self.refresh_account(&cycle, saved, f, force_plan, claude_policy)
+                self.refresh_account(&cycle, saved, f, force_plan, claude_policy, plan_weights.is_some())
             })).await
         };
         let now = io.now();
         for a in accounts.iter_mut() {
             *a = current_account(a, now);
         }
+        if let Some(config) = &plan_weights {
+            crate::plan_weight::assign(&mut accounts, config, now, self.options.plan_ttl_ms);
+        }
+        io.check_forecast_basis(&accounts);
         let mut boosts: HashMap<&str, Option<HashMap<String, f64>>> = HashMap::new();
         for p in PROVIDERS.iter() {
             let plan = match io.drain_first(p.id, now) {
@@ -599,7 +609,7 @@ impl Refresh {
     }
 
     /// One account's read (`refreshAccount`). Never fails: every failure is on the account.
-    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value, force_plan: bool, claude_policy: Option<&ResetPolicy>) -> Value {
+    async fn refresh_account<I: Io>(&self, cycle: &Cycle<'_, I>, state: &Value, file: &Value, force_plan: bool, claude_policy: Option<&ResetPolicy>, track_weights: bool) -> Value {
         let io = cycle.io;
         let mut a = adapters::create_account(file);
         let saved = js::values(at(state, "accounts"))
@@ -638,6 +648,15 @@ impl Refresh {
             Ok(false) => {}
             Err(e) => self.recovery_error(io, &mut a, e).await,
         }
+        let weight_usage = usage.as_ref().filter(|_| track_weights);
+        let weekly_usd = weight_usage.and_then(|u| crate::plan_weight::weekly_allowance(&a["provider"], u));
+        // Usage may report a coarser tier than billing. A change invalidates the
+        // billing cache; the hint itself is never substituted for the subscription.
+        let previous_hint = previous_plan.as_ref().and_then(|p| p["usagePlanHint"].as_str());
+        let hint = weight_usage.filter(|_| a["provider"] == "codex").and_then(|u| u["plan_type"].as_str())
+            .filter(|p| !p.is_empty());
+        let hint_changed = hint.is_some_and(|p| previous_hint.is_some_and(|old| old != p));
+        if let Some(p) = hint.or(previous_hint) { a["usagePlanHint"] = json!(p); }
         if let Some(usage) = usage.filter(|u| js::truthy(Some(u))) {
             let bank = adapters::read_bank(cycle, file, &usage, io.now(), claude_policy).await;
             if let Some(route) = bank.route {
@@ -654,7 +673,19 @@ impl Refresh {
                 put(&mut a, "creditsUpdatedAt", json!(cycle.iso()));
             }
         }
-        self.refresh_plan(cycle, &mut a, file, previous_plan.as_ref(), force_plan).await;
+        let last = previous_plan.as_ref().and_then(|p| p.get(crate::plan_weight::OBSERVATION));
+        let allowance_changed = (hint_changed || (weekly_usd.is_some() && weekly_usd != last.and_then(|o| o["usd"].as_f64())))
+            && !previous_plan.as_ref().is_some_and(|p| p["planError"].is_string());
+        self.refresh_plan(cycle, &mut a, file, previous_plan.as_ref(), force_plan || allowance_changed).await;
+        if let Some(plan) = a["plan"]["plan"].as_str() {
+            let observation = match weekly_usd {
+                Some(usd) if !a["planError"].is_string() =>
+                    Some(json!({"plan":plan,"usd":usd,"observedAt":cycle.iso()})),
+                None => last.filter(|o| o["plan"] == plan).cloned(),
+                _ => None,
+            };
+            if let Some(o) = observation { a[crate::plan_weight::OBSERVATION] = o; }
+        }
         a
     }
 

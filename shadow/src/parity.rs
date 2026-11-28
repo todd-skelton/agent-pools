@@ -496,7 +496,7 @@ pub fn reports_at(inp: &ValueInputs, t: f64) -> value::UsageReports {
 fn report_account(a: &Value) -> Value {
     let or = |k: &str, d: Value| a.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
     let mut m = Map::new();
-    for k in ["id", "provider", "email", "auth_index"] {
+    for k in ["id", "provider", "email", "auth_index", pool_core::plan_weight::FIELD] {
         if let Some(v) = a.get(k) {
             m.insert(k.into(), v.clone());
         }
