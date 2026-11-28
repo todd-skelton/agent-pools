@@ -153,6 +153,9 @@ pub fn usage_samples(previous: &[Value], accounts: &[Value], at_ms: f64) -> Vec<
             continue;
         }
         let before = previous.iter().rev().find(|p| key(p) == key(a));
+        let stamp = a.get(crate::plan_weight::FIELD);
+        let same_basis = before.and_then(|b| b.get(crate::plan_weight::FIELD)) == stamp
+            && !(stamp.is_some() && before.is_some_and(|b| b["usageStale"] == true || b["status"] == "unknown" || b["disabled"] == true));
         for w in js::values(at(a, "quotaWindows")) {
             let Some(used) = js::finite(at(w, "used")) else { continue };
             let prior = before.and_then(|b| {
@@ -162,11 +165,15 @@ pub fn usage_samples(previous: &[Value], accounts: &[Value], at_ms: f64) -> Vec<
                 let (pr, wr) = (at(prior, "resetAt"), at(w, "resetAt"));
                 let same_reset = super::obj::strict_eq(pr, wr)
                     || matches!((js::finite(pr), js::finite(wr)), (Some(x), Some(y)) if (x - y).abs() <= RESET_JITTER_MS);
-                if super::obj::strict_eq(at(prior, "used"), at(w, "used")) && same_reset {
+                if same_basis && super::obj::strict_eq(at(prior, "used"), at(w, "used")) && same_reset {
                     continue;
                 }
             }
             let mut s = Map::new();
+            if let Some(stamp) = stamp {
+                s.insert(crate::plan_weight::FIELD.into(), stamp.clone());
+                s.insert("durationSeconds".into(), w["durationSeconds"].clone());
+            }
             s.insert("at".into(), json!(js::iso(at_ms)));
             for (k, v) in [("provider", at(a, "provider")), ("accountId", at(a, "id")), ("window", at(w, "id"))] {
                 if let Some(v) = v {

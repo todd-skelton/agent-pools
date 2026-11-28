@@ -324,22 +324,25 @@ pub fn claude_plan(profile: &Value) -> Option<Value> {
     let tier = js::get(org, "rate_limit_tier").and_then(Value::as_str).unwrap_or("");
     let kind = js::get(org, "organization_type").and_then(Value::as_str).unwrap_or("");
     let account = at(profile, "account");
-    let plan = if tier.contains("max_20x") {
-        "max_20x"
-    } else if tier.contains("max_5x") {
-        "max_5x"
+    let plan = if !tier.is_empty() {
+        // Keep future tier identities instead of folding every new Max tier into "max".
+        tier.strip_prefix("default_claude_").unwrap_or(tier)
+    } else if kind == "claude_ultra" {
+        "ultra"
     } else if kind == "claude_max" || js::get(account, "has_claude_max") == Some(&Value::Bool(true)) {
         "max"
     } else if kind == "claude_pro" || js::get(account, "has_claude_pro") == Some(&Value::Bool(true)) {
         "pro"
     } else {
-        return None;
+        kind.strip_prefix("claude_").filter(|s| !s.is_empty())?
     };
     let (label, amount) = match plan {
         "pro" => ("Claude Pro", Some(20)),
         "max_5x" => ("Claude Max 5x", Some(100)),
         "max_20x" => ("Claude Max 20x", Some(200)),
-        _ => ("Claude Max", None),
+        "max" => ("Claude Max", None),
+        "ultra" => ("Claude Ultra", None),
+        other => (other, None),
     };
     let mut m = Map::new();
     m.insert("plan".into(), json!(plan));

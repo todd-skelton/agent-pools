@@ -60,6 +60,9 @@ impl Failure {
 /// What a cycle needs from the outside: the proxy's management API, the logs, persistence and
 /// the clock, plus the capacity forecast's hooks (each `None` when not wired).
 pub trait Io: Sync {
+    /// The live writer supplies a plan catalog (empty uses built-ins). Historical
+    /// cycle replays without this hook retain their original unit system.
+    fn plan_weights(&self) -> Option<Value> { None }
     /// Milliseconds since the epoch.
     fn now(&self) -> f64;
     /// `management(endpoint, body?, method?)`: the proxy's management API, which injects an
@@ -421,8 +424,12 @@ impl Refresh {
             })).await
         };
         let now = io.now();
+        let plan_weights = io.plan_weights();
         for a in accounts.iter_mut() {
             *a = current_account(a, now);
+            if let Some(config) = &plan_weights {
+                a[crate::plan_weight::FIELD] = crate::plan_weight::resolve(a, config);
+            }
         }
         let mut boosts: HashMap<&str, Option<HashMap<String, f64>>> = HashMap::new();
         for p in PROVIDERS.iter() {

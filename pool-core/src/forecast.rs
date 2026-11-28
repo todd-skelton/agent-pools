@@ -8,6 +8,7 @@
 //! `serde_json::Value`, read loosely the way the JavaScript reads them.
 
 use crate::js;
+use crate::plan_weight::{self, FIELD};
 use crate::providers::{self, Redemption};
 use crate::quota::WEEK_SECONDS;
 use crate::resets::ResetPolicy;
@@ -303,7 +304,9 @@ pub struct Replay {
 /// new used value. Claude's weekly all-models bucket is canonicalized here because the upstream
 /// array index (`limit:N`) changes when a session bucket is present.
 pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts: &[Value]) -> Replay {
-    let mut last: HashMap<String, (f64, Option<f64>)> = HashMap::new();
+    let mut last = HashMap::new();
+    let versioned: HashSet<_> = accounts.iter().chain(samples).filter(|v| v.get(FIELD).is_some())
+        .filter_map(|v| v["provider"].as_str()).collect();
     let mut out = Replay::default();
     for s in samples {
         let s = Some(s);
@@ -326,7 +329,13 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             .and_then(|a| js::get(Some(a), "quotaWindows"))
             .and_then(|ws| ws.as_array())
             .and_then(|ws| ws.iter().find(|w| js::get(Some(w), "id").and_then(Value::as_str) == Some(raw_window)));
-        let window = replay_window(provider.and_then(Value::as_str), raw_window, source);
+        let stamped = s.and_then(|v| v.get(FIELD));
+        let plan_units = stamped.and_then(plan_weight::units);
+        let window = if stamped.is_some() && provider.and_then(Value::as_str) == Some("codex") && s.unwrap()["common"] == true {
+            if claude_weekly_window(s.unwrap()) { "codex:primary_window" } else { "__codex_nonweekly" }.to_string()
+        } else {
+            replay_window(provider.and_then(Value::as_str), raw_window, if stamped.is_some() { s } else { source })
+        };
         let at = js::date_parse_value(js::get(s, "at"));
         if !at.is_finite() {
             continue;
@@ -337,7 +346,11 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             js::to_string(account)
         );
         let reset_at = js::finite(js::get(s, "resetAt"));
-        let prev = last.insert(key, (used, reset_at));
+        if plan_units.is_none() && provider.and_then(Value::as_str).is_some_and(|p| versioned.contains(p)) {
+            last.remove(&key);
+            continue;
+        }
+        let prev = last.insert(key, (used, reset_at, stamped));
         let provider_s = provider.and_then(Value::as_str).map(str::to_string);
         out.marks.push(Mark {
             at,
@@ -346,9 +359,10 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             account_id: account.and_then(Value::as_str).map(str::to_string),
             used,
         });
-        let Some((prev_used, prev_reset)) = prev else {
+        let Some((prev_used, prev_reset, prev_basis)) = prev else {
             continue;
         };
+        if prev_basis != stamped { continue; }
         let moved =
             matches!((reset_at, prev_reset), (Some(r), Some(p)) if (r - p).abs() > RESET_JITTER_MS);
         let delta = if moved || used < prev_used {
@@ -357,7 +371,7 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             used - prev_used
         };
         if delta > 0.0 {
-            let weight = capacity_weight(
+            let weight = plan_units.unwrap_or_else(|| capacity_weight(
                 &js::to_string(provider),
                 &if js::nullish(account) {
                     String::new()
@@ -365,7 +379,7 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
                     js::to_string(account)
                 },
                 weights,
-            );
+            ));
             out.events.push(Event {
                 at,
                 provider: provider_s,
@@ -592,7 +606,9 @@ pub fn supply_for(
             };
             let w = windows.iter().find(|x| {
                 let x = Some(*x);
-                let selected = if semantic_weekly && provider == "claude" && window == CLAUDE_WEEKLY_SELECTOR {
+                let selected = if semantic_weekly && a.and_then(|a| a.get(FIELD)).is_some() {
+                    x.is_some_and(claude_weekly_window)
+                } else if semantic_weekly && provider == "claude" && window == CLAUDE_WEEKLY_SELECTOR {
                     x.is_some_and(claude_weekly_window)
                 } else if provider == "claude" && !semantic_weekly {
                     !js::truthy(js::get(x, "common"))
@@ -673,7 +689,10 @@ pub fn supply_for(
                 Vec::new()
             };
             Some(Supply {
-                weight: capacity_weight(provider, &id, weights),
+                weight: match a.and_then(|a| a.get(FIELD)) {
+                    Some(stamp) => plan_weight::units(stamp)?,
+                    None => capacity_weight(provider, &id, weights),
+                },
                 id,
                 used,
                 reset_at: js::finite(js::get(w, "resetAt")),
@@ -2343,6 +2362,10 @@ pub fn build_forecast(
     reset_automation: bool,
 ) -> Value {
     let replay = replay_samples(samples, &config.weights, accounts);
+    let catalog: Map<_, _> = accounts.iter().filter(|a| a.get(FIELD).is_some())
+        .filter_map(|a| Some((a["id"].as_str()?.to_owned(), a[FIELD].clone()))).collect();
+    // Do not carry pace, decisions, or dwell history across incompatible unit systems.
+    let previous = previous.filter(|p| p.get("planWeightBasis") == (!catalog.is_empty()).then(|| Value::Object(catalog.clone())).as_ref());
     let mut ids: Vec<&str> = Vec::new();
     for a in accounts {
         if let Some(p) = js::get(Some(a), "provider").and_then(Value::as_str) {
@@ -2354,6 +2377,14 @@ pub fn build_forecast(
     ids.sort();
     let mut out = Map::new();
     for provider in ids {
+        let unknown: Vec<_> = accounts.iter().filter(|a| a["provider"] == provider
+            && !js::truthy(a.get("disabled")) && a.get(FIELD).is_some_and(|w| plan_weight::units(w).is_none()))
+            .map(|a| a["id"].clone()).collect();
+        if !unknown.is_empty() {
+            out.insert(provider.into(), json!({"state":"unknown","freshAt":js::iso(now),
+                "reason":"unknown-plan-weight","unknownWeightAccounts":unknown,"modelWindows":[]}));
+            continue;
+        }
         let weekly = weekly_window_id(provider).unwrap();
         let policy = reset_policies.iter().find(|p| p.provider == provider);
         let credits_enabled = reset_automation && policy.is_none_or(|p| p.enabled);
@@ -2457,7 +2488,7 @@ pub fn build_forecast(
             "maxSteps": balance["maxSteps"], "conserve": balance["conserve"],
         },
     });
-    json!({
+    let mut doc = json!({
         "format": FORECAST_FORMAT,
         "generatedAt": js::iso(now),
         "staleAfter": js::iso(now + config.stale_after_minutes * 60000.0),
@@ -2467,7 +2498,9 @@ pub fn build_forecast(
         "decision": decision,
         "balance": balance,
         "providers": out,
-    })
+    });
+    if !catalog.is_empty() { doc["planWeightBasis"] = Value::Object(catalog); }
+    doc
 }
 
 /// The provider's block of a fresh, known forecast (`lapsingHolders`, `drainFirstOf` and

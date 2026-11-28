@@ -100,6 +100,33 @@ those have not changed what the report shows.
 
 ### The dashboard
 
+#### Weekly plan weights
+
+One unit is one baseline weekly allowance within a provider: Plus for Codex, Pro for
+Claude. It is not a dollar amount, a task count, or a way to compare work across providers.
+The live writer keys weights on the reported billing tier, not the credential filename.
+The dashboard, forecast, summary and value report share the same `weeklyPlanWeight`.
+Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
+5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
+The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)
+and [Ultra (formerly Max 20x)](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan)
+weekly multipliers are 5 and 10, respectively. These are not model-specific or five-hour limits.
+
+For a new or revised tier, set `capacityForecast.planWeights["<provider>:<reported plan>"]`
+in `state/install.json` to its weekly allowance divided by the provider's baseline.
+The next refresh applies the change to **every** matching account; no restart or rename
+is needed. Pro 500 (`codex:promax`) and other tiers without a supported weekly ratio show
+unknown until configured. An enabled account with an unknown weight suppresses weighted
+guidance for that provider, not ordinary account availability. Prices never supply a ratio.
+
+Every new quota sample records its plan and resolved weight. A changed plan or weight
+starts a new series, even if the percentage did not move. The forecast starts learning
+from stamped readings rather than mixing old and new units. Archived, unstamped reports
+retain the original account-week scale and `capacityForecast.weights` overrides; do not
+compare those totals directly with the new scale. In a mixed historical value window,
+`knownQuotaUnitsUsed` is the stamped subtotal; `quotaUnitsUsed` is null when observed
+usage could not be weighted.
+
 #### Reset and refill guidance
 
 The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) beside the
