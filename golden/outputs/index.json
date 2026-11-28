@@ -36,12 +36,12 @@
    "sha256": "4997e9438a2240cfdb365389db5603e9f2ecef33dc850f9e16331cfb40e44ea3"
   },
   "summary/cases.json": {
-   "bytes": 91247,
-   "sha256": "5ed70f60f0d644ed500838222b43632da7fe6cc8ad742b056797d50bd89d264e"
+   "bytes": 91452,
+   "sha256": "f9f077e28497061cc55208d98c0a169ada069980434f1fca53ba57d8064b35fb"
   },
   "summary/now.json": {
-   "bytes": 20430,
-   "sha256": "204052263ea59f07732fd1be0c34b2ad74f8429c22496255fcb6b98f8d1802d7"
+   "bytes": 20465,
+   "sha256": "7d119b2f385dc576b8eb0cb41fde0b1e968b02065e4eea9fd409746bdbdb9a39"
   },
   "value/config.json": {
    "bytes": 5232,
@@ -56,16 +56,16 @@
    "sha256": "a4eff7edc56509c6394a81f4235593b20fa48dda553f8fef1ffa3400e3d7d372"
   },
   "value/deployed.json": {
-   "bytes": 23937,
-   "sha256": "148d766cc4b1a604e8fa13423ea8a43348b3ce75d69c6810e740187c79b78391"
+   "bytes": 23973,
+   "sha256": "fb61c4bdd4fec38281a46281abe28d6eb21a42b2ca948e2504810b23f593cc81"
   },
   "value/quota-increments.json": {
    "bytes": 4735,
    "sha256": "709260a5f999b8cbe13dece00b25be2516103505a18b8398ffe3bf9a11db962d"
   },
   "value/short-windows.json": {
-   "bytes": 22294,
-   "sha256": "824952255e58a18946fb53926904863bd4abe4123e25d9950311263c1af3d182"
+   "bytes": 22222,
+   "sha256": "b3dd94b8f550f35bf7eb6552d4c05c070f9d85ce4c728a0cd9d8398122585e55"
   }
  }
 }

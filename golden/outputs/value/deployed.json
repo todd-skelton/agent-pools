@@ -160,12 +160,12 @@
     "claude-fable-5",
     "claude-fable-5-1"
    ],
-   "kind": "reserve",
-   "shareOfCommon": 0.2011,
-   "shareBasis": "pooled",
-   "source": "measured",
-   "observations": 6,
-   "note": null
+   "kind": "cap",
+   "shareOfCommon": 0.5,
+   "shareBasis": "model",
+   "source": "policy",
+   "observations": 0,
+   "note": "Fable's weekly cap is half the all-models quota."
   }
  ],
  "actualCost": {

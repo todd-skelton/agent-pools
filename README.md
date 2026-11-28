@@ -109,6 +109,24 @@ known banked benefits, extra useful work needed, and differences from the legacy
 `pace`, `creditPlan`, provider shortage state, routing prices and redemption automation are
 unchanged. Legacy `pace.maxUnits` is a burst reference, not an optimum.
 
+Claude account routing also considers the **next named single-model refill**. While its
+model cap has room, eligible requests for that family prefer the holder; other models
+prefer an ordinary account. If only holders are available, matching traffic takes the
+first-ranked holder and other traffic the last. A sole eligible account still serves
+either. These preferences expire within five minutes without fresh readings and do not
+change model selection, credential pins, quota blocks, or when a refill is claimed.
+
+Fable's weekly cap is exactly 50% of the shared weekly quota. The value report uses
+that rule rather than fitting a percentage from usage samples. By default a scoped
+refill's holder is reserved for that family when alternatives exist. To also allow other
+traffic under ordinary account priorities, set `resetPolicy.claude.otherModelBudgetPercent`
+in `install.json` to a map from the **exact grant ID** to a shared-weekly percentage
+from 0 to 50. For a Fable grant, other usage is reported shared usage minus half of
+reported Fable-cap usage. At the configured threshold the holder is reserved again.
+This is a routing preference based on the latest reading, not a per-request spending
+limit. No percentage is assumed for other families. The supervisor and proxy both
+need this routing change; older proxies continue to use ordinary priorities.
+
 For Codex, `resetDispatch` separates what to do now from the shortage forecast. When a
 known reset is projected to lapse and the recommended schedule avoids a lapse on that
 holder by draining it now, prefer eligible queued work on the earliest-expiring ready
@@ -683,6 +701,8 @@ llvm-mingw (`<install>\build`).
    publisher queued before it stopped. The session
    cache's refresh test runs on a 1 s TTL instead of 100 ms, so a loaded machine oversleeping
    by 40 ms no longer expires the entry it checks.
+   7.2.158-pool.40 adds the short-lived, model-specific refill routing preference described
+   under Reset and refill guidance. The proxy applies it only to eligible Claude accounts.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to

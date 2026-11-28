@@ -98,6 +98,8 @@ fn check(name: &str, expected: &Value, actual: &Value) {
 fn value_report_deployed() {
     let inp = inputs();
     let (report, sessions) = run(&inp, inp.install.get("usageLedger"));
+    let fable = report["modelLimits"].as_array().unwrap().iter().find(|l| l["scope"] == "Fable").unwrap();
+    assert_eq!((&fable["kind"], &fable["shareOfCommon"], &fable["source"]), (&json!("cap"), &json!(0.5), &json!("policy")));
     check(
         "value/deployed.json",
         &golden("value/deployed.json"),
