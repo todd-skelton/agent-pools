@@ -166,11 +166,16 @@ pub fn duration_hours(hours: Option<&Value>) -> String {
 }
 
 fn duration_ms(ms: f64) -> String {
-    let m = (ms / 60_000.0).ceil() as i64;
+    if !ms.is_finite() || ms < 0. { return "?".into(); }
+    duration_minutes((ms / 60_000.0).ceil() as i64)
+}
+
+fn duration_minutes(m: i64) -> String {
     if m >= 1440 {
-        format!("{}d {}h", m / 1440, (m % 1440) / 60)
+        let hours = (m % 1440) / 60;
+        if hours == 0 { format!("{}d", m / 1440) } else { format!("{}d {hours}h", m / 1440) }
     } else if m >= 60 {
-        format!("{}h {}m", m / 60, m % 60)
+        if m % 60 == 0 { format!("{}h", m / 60) } else { format!("{}h {}m", m / 60, m % 60) }
     } else {
         format!("{m}m")
     }
@@ -185,12 +190,8 @@ pub fn ago(v: Option<&Value>, now: f64) -> String {
     let m = ((now - t) / 60_000.0).floor().max(0.0) as i64;
     if m < 1 {
         "just now".into()
-    } else if m < 60 {
-        format!("{m}m ago")
-    } else if m < 1440 {
-        format!("{}h ago", m / 60)
     } else {
-        format!("{}d ago", m / 1440)
+        format!("{} ago", duration_minutes(m))
     }
 }
 
@@ -352,5 +353,11 @@ mod tests {
         assert_eq!(num(n(Some(&json!(null))) * 168.0, 1), "0");
         assert_eq!(in_t(10.0 * H + 5.0 * 60_000.0, 0.0), "10h 5m");
         assert_eq!(in_t(3.0 * D + 4.0 * H, 0.0), "3d 4h");
+        assert_eq!(duration_hours(Some(&json!(168))), "7d");
+        assert_eq!(duration_hours(Some(&json!(1))), "1h");
+        assert_eq!(duration_hours(Some(&json!(0))), "0m");
+        assert_eq!(duration_hours(None), "?");
+        assert_eq!(ago(Some(&json!(0)), 2. * D + 3. * H), "2d 3h ago");
+        assert_eq!(ago(Some(&json!(0)), 59_999.), "just now");
     }
 }
