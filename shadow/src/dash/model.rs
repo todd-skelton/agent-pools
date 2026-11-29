@@ -322,11 +322,23 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
+    /// When the first projected gap begins, not the cumulative hours short.
+    fn shortfall_when(&self, at: Option<&Value>) -> String {
+        let start = ts(at);
+        if !start.is_finite() {
+            "time unknown".into()
+        } else if start <= self.now {
+            "now".into()
+        } else {
+            format!("in {}", in_t(start, self.now))
+        }
+    }
+
     fn short_text(&self, r: Option<&Value>) -> String {
         if !truthy(r) {
             "?".into()
         } else if truthy(get(r, "firstOutageAt")) {
-            format!("~{} h short from {}", cat(get(r, "outageHours")), self.day(get(r, "firstOutageAt")))
+            format!("shortfall {} (~{} h total short)", self.shortfall_when(get(r, "firstOutageAt")), cat(get(r, "outageHours")))
         } else {
             "no shortfall".into()
         }
@@ -560,8 +572,8 @@ impl<'a> Ctx<'a> {
                 let n0 = get(s, "naturalOnly");
                 if truthy(get(n0, "firstOutageAt")) {
                     detail += &format!(
-                        "With window resets alone the gap would start {} (~{} h). ",
-                        self.day(get(n0, "firstOutageAt")),
+                        "With window resets alone: shortfall {} (~{} h total short). ",
+                        self.shortfall_when(get(n0, "firstOutageAt")),
                         cat(get(n0, "outageHours"))
                     );
                 }
@@ -613,10 +625,10 @@ impl<'a> Ctx<'a> {
                     );
                 }
                 let title = format!(
-                    "{} short ~{} h from {}{}",
+                    "{} shortfall {} (~{} h total short){}",
                     self.pname(&p),
+                    self.shortfall_when(get(pr, "firstOutageAt")),
                     cat(get(pr, "outageHours")),
-                    self.day(get(pr, "firstOutageAt")),
                     if truthy(get(pr, "creditsModeled")) { format!(", after banked {t}s") } else { String::new() }
                 );
                 let why = format!(
@@ -1208,7 +1220,7 @@ impl<'a> Ctx<'a> {
                 String::new()
             };
             let grant = if g.is_some() && !truthy(get(g, "firstOutageAt")) { format!("; none with 1 new {t}/week") } else { String::new() };
-            Stat { tone: Some(Tone::Bad), label: "Short from".into(), value: self.day(get(pr, "firstOutageAt")), sub: format!("~{} h{after}{grant}", cat(get(pr, "outageHours"))) }
+            Stat { tone: Some(Tone::Bad), label: "Time to shortfall".into(), value: self.shortfall_when(get(pr, "firstOutageAt")), sub: format!("~{} h total short{after}{grant}", cat(get(pr, "outageHours"))) }
         } else {
             let used = n(get(b, "creditsUsed"));
             let sub = if truthy(get(n0, "firstOutageAt")) && used != 0.0 && !used.is_nan() {
