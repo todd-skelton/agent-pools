@@ -65,6 +65,27 @@ pub async fn refresh_usage<I: Io>(cycle: &Cycle<'_, I>, a: &mut Value, previous:
             r => r,
         }
     };
+    // After a 429 the account is not read again until its pause ends (`Options::usage_backoff`);
+    // it fails as the 429 did, without a call, so the provider's window can clear.
+    let read = async {
+        if let Some(pause) = cycle.refresh.usage_pause(a, cycle.now()) {
+            return Err(Failure::new(format!(
+                "Usage read paused after HTTP 429 (x{}) until {}",
+                pause.strikes,
+                js::iso(pause.until)
+            )));
+        }
+        let r = read.await;
+        let pause = cycle.refresh.note_usage_read(a, r.as_ref().map(|_| ()), cycle.now());
+        r.map_err(|mut e| {
+            if let Some(p) = pause {
+                // What the provider asked for, so the event log shows the real limits over time.
+                let asked = e.retry_after_ms.map_or("no Retry-After".to_string(), |ms| format!("Retry-After {} s", ms / 1000.0));
+                e.message = format!("{} ({asked}); usage reads paused until {}", e.message, js::iso(p.until));
+            }
+            e
+        })
+    };
     let result = match read.await {
         Ok(usage) => {
             let now = cycle.now();

@@ -232,7 +232,8 @@ async fn run_copy() -> std::io::Result<()> {
     let shadow = watch::Shadow::new(sources::Install::new(root.clone()), "(a copy: not compared)".into(), root.join("logs/parity.jsonl"));
     set_tailnet(&shadow)?;
     let delays = writer::Delays { every: secs("SHADOW_COPY_REFRESH_SECS", 120), degraded: secs("SHADOW_COPY_DEGRADED_SECS", 30), budget: 3 };
-    let options = pool_core::refresh::Options { read_plans: true, ..Default::default() };
+    // Back off an account's usage reads after a 429 (Agent Pools re-read it every cycle).
+    let options = pool_core::refresh::Options { read_plans: true, usage_backoff: Some(Default::default()), ..Default::default() };
     let listeners = corten::listeners(8321).await?;
     println!("copy: listening on http://localhost:{}", listeners[0].local_addr()?.port());
     // model-refresh.mjs on the copy, probing through the stand-in (never codex or claude).
