@@ -336,7 +336,7 @@ async fn pages_render() {
     let t = snapshot("pages", false);
     let (status, home) = get(router(&t), "/summary").await;
     assert_eq!(status, StatusCode::OK, "{home}");
-    for text in ["Codex", "Claude", "bankedCredits", "Monthly cost"] {
+    for text in ["Codex", "Claude", "bankedCredits", "Monthly cost", "Time to shortfall", "Total time short"] {
         assert!(home.contains(text), "the summary page shows {text}");
     }
     // The live dashboard's four tabs.

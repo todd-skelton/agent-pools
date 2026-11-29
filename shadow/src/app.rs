@@ -567,7 +567,7 @@ async fn parity_json(State(shadow): State<Shared>) -> JsonResult<Value> {
 
 async fn summary_page(req: Req, State(shadow): State<Shared>) -> HtmlResult {
     let doc = build_summary(&shadow).await?;
-    let view = SummaryView::of(&doc);
+    let view = SummaryView::of(&doc, now_ms());
     req.page(html! {
         <Layout req={&req} title="Agent Pools (shadow)">
             <h1>"Agent Pools"</h1>
@@ -587,7 +587,7 @@ async fn summary_page(req: Req, State(shadow): State<Shared>) -> HtmlResult {
                     <table>
                         <caption>{&p.name}" forecast scenarios"</caption>
                         <thead>
-                            <tr><th>"Scenario"</th><th>"First short"</th><th>"Short hours"</th><th>"Credits used"</th><th>"Credits lapsing"</th></tr>
+                            <tr><th>"Scenario"</th><th>"Time to shortfall"</th><th>"Total time short"</th><th>"Credits used"</th><th>"Credits lapsing"</th></tr>
                         </thead>
                         <tbody>
                             for s in &p.scenarios {
@@ -774,7 +774,7 @@ struct AccountView {
 }
 
 impl SummaryView {
-    pub fn of(doc: &Value) -> SummaryView {
+    pub fn of(doc: &Value, now: f64) -> SummaryView {
         let g = |k: &str| doc.get(k);
         let providers = js::entries(g("providers"))
             .into_iter()
@@ -838,8 +838,12 @@ impl SummaryView {
                         let s = js::get(f, k);
                         ScenarioView {
                             name: k,
-                            first_short: when_of(js::get(s, "firstShortAt")),
-                            short_hours: num(js::get(s, "shortHours")),
+                            first_short: if js::nullish(js::get(s, "firstShortAt")) && js::get(s, "shortHours").and_then(Value::as_f64) == Some(0.) {
+                                "no shortfall".into()
+                            } else {
+                                crate::dash::fmt::shortfall_when(js::get(s, "firstShortAt"), now)
+                            },
+                            short_hours: crate::dash::fmt::duration_hours(js::get(s, "shortHours")),
                             used: num(js::get(s, "creditsUsed")),
                             lapsing: num(js::get(s, "creditsLapsing")),
                         }

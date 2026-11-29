@@ -159,6 +159,14 @@ pub fn in_t(ms: f64, now: f64) -> String {
     duration_ms(left)
 }
 
+/// When a projected shortage starts relative to the time of rendering.
+pub fn shortfall_when(at: Option<&Value>, now: f64) -> String {
+    let start = ts(at);
+    if !start.is_finite() { "time unknown".into() }
+    else if start <= now { "now".into() }
+    else { format!("in {}", in_t(start, now)) }
+}
+
 /// Display a forecast length using the same units as a countdown.
 pub fn duration_hours(hours: Option<&Value>) -> String {
     hours.and_then(Value::as_f64).filter(|h| *h >= 0.0)

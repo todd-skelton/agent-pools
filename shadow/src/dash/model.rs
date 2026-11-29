@@ -332,14 +332,7 @@ impl<'a> Ctx<'a> {
 
     /// When the first projected gap begins, not the cumulative hours short.
     fn shortfall_when(&self, at: Option<&Value>) -> String {
-        let start = ts(at);
-        if !start.is_finite() {
-            "time unknown".into()
-        } else if start <= self.now {
-            "now".into()
-        } else {
-            format!("in {}", in_t(start, self.now))
-        }
+        fmt::shortfall_when(at, self.now)
     }
 
     fn short_text(&self, r: Option<&Value>) -> String {
