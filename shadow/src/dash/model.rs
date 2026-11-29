@@ -1176,12 +1176,14 @@ impl<'a> Ctx<'a> {
         let n0 = get(s, "naturalOnly");
         let t = self.term(p);
         let ratio = get(pr, "demandToNaturalSupply");
+        let demand_rate = get(get(f, "demand"), "unitsPerHour");
         let state = get(f, "state");
+        let thin = s_eq(get(f, "demandEvidence"), "insufficient-weekly-observations");
         let missing_weight = live.iter().any(|a| !self.weight(a).is_finite());
         let runway = if missing_weight {
             Stat { tone: Some(Tone::Warn), label: "Runway".into(), value: "?".into(), sub: "weekly plan weight unknown".into() }
         } else if s_eq(state, "unknown") && live.iter().any(|a| a.get(pool_core::plan_weight::FIELD).is_some()) {
-            Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "insufficient weekly quota observations".into() }
+            Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: if thin { "insufficient weekly quota observations" } else { "weekly forecast unavailable" }.into() }
         } else if !truthy(state) {
             Stat { tone: None, label: "Runway".into(), value: "?".into(), sub: "no forecast yet".into() }
         } else if truthy(get(pr, "firstOutageAt")) {
@@ -1208,7 +1210,7 @@ impl<'a> Ctx<'a> {
                 tone: (ratio_n > 1.2).then_some(Tone::Warn),
                 label: "Demand".into(),
                 value: if js::nullish(ratio) { "?".into() } else { format!("{}x {}", num(ratio_n, 2), if self.benefit_guidance(p).is_some() { "recurring" } else { "supply" }) },
-                sub: if missing_weight { "weekly plan weight unknown".into() } else { format!("{} acct-weeks per week", num(or(get(get(f, "demand"), "unitsPerHour"), 0.0) * 168.0, 1)) },
+                sub: if missing_weight { "weekly plan weight unknown".into() } else if thin { "not enough observed hours".into() } else if js::nullish(demand_rate) { "demand unavailable".into() } else { format!("{} acct-weeks per week", num(n(demand_rate) * 168.0, 1)) },
             },
             runway,
             Stat {

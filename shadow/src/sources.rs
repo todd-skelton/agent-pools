@@ -112,6 +112,17 @@ impl Install {
         out.into_iter().map(|(_, v)| v).collect()
     }
 
+    /// Only the migrated forecast consumes recovered plan intervals. Raw samples still
+    /// drive accounting and the reproduction of forecasts from before the cutover.
+    pub fn forecast_samples(&self, from: f64, to: f64, accounts: &[Value]) -> Vec<Value> {
+        let mut samples = self.samples(from, to);
+        if accounts.iter().any(|a| a.get(pool_core::plan_weight::FIELD).is_some())
+            && let Some(history) = self.doc(pool_core::forecast::history::FILE) {
+            pool_core::forecast::history::recover(&mut samples, &history);
+        }
+        samples
+    }
+
     /// Ledger rows from `logs/usage-ledger/raw-YYYY-MM-DD.jsonl` for days from `first_day` on, in
     /// file-name order, as `writeValueReport` streams them. Rows dated after `until` are left out
     /// (they were written after the report being reproduced).

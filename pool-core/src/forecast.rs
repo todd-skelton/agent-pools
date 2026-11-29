@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 pub mod guidance;
+pub mod history;
 mod dispatch;
 
 /// Keep shortage projections separate from time-limited reset dispatch decisions.
@@ -297,6 +298,8 @@ pub struct Mark {
 pub struct Replay {
     pub events: Vec<Event>,
     pub marks: Vec<Mark>,
+    recovered_hours: HashMap<String, HashSet<i64>>,
+    native_from: HashMap<String, i64>,
 }
 
 /// `replaySamples(samples, weights)`: consumption increments from an ordered sample stream. A
@@ -345,11 +348,20 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             js::to_string(account)
         );
         let reset_at = js::finite(js::get(s, "resetAt"));
+        let segment = sample.get(history::SEGMENT);
+        let hour = (at / HOUR).floor() as i64;
+        if let Some(p) = provider.and_then(Value::as_str) {
+            if segment.is_some() {
+                out.recovered_hours.entry(p.to_owned()).or_default();
+            } else if plan_units.is_some() && common_weekly_window(sample) {
+                out.native_from.entry(p.to_owned()).or_insert(hour);
+            }
+        }
         if plan_units.is_none() && provider.and_then(Value::as_str).is_some_and(|p| versioned.contains(p)) {
             last.remove(&key);
             continue;
         }
-        let prev = last.insert(key, (used, reset_at, stamped));
+        let prev = last.insert(key, (used, reset_at, stamped, segment, at));
         let provider_s = provider.and_then(Value::as_str).map(str::to_string);
         out.marks.push(Mark {
             at,
@@ -358,10 +370,19 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             account_id: account.and_then(Value::as_str).map(str::to_string),
             used,
         });
-        let Some((prev_used, prev_reset, prev_basis)) = prev else {
+        let Some((prev_used, prev_reset, prev_basis, prev_segment, prev_at)) = prev else {
             continue;
         };
-        if !plan_weight::same_basis(prev_basis, stamped) { continue; }
+        if segment != prev_segment || !plan_weight::same_basis(prev_basis, stamped) { continue; }
+        if let Some(hours) = segment.and_then(|_| provider.and_then(Value::as_str))
+            .and_then(|p| out.recovered_hours.get_mut(p)) {
+            // These are change-only logs. Include quiet intervening hours between
+            // comparable readings, not just hours with positive increments. Do not
+            // attribute a long gap's accumulated usage to a single hour.
+            if at - prev_at > 24. * HOUR { continue; }
+            let first = (((prev_at / HOUR).floor() as i64) + 1).min(hour);
+            hours.extend(first..=hour);
+        }
         let moved =
             matches!((reset_at, prev_reset), (Some(r), Some(p)) if (r - p).abs() > RESET_JITTER_MS);
         let delta = if moved || used < prev_used {
@@ -1923,14 +1944,28 @@ fn forecast_class(
             first_mark = m.at;
         }
     }
-    let demand = demand_rate(
+    // Reconstructed history is partial. Before native stamping began, a clock hour with
+    // no comparable weekly readings is not an observed hour of zero demand.
+    let mut excluded = censored.clone();
+    let mut reconstructed_hours = 0;
+    if semantic_weekly {
+        if let Some(hours) = replay.recovered_hours.get(provider) {
+            let native = replay.native_from.get(provider).copied().unwrap_or(end as i64);
+            for h in (end - config.lookback_hours) as i64..native.min(end as i64) {
+                if !hours.contains(&h) { excluded.insert(h); }
+                else if !censored.contains(&h) { reconstructed_hours += 1; }
+            }
+        }
+    }
+    let mut demand = demand_rate(
         &events,
-        &censored,
+        &excluded,
         now,
         config.half_life_hours,
         config.lookback_hours,
         first_mark.is_finite().then(|| (first_mark / HOUR).floor()),
     );
+    demand.censored_hours = censored.len() as f64;
     let horizon_hours = js::round(config.horizon_days * 24.0);
     let opts = SimOptions::new(now, horizon_hours, credits_enabled, max_runway_percent);
     // Where credits cannot restore the window they are neither supply nor waste.
@@ -2103,6 +2138,12 @@ fn forecast_class(
         supply.first().map_or(Value::Null, |a| a.scope.clone()),
     );
     insert_state(&mut out, &st);
+    let insufficient = semantic_weekly
+        && accounts.iter().any(|a| a["provider"] == provider && a.get(FIELD).is_some())
+        && (demand.observed_hours == 0. || demand.observed_hours < config.min_observed_hours);
+    if insufficient {
+        out.insert("demandEvidence".into(), json!("insufficient-weekly-observations"));
+    }
     out.insert("freshAt".into(), fresh_at);
     if hold_stale {
         out.insert("stale".into(), json!(true));
@@ -2110,7 +2151,7 @@ fn forecast_class(
     out.insert(
         "demand".into(),
         json!({
-            "unitsPerHour": round_d(ewma, 5),
+            "unitsPerHour": if insufficient { Value::Null } else { round_d(ewma, 5) },
             "last24h": round_d(demand.last24h, 5),
             "last72h": round_d(demand.last72h, 5),
             "last168h": round_d(demand.last168h, 5),
@@ -2132,6 +2173,9 @@ fn forecast_class(
             "creditExpiries": credit_expiries,
         }),
     );
+    if reconstructed_hours > 0 {
+        out.get_mut("demand").unwrap()["reconstructedHours"] = json!(reconstructed_hours);
+    }
     out.insert(
         "projection".into(),
         json!({
@@ -2145,7 +2189,7 @@ fn forecast_class(
             "wastedUnits": round_d(base.wasted_units, 3),
             "outageHoursAtMargin": at_margin.outage_hours,
             "wastedUnitsAtMargin": round_d(at_margin.wasted_units, 3),
-            "demandToNaturalSupply": if natural_supply > 0.0 { round_d(ewma / natural_supply, 3) } else { Value::Null },
+            "demandToNaturalSupply": if !insufficient && natural_supply > 0.0 { round_d(ewma / natural_supply, 3) } else { Value::Null },
         }),
     );
     // Out to the last credit expiry at observed demand: a flag, it does not set the state.

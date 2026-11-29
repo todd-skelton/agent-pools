@@ -39,6 +39,20 @@ pub fn units(stamp: &Value) -> Option<f64> {
         .filter(|n| n.is_finite() && *n > 0.0)
 }
 
+/// Initial weekly-unit catalog. Historical v1 migration uses these ratios as they
+/// stood at cutover; future revisions should replace the live catalog, not edit this one.
+pub(crate) fn initial_tier(provider: &str, plan: &str) -> (Option<f64>, &'static str) {
+    match (provider, plan) {
+        ("codex", "plus") | ("claude", "pro") => (Some(1.0), "baseline"),
+        // Estimates from the former 5x/20x tiers and the October 29 allowance change.
+        ("codex", "prolite") => (Some(10.0), "tier-estimate"),
+        ("codex", "pro") => (Some(20.0), "tier-estimate"),
+        ("claude", "max_5x") => (Some(5.0), "published-weekly"),
+        ("claude", "max_20x" | "ultra") => (Some(10.0), "published-weekly"),
+        _ => (None, "unknown"),
+    }
+}
+
 /// `capacityForecast.planWeights` is keyed by provider and billing plan, never auth ID.
 /// Unknown or invalid is not a one-account baseline. Prices do not measure allowance.
 pub fn resolve(account: &Value, configured: &Value) -> Value {
@@ -58,16 +72,7 @@ pub fn resolve(account: &Value, configured: &Value) -> Value {
             None => (None, "invalid-plan-config"),
         }
     } else {
-        match (provider, plan.unwrap_or("")) {
-            ("codex", "plus") | ("claude", "pro") => (Some(1.0), "baseline"),
-            // Estimates from the former 5x/20x tiers and the October 29 allowance change.
-            // OpenAI does not publish absolute weekly limits or an exact Pro 500 ratio.
-            ("codex", "prolite") => (Some(10.0), "tier-estimate"),
-            ("codex", "pro") => (Some(20.0), "tier-estimate"),
-            ("claude", "max_5x") => (Some(5.0), "published-weekly"),
-            ("claude", "max_20x" | "ultra") => (Some(10.0), "published-weekly"),
-            _ => (None, "unknown"),
-        }
+        initial_tier(provider, plan.unwrap_or(""))
     };
     json!({"plan":plan, "weight":weight, "source":source})
 }

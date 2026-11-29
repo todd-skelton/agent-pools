@@ -233,3 +233,116 @@ fn migration_leaves_unweighted_usage_unknown_instead_of_counting_it_as_zero() {
     let r = replay_samples(&samples, &Map::new(), &current);
     assert_eq!(r.events.iter().map(|e| e.units).collect::<Vec<_>>(), [2.0]);
 }
+
+#[test]
+fn archived_plans_recover_only_comparable_weekly_readings() {
+    let t = 1_800_000_000_000.;
+    let at = |h: u32| js::iso(t + h as f64 * forecast::HOUR);
+    let snapshot = |h, plan| {
+        json!({"checkedAt":at(h),"accounts":[
+        {"provider":"codex","id":"a","at":at(h),"window":"weekly","plan":plan}]})
+    };
+    let history = json!({"format":"weekly-plan-history/v1","snapshots":[
+        snapshot(0,"prolite"),snapshot(12,"prolite"),snapshot(24,"pro"),
+        snapshot(36,"pro"),snapshot(96,"pro"),snapshot(108,"pro")]});
+    let row = |h, used| {
+        json!({"at":at(h),"provider":"codex","accountId":"a","window":"weekly",
+        "used":used,"common":true,"resetAt":t+120.*forecast::HOUR})
+    };
+    let mut rows = vec![
+        row(1, 10),
+        row(2, 20),
+        row(3, 30),
+        row(4, 40),
+        row(16, 50),
+        row(25, 60),
+        row(26, 70),
+        row(60, 75),
+        row(100, 80),
+        row(101, 90),
+    ];
+    rows[2]["resetAt"] = json!(t + 7. * forecast::HOUR); // Could instead be the session bucket.
+    rows[3]["common"] = json!(false); // Model cap.
+    assert_eq!(forecast::history::recover(&mut rows, &history), 6);
+    assert_eq!(rows[0][FIELD]["weight"], 10.);
+    assert_eq!(rows[5][FIELD]["weight"], 20.);
+    for i in [2, 3, 4, 7] {
+        assert!(rows[i].get(FIELD).is_none());
+    }
+    let current = [account("a", "pro", json!(20))];
+    let replay = replay_samples(&rows, &Map::new(), &current);
+    assert_eq!(
+        replay.events.iter().map(|e| e.units).collect::<Vec<_>>(),
+        [1., 2., 2.]
+    );
+    let doc = forecast::build_forecast(
+        &current,
+        &rows,
+        &Default::default(),
+        t + 103. * forecast::HOUR,
+        None,
+        &[],
+        false,
+    );
+    let f = &doc["providers"]["codex"];
+    assert_eq!(f["demand"]["observedHours"], 3.);
+    assert!(f["demand"]["unitsPerHour"].is_null());
+    assert!(f["projection"]["demandToNaturalSupply"].is_null());
+    assert_eq!(f["supply"]["weightedAccounts"], 20.);
+    assert_eq!(f["demandEvidence"], "insufficient-weekly-observations");
+}
+
+#[test]
+fn measured_zero_remains_zero() {
+    let t = 1_800_000_000_000.;
+    let a = account("a", "pro", json!(20));
+    let rows = usage_samples(&[], std::slice::from_ref(&a), t);
+    let doc = forecast::build_forecast(
+        &[a],
+        &rows,
+        &Default::default(),
+        t + 24. * forecast::HOUR,
+        None,
+        &[],
+        false,
+    );
+    let f = &doc["providers"]["codex"];
+    assert!(f.get("demandEvidence").is_none());
+    assert_eq!(f["demand"]["unitsPerHour"], 0.);
+    assert_eq!(f["projection"]["demandToNaturalSupply"], 0.);
+}
+
+#[test]
+fn claude_reused_index_is_not_a_weekly_measurement_and_native_stamps_win() {
+    let t = 1_800_000_000_000.;
+    let at = |h| js::iso(t + h as f64 * forecast::HOUR);
+    let snapshot = |h| {
+        json!({"checkedAt":at(h),"accounts":[{"provider":"claude","id":"c",
+        "plan":"max_20x","at":at(h),"window":"limit:0"}]})
+    };
+    let history = json!({"format":"weekly-plan-history/v1","snapshots":[snapshot(0),snapshot(12)]});
+    let row = |h, used| {
+        json!({"at":at(h),"provider":"claude","accountId":"c",
+        "window":"limit:0","common":true,"used":used,"resetAt":t+100.*forecast::HOUR})
+    };
+    let mut rows = vec![
+        row(1, 5),
+        row(2, 10),
+        row(3, 15),
+        row(4, 20),
+        row(5, 25),
+        row(6, 30),
+    ];
+    rows[1]["resetAt"] = json!(t + 5. * forecast::HOUR);
+    rows[2]["common"] = json!(false);
+    rows[4][FIELD] = json!({"plan":"new","weight":17,"source":"provider-weekly"});
+    rows[4]["durationSeconds"] = json!(604800);
+    assert_eq!(forecast::history::recover(&mut rows, &history), 2);
+    assert_eq!(rows[0][FIELD]["weight"], 10.);
+    assert_eq!(rows[3][FIELD]["weight"], 10.);
+    assert_eq!(rows[4][FIELD]["weight"], 17);
+    for i in [1, 2, 5] {
+        assert!(rows[i].get(FIELD).is_none());
+    }
+    assert_eq!(forecast::history::recover(&mut rows, &history), 0);
+}
