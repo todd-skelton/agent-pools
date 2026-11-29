@@ -156,7 +156,17 @@ pub fn in_t(ms: f64, now: f64) -> String {
     if left <= 0.0 {
         return "due".into();
     }
-    let m = (left / 60_000.0).ceil() as i64;
+    duration_ms(left)
+}
+
+/// Display a forecast length using the same units as a countdown.
+pub fn duration_hours(hours: Option<&Value>) -> String {
+    hours.and_then(Value::as_f64).filter(|h| *h >= 0.0)
+        .map_or_else(|| "?".into(), |h| duration_ms(h * H))
+}
+
+fn duration_ms(ms: f64) -> String {
+    let m = (ms / 60_000.0).ceil() as i64;
     if m >= 1440 {
         format!("{}d {}h", m / 1440, (m % 1440) / 60)
     } else if m >= 60 {

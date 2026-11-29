@@ -5,7 +5,7 @@
 use pool_core::js;
 use serde_json::Value;
 
-use super::fmt::{self, D, H, Zone, ago, day, dt, in_t, n, num, num_v, ok_time, plural, text, ts, usd, usd_v};
+use super::fmt::{self, D, H, Zone, ago, day, dt, duration_hours, in_t, n, num, num_v, ok_time, plural, text, ts, usd, usd_v};
 
 pub use crate::design::Tone;
 
@@ -338,7 +338,7 @@ impl<'a> Ctx<'a> {
         if !truthy(r) {
             "?".into()
         } else if truthy(get(r, "firstOutageAt")) {
-            format!("shortfall {} (~{} h total short)", self.shortfall_when(get(r, "firstOutageAt")), cat(get(r, "outageHours")))
+            format!("shortfall {} (~{} total short)", self.shortfall_when(get(r, "firstOutageAt")), duration_hours(get(r, "outageHours")))
         } else {
             "no shortfall".into()
         }
@@ -572,9 +572,9 @@ impl<'a> Ctx<'a> {
                 let n0 = get(s, "naturalOnly");
                 if truthy(get(n0, "firstOutageAt")) {
                     detail += &format!(
-                        "With window resets alone: shortfall {} (~{} h total short). ",
+                        "With window resets alone: shortfall {} (~{} total short). ",
                         self.shortfall_when(get(n0, "firstOutageAt")),
-                        cat(get(n0, "outageHours"))
+                        duration_hours(get(n0, "outageHours"))
                     );
                 }
                 if let Some(b) = b0 {
@@ -625,10 +625,10 @@ impl<'a> Ctx<'a> {
                     );
                 }
                 let title = format!(
-                    "{} shortfall {} (~{} h total short){}",
+                    "{} shortfall {} (~{} total short){}",
                     self.pname(&p),
                     self.shortfall_when(get(pr, "firstOutageAt")),
-                    cat(get(pr, "outageHours")),
+                    duration_hours(get(pr, "outageHours")),
                     if truthy(get(pr, "creditsModeled")) { format!(", after banked {t}s") } else { String::new() }
                 );
                 let why = format!(
@@ -977,7 +977,7 @@ impl<'a> Ctx<'a> {
         };
         let gap = |v: Option<&Value>| {
             let h = n(get(v, "shortHours"));
-            if h != 0.0 && !h.is_nan() { format!("short ~{} h", js::number_to_string(h)) } else { "never short".into() }
+            if h != 0.0 && !h.is_nan() { format!("short ~{}", duration_hours(get(v, "shortHours"))) } else { "never short".into() }
         };
         let join = |a: String, b: String| [a, b].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
         let row = |label: String, value: String, note: String, main: bool| LRow { label, value, value_tone: None, note, main, assume: false, title: None };
@@ -1079,7 +1079,7 @@ impl<'a> Ctx<'a> {
             row("Capacity gain", aw(n(g.get("capacityGainUnits"))), "benchmark improvement over current policy, including terminal quota".into(), false),
             row("Recurring supply", wk(n(g.get("sustainableUnitsPerHour"))), "sustainable natural renewals only".into(), false),
             row("Including banked benefits", wk(n(g.get("finiteHorizonUnitsPerHour"))), format!("finite-horizon average through {}; {} marginal account-weeks", self.day(g.get("until")), num(n(g.get("knownCreditsMarginalUnits")), 1)), false),
-            row("Legacy baseline at current demand", format!("{} work + {} quota left", num(n(get(current, "deliveredUnits")), 1), num(n(get(current, "terminalWindowUnits")), 1)), if g["creditsModeled"] == false { "automation off; banked benefits excluded".into() } else { format!("{} {}s lapse; {} h short; not a replay of automation", cat(get(current, "creditsLapsing")), self.term(p), cat(get(current, "shortHours"))) }, false),
+            row("Legacy baseline at current demand", format!("{} work + {} quota left", num(n(get(current, "deliveredUnits")), 1), num(n(get(current, "terminalWindowUnits")), 1)), if g["creditsModeled"] == false { "automation off; banked benefits excluded".into() } else { format!("{} {}s lapse; {} short; not a replay of automation", cat(get(current, "creditsLapsing")), self.term(p), duration_hours(get(current, "shortHours"))) }, false),
             row("Better allocation, same demand", format!("{} additional work", num(n(g.get("observedDemandDeliveredGainUnits")), 1)), "not assumed extra demand".into(), false),
             row("Additional work in schedule", aw(n(g.get("extraWorkNeededUnits"))), format!("by {}; not a minimum workload claim", self.dt(g.get("until"))), false),
         ];
@@ -1220,7 +1220,7 @@ impl<'a> Ctx<'a> {
                 String::new()
             };
             let grant = if g.is_some() && !truthy(get(g, "firstOutageAt")) { format!("; none with 1 new {t}/week") } else { String::new() };
-            Stat { tone: Some(Tone::Bad), label: "Time to shortfall".into(), value: self.shortfall_when(get(pr, "firstOutageAt")), sub: format!("~{} h total short{after}{grant}", cat(get(pr, "outageHours"))) }
+            Stat { tone: Some(Tone::Bad), label: "Time to shortfall".into(), value: self.shortfall_when(get(pr, "firstOutageAt")), sub: format!("~{} total short{after}{grant}", duration_hours(get(pr, "outageHours"))) }
         } else {
             let used = n(get(b, "creditsUsed"));
             let sub = if truthy(get(n0, "firstOutageAt")) && used != 0.0 && !used.is_nan() {
@@ -1357,12 +1357,12 @@ impl<'a> Ctx<'a> {
                 let l = x(ts(get(pr, "firstOutageAt")));
                 let w = (100.0 - l).min(n(get(pr, "outageHours")) * H / span * 100.0);
                 let title = format!(
-                    "Projected shortfall{}: about {} h with every account at its limit, starting {}",
+                    "Projected shortfall{}: about {} with every account at its limit, starting {}",
                     if truthy(get(pr, "creditsModeled")) { " after banked credits" } else { "" },
-                    cat(get(pr, "outageHours")),
+                    duration_hours(get(pr, "outageHours")),
                     self.dt(get(pr, "firstOutageAt"))
                 );
-                (l, w, format!("~{} h short", cat(get(pr, "outageHours"))), title)
+                (l, w, format!("~{} short", duration_hours(get(pr, "outageHours"))), title)
             });
             rows.push(TlRow { provider: Some(p.clone()), label: self.pname(&p), title: String::new(), band, marks: Vec::new() });
             for a in self.accounts(&p).into_iter().filter(|a| !truthy(a.get("disabled"))) {

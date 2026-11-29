@@ -163,19 +163,21 @@ fn dashboard_distinguishes_unmeasured_demand_from_measured_zero() {
 fn dashboard_counts_down_to_each_shortfall_from_render_time() {
     use serde_json::json;
     let now = 1_800_000_000_000.;
-    let scenario = |minutes: i64| json!({"firstOutageAt": js::iso(now + minutes as f64 * 60_000.), "outageHours":167});
+    let scenario = |minutes: i64, hours: f64| json!({"firstOutageAt": js::iso(now + minutes as f64 * 60_000.), "outageHours":hours});
     let mut pool = read("inputs/pool-state.json");
-    pool["capacity"]["providers"]["claude"] = json!({"state":"conserve","projection":scenario(125),
-        "scenarios":{"naturalOnly":scenario(7),"bankedCredits":scenario(125),"weeklyGrant":scenario(3000)}});
+    pool["capacity"]["providers"]["claude"] = json!({"state":"conserve","projection":scenario(125,167.),
+        "scenarios":{"naturalOnly":scenario(7,1.5),"bankedCredits":scenario(125,167.),"weeklyGrant":scenario(3000,155.)}});
     let render = |at| {
         let data = crate::dash::Data { s: pool.clone().into(), v: None, now: at,
             z: crate::dash::fmt::Zone::from_env(), writable: false, signin: None, service: false };
         crate::dash::fragments(&data,None,None)["prov-claude"].as_str().unwrap().to_owned()
     };
     let card = render(now);
-    for text in ["Time to shortfall","in 2h 5m","shortfall in 7m","shortfall in 2d 2h","~167 h total short"] {
+    for text in ["Time to shortfall","in 2h 5m","shortfall in 7m (~1h 30m total short)",
+        "shortfall in 2d 2h (~6d 11h total short)","~6d 23h total short"] {
         assert!(card.contains(text), "missing {text}");
     }
+    assert!(!card.contains("167 h"));
     for minutes in [125., 126.] {
         let card = render(now + minutes * 60_000.);
         assert!(card.contains(">now<") && card.contains("shortfall now"));
