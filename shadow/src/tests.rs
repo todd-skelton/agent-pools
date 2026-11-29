@@ -153,9 +153,10 @@ fn dashboard_distinguishes_unmeasured_demand_from_measured_zero() {
     let thin = render(serde_json::json!({"state":"unknown","demandEvidence":"insufficient-weekly-observations",
         "demand":{"unitsPerHour":null},"projection":{"demandToNaturalSupply":null}}));
     assert!(thin.contains("not enough observed hours") && !thin.contains("0x supply"));
-    let quiet = render(serde_json::json!({"state":"normal","demand":{"unitsPerHour":0},
+    let quiet = render(serde_json::json!({"state":"normal","demand":{"unitsPerHour":0,"reconstructedHours":12},
         "projection":{"demandToNaturalSupply":0}}));
     assert!(quiet.contains("0x supply"));
+    assert!(quiet.contains("12 observed hours from history"));
 }
 
 #[test]
