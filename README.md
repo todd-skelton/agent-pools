@@ -138,6 +138,17 @@ compare those totals directly with the new scale. Absolute forecast settings suc
 `knownQuotaUnitsUsed` is the stamped subtotal; `quotaUnitsUsed` is null when observed
 usage could not be weighted.
 
+To recover forecast history at migration, use `ops/Export-WeeklyPlanHistory.ps1` with
+`-BackupDirectory`, `-PoolState` and a new staging `-OutputFile`. This exports dated billing
+confirmations, not credentials or usage. Preview with
+`cargo run --release -p pool-core --example weekly-history-preview -- <install-root> <staged-file>`.
+Place the reviewed file at `state/weekly-plan-history.json` before starting the service.
+The forecast replays original weekly percentages only between consecutive matching account
+plan and window confirmations, at most 36 hours apart. It does not bridge a tier change,
+guess an ambiguous five-hour window, rewrite raw logs, or change value accounting.
+Recovered hours without comparable readings are not counted as zero. Below the configured
+observation threshold the demand ratio is unavailable; current weekly supply is independent.
+
 #### Reset and refill guidance
 
 The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) beside the

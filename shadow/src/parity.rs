@@ -361,14 +361,12 @@ pub fn forecast_at(inp: &ForecastInputs, t: f64) -> Value {
 fn forecast_at_version(inp: &ForecastInputs, t: f64, guided: bool) -> Value {
     let settings = inp.install.settings();
     let (config, _problems) = forecast::forecast_config(settings.get("capacityForecast"));
-    let samples = inp
-        .install
-        .samples(t - (config.lookback_hours + 48.0) * HOUR, t);
     let accounts: Vec<Value> = match inp.pool.get("accounts") {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
     };
     let policies = resets::reset_policies(&settings);
+    let samples = inp.install.forecast_samples(t - (config.lookback_hours + 48.0) * HOUR, t, &accounts);
     let automation = inp.pool.get("resetAutomation") != Some(&json!(false));
     let build = if guided { forecast::build_guided_forecast } else { forecast::build_forecast };
     build(

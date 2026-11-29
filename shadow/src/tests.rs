@@ -138,6 +138,28 @@ fn dashboard_uses_current_plan_before_value_report_catches_up() {
 }
 
 #[test]
+fn dashboard_distinguishes_unmeasured_demand_from_measured_zero() {
+    let mut pool = read("inputs/pool-state.json");
+    for a in pool["accounts"].as_array_mut().unwrap() {
+        a[pool_core::plan_weight::FIELD] = pool_core::plan_weight::resolve(a, &serde_json::json!({}));
+    }
+    let render = |f| {
+        let mut pool = pool.clone();
+        pool["capacity"]["providers"]["codex"] = f;
+        let data = crate::dash::Data { s: pool.into(), v: None, now: 1_800_000_000_000.,
+            z: crate::dash::fmt::Zone::from_env(), writable: false, signin: None, service: false };
+        crate::dash::fragments(&data, None, None)["prov-codex"].as_str().unwrap().to_owned()
+    };
+    let thin = render(serde_json::json!({"state":"unknown","demandEvidence":"insufficient-weekly-observations",
+        "demand":{"unitsPerHour":null},"projection":{"demandToNaturalSupply":null}}));
+    assert!(thin.contains("not enough observed hours") && !thin.contains("0x supply"));
+    let quiet = render(serde_json::json!({"state":"normal","demand":{"unitsPerHour":0,"reconstructedHours":12},
+        "projection":{"demandToNaturalSupply":0}}));
+    assert!(quiet.contains("0x supply"));
+    assert!(quiet.contains("12 observed hours from history"));
+}
+
+#[test]
 fn value_check_matches_the_golden_report() {
     let t = snapshot("value", true);
     let install = t.install();

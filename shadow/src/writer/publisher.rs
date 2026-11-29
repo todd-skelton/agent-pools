@@ -177,24 +177,6 @@ impl Publisher {
         forecast::drain_first_of(self.inner.lock().unwrap().previous.as_ref(), provider, now)
     }
 
-    fn samples_from_logs(&self, keep_from: f64) -> Vec<Value> {
-        let mut out: Vec<(f64, Value)> = Vec::new();
-        for rel in ["logs/usage-samples.jsonl.1", "logs/usage-samples.jsonl"] {
-            let Ok(text) = std::fs::read_to_string(self.root.join(rel)) else { continue };
-            for line in text.split('\n').filter(|l| !l.is_empty()) {
-                if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
-                    let at = js::date_parse_value(v.get("at"));
-                    // `Date.parse(s.at) >= keepFrom`: an unreadable time is dropped.
-                    if at >= keep_from {
-                        out.push((at, v));
-                    }
-                }
-            }
-        }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        out.into_iter().map(|(_, v)| v).collect()
-    }
-
     fn publish(&self, doc: &Value) -> std::io::Result<()> {
         let file = self.root.join("state/capacity-forecast.json");
         let tmp = self.root.join("state/capacity-forecast.json.tmp");
@@ -223,7 +205,8 @@ impl Publisher {
             let inner = self.inner.lock().unwrap();
             inner.samples.is_none()
         };
-        let fresh = if loaded { Some(self.samples_from_logs(keep_from)) } else { None };
+        let fresh = loaded.then(|| crate::sources::Install::new(&self.root)
+            .forecast_samples(keep_from, f64::INFINITY, &input.accounts));
         let (samples, previous) = {
             let mut inner = self.inner.lock().unwrap();
             match (&mut inner.samples, fresh) {
