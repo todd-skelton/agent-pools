@@ -65,7 +65,8 @@ pub async fn serve_service(install: Install) -> std::io::Result<()> {
         if install.rehearsal { ", a rehearsal" } else { "" }
     );
     tokio::spawn(supervisor.start());
-    let options = pool_core::refresh::Options { read_plans: true, ..Default::default() };
+    // Back off an account's usage reads after a 429 (Agent Pools re-read it every cycle).
+    let options = pool_core::refresh::Options { read_plans: true, usage_backoff: Some(Default::default()), ..Default::default() };
     let models = install.models() && !install.rehearsal;
     // Optional host-side Claude routing lives in the service, not a Node/helper process.
     // Remote workstations use the same binary's standalone client command instead.

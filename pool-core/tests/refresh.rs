@@ -342,6 +342,94 @@ async fn refresh_installs_and_withdraws_the_refill_preference_without_redeeming(
 }
 
 #[tokio::test]
+async fn usage_backoff_pauses_a_rate_limited_account_and_honors_retry_after() {
+    use pool_core::refresh::{adapters::CLAUDE_USAGE_URL, UsageBackoff};
+    let doc = traces();
+    let fixture = &doc["traces"].as_array().unwrap().iter().find(|t| t["name"] == "reauth-episode").unwrap()["scenario"];
+    let mut files = fixture["files"].clone();
+    for f in files.as_array_mut().unwrap() { f.as_object_mut().unwrap().remove("refresh_error"); }
+    let limited = format!("claude-idx-3 {CLAUDE_USAGE_URL}");
+    let t0 = doc["t0"].as_f64().unwrap();
+    let fake = Fake {
+        clock: Mutex::new(t0), files: Mutex::new(files),
+        routes: Mutex::new(fixture["routes"].as_object().unwrap().clone()), counts: Default::default(), hooks: Default::default(),
+        trace: Default::default(), uuids: Default::default(), config: json!({}), versions: json!({}), org: None,
+    };
+    let mut state = json!({"accounts":[], "resetAutomation":false});
+    migrate_state(&mut state);
+    let backoff = UsageBackoff::default();
+    let mut refresh = Refresh::new(Options { usage_backoff: Some(backoff), ..Default::default() }, &state);
+    let minute = 60_000.0;
+    // Runs a cycle `advance` ms later: how many usage reads each account made, and account 3's error.
+    let mut cycle = async |advance: f64| {
+        *fake.clock.lock().unwrap() += advance;
+        fake.trace.lock().unwrap().calls.clear();
+        refresh.refresh(&mut state, &fake).await;
+        let reads = |index: &str| fake.trace.lock().unwrap().calls.iter()
+            .filter(|c| c["body"]["url"] == CLAUDE_USAGE_URL && c["body"]["auth_index"] == index).count();
+        let account = state["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "claude-3.json").unwrap();
+        ((reads("claude-idx-1"), reads("claude-idx-3")), account["error"].as_str().map(str::to_string))
+    };
+    let iso = |ms: f64| js::iso(ms);
+
+    let limited_429 = |until: f64, asked: &str| format!("Account provider returned HTTP 429 ({asked}); usage reads paused until {}", iso(until));
+    let retry_after = |seconds: &str| json!({"status_code":429, "header":{"Retry-After":[seconds]}, "body":"{}"});
+
+    // No Retry-After: the backoff's first pause.
+    let (reads, error) = cycle(0.0).await;
+    assert_eq!(reads, (1, 1));
+    assert_eq!(error.unwrap(), limited_429(t0 + 5.0 * minute, "no Retry-After"));
+
+    // Inside the pause: account 3 is not read and fails as paused; the others are read as usual.
+    let (reads, error) = cycle(2.0 * minute).await;
+    assert_eq!(reads, (1, 0));
+    assert_eq!(error.unwrap(), format!("Usage read paused after HTTP 429 (x1) until {}", iso(t0 + 5.0 * minute)));
+
+    // After it, a second 429 in a row doubles the pause.
+    let (reads, error) = cycle(4.0 * minute).await;
+    assert_eq!(reads, (1, 1));
+    assert_eq!(error.unwrap(), limited_429(t0 + 16.0 * minute, "no Retry-After"));
+
+    // A positive Retry-After decides the pause.
+    fake.routes.lock().unwrap().insert(limited.clone(), retry_after("3600"));
+    let (reads, error) = cycle(11.0 * minute).await;
+    assert_eq!(reads, (1, 1));
+    assert_eq!(error.unwrap(), limited_429(t0 + 77.0 * minute, "Retry-After 3600 s"));
+    let (reads, _) = cycle(30.0 * minute).await;
+    assert_eq!(reads, (1, 0));
+
+    // A successful read ends the backoff: the account is read every cycle again.
+    fake.routes.lock().unwrap().shift_remove(&limited);
+    let (reads, error) = cycle(31.0 * minute).await;
+    assert_eq!((reads, error), ((1, 1), None));
+
+    // A Retry-After shorter than the backoff is honored too.
+    fake.routes.lock().unwrap().insert(limited.clone(), retry_after("60"));
+    let (reads, error) = cycle(2.0 * minute).await;
+    assert_eq!(reads, (1, 1));
+    assert_eq!(error.unwrap(), limited_429(t0 + 81.0 * minute, "Retry-After 60 s"), "strikes start over");
+
+    // `retry-after: 0` says nothing: the backoff applies, the second strike's 10 minutes.
+    fake.routes.lock().unwrap().insert(limited.clone(), retry_after("0"));
+    let (reads, error) = cycle(2.0 * minute).await;
+    assert_eq!(reads, (1, 1));
+    assert_eq!(error.unwrap(), limited_429(t0 + 92.0 * minute, "Retry-After 0 s"));
+}
+
+#[test]
+fn usage_backoff_prefers_retry_after_and_doubles_to_its_cap_without_one() {
+    use pool_core::refresh::UsageBackoff;
+    let b = UsageBackoff::default();
+    let minutes = |ms: f64| ms / 60_000.0;
+    assert_eq!([1, 2, 3, 4, 5, 40].map(|s| minutes(b.delay_ms(s, None))), [5.0, 10.0, 20.0, 30.0, 30.0, 30.0]);
+    assert_eq!(minutes(b.delay_ms(4, Some(60_000.0))), 1.0, "a positive Retry-After is honored as sent");
+    assert_eq!(minutes(b.delay_ms(1, Some(90.0 * 60_000.0))), 90.0);
+    assert_eq!(minutes(b.delay_ms(1, Some(1e12))), 360.0, "Retry-After is capped");
+    assert_eq!(minutes(b.delay_ms(2, Some(0.0))), 10.0, "retry-after: 0 falls back to the backoff");
+    assert_eq!(minutes(b.delay_ms(1, Some(f64::NAN))), 5.0);
+}
+
+#[tokio::test]
 async fn manual_refills_use_only_the_confirmed_offer_and_journal_once() {
     use pool_core::refresh::{adapters::CLAUDE_USAGE_URL, manual::{Refill, Scope}};
     let doc = traces();

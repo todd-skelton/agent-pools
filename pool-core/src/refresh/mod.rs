@@ -45,11 +45,13 @@ pub struct Failure {
     pub name: Option<String>,
     /// A body that was not JSON (`SyntaxError`): never transient.
     pub syntax: bool,
+    /// The provider's `Retry-After`, in milliseconds, when it sent one in seconds.
+    pub retry_after_ms: Option<f64>,
 }
 
 impl Failure {
     pub fn new(message: impl Into<String>) -> Failure {
-        Failure { message: message.into(), status: None, name: None, syntax: false }
+        Failure { message: message.into(), status: None, name: None, syntax: false, retry_after_ms: None }
     }
 
     pub fn with_status(message: impl Into<String>, status: u16) -> Failure {
@@ -158,12 +160,57 @@ pub struct Options {
     pub plan_retry_ms: f64,
     pub memo_ttl_ms: f64,
     pub plan_timeout_ms: f64,
+    /// Pause an account's usage reads after the provider answers 429. Off by default, so a
+    /// cycle reads every account every time as Agent Pools did.
+    pub usage_backoff: Option<UsageBackoff>,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { read_plans: false, plan_ttl_ms: 12.0 * 3_600_000.0, plan_retry_ms: 3_600_000.0, memo_ttl_ms: 12.0 * 3_600_000.0, plan_timeout_ms: 10_000.0 }
+        Options {
+            read_plans: false,
+            plan_ttl_ms: 12.0 * 3_600_000.0,
+            plan_retry_ms: 3_600_000.0,
+            memo_ttl_ms: 12.0 * 3_600_000.0,
+            plan_timeout_ms: 10_000.0,
+            usage_backoff: None,
+        }
     }
+}
+
+/// How long an account's usage reads pause after a 429: the provider's `Retry-After` when it
+/// sends a positive one (up to `max_retry_after_ms`), else `base_ms`, doubling with each 429 in
+/// a row up to `max_ms` (the usage endpoint has been seen to send `retry-after: 0`). A
+/// successful read ends the backoff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsageBackoff {
+    pub base_ms: f64,
+    pub max_ms: f64,
+    pub max_retry_after_ms: f64,
+}
+
+impl Default for UsageBackoff {
+    fn default() -> UsageBackoff {
+        UsageBackoff { base_ms: 5.0 * 60_000.0, max_ms: 30.0 * 60_000.0, max_retry_after_ms: 6.0 * 3_600_000.0 }
+    }
+}
+
+impl UsageBackoff {
+    /// The pause after the `strikes`th 429 in a row (1 for the first).
+    pub fn delay_ms(&self, strikes: u32, retry_after_ms: Option<f64>) -> f64 {
+        if let Some(asked) = retry_after_ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+            return asked.min(self.max_retry_after_ms);
+        }
+        let doubled = self.base_ms * 2f64.powi(strikes.saturating_sub(1).min(30) as i32);
+        doubled.min(self.max_ms)
+    }
+}
+
+/// An account whose usage reads are paused: until when, and how many 429s in a row led here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsagePause {
+    pub until: f64,
+    pub strikes: u32,
 }
 
 /// What a cycle asks of the refresh loop: `degraded` when an account could not be verified
@@ -180,6 +227,9 @@ pub struct Refresh {
     pub options: Options,
     last_known: HashMap<String, Value>,
     memo: futures_util::lock::Mutex<HashMap<String, (f64, Value)>>,
+    /// Accounts whose usage reads are paused after a 429 (`options.usage_backoff`), by
+    /// provider and id. Kept in memory only: a restart reads every account again.
+    usage_pauses: std::sync::Mutex<HashMap<String, UsagePause>>,
 }
 
 fn history_key(a: &Value) -> String {
@@ -229,6 +279,7 @@ impl<I: Io> Cycle<'_, I> {
             let shown = js::to_string(at(&r, "status_code"));
             let mut f = Failure::new(format!("Account provider returned HTTP {shown}"));
             f.status = (status.fract() == 0.0 && (0.0..=65535.0).contains(&status)).then_some(status as u16);
+            f.retry_after_ms = retry_after_ms(at(&r, "header"));
             return Err(f);
         }
         match at(&r, "body") {
@@ -268,6 +319,20 @@ impl<I: Io> Cycle<'_, I> {
             .find(|f| obj::strict_eq(at(f, "id"), at(a, "id")) && obj::strict_eq(at(f, "auth_index"), at(a, "auth_index")))
             .cloned())
     }
+}
+
+/// `Retry-After` in seconds from the proxy's copy of the upstream headers (a name to a list of
+/// values, any case), in milliseconds. An HTTP date is not read.
+fn retry_after_ms(headers: Option<&Value>) -> Option<f64> {
+    let Some(Value::Object(headers)) = headers else { return None };
+    let value = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("retry-after")).map(|(_, v)| v)?;
+    let text = match value {
+        Value::Array(vs) => vs.first()?.as_str()?,
+        Value::String(s) => s.as_str(),
+        _ => return None,
+    };
+    let seconds: f64 = text.trim().parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds * 1000.0)
 }
 
 /// `JSON.parse(body)`, failing as a `SyntaxError`.
@@ -358,13 +423,42 @@ fn provider_name(id: &str) -> String {
 impl Refresh {
     /// A refresh seeded with the saved state's history.
     pub fn new(options: Options, state: &Value) -> Refresh {
-        let mut r = Refresh { options, last_known: HashMap::new(), memo: Default::default() };
+        let mut r = Refresh { options, last_known: HashMap::new(), memo: Default::default(), usage_pauses: Default::default() };
         for a in js::values(at(state, "accounts")) {
             if has_history(a) {
                 r.last_known.insert(history_key(a), a.clone());
             }
         }
         r
+    }
+
+    /// When the account's usage reads are paused after a 429, the pause; `None` when they are
+    /// not (or backoff is off).
+    pub fn usage_pause(&self, account: &Value, now: f64) -> Option<UsagePause> {
+        self.options.usage_backoff?;
+        let pauses = self.usage_pauses.lock().unwrap_or_else(|e| e.into_inner());
+        pauses.get(&history_key(account)).copied().filter(|p| p.until > now)
+    }
+
+    /// Record a usage read's outcome for backoff: a 429 starts or lengthens the pause, a success
+    /// ends it, and any other failure leaves it as it was. Returns the pause a 429 set.
+    pub fn note_usage_read(&self, account: &Value, result: Result<(), &Failure>, now: f64) -> Option<UsagePause> {
+        let backoff = self.options.usage_backoff?;
+        let mut pauses = self.usage_pauses.lock().unwrap_or_else(|e| e.into_inner());
+        let key = history_key(account);
+        match result {
+            Ok(()) => {
+                pauses.remove(&key);
+                None
+            }
+            Err(e) if e.status == Some(429) => {
+                let strikes = pauses.get(&key).map_or(0, |p| p.strikes).saturating_add(1);
+                let pause = UsagePause { until: now + backoff.delay_ms(strikes, e.retry_after_ms), strikes };
+                pauses.insert(key, pause);
+                Some(pause)
+            }
+            Err(_) => None,
+        }
     }
 
     /// One cycle. Never fails: a failure is recorded on the state, which is saved.
