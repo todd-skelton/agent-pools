@@ -5,7 +5,7 @@
 use pool_core::js;
 use serde_json::Value;
 
-use super::fmt::{self, D, H, Zone, ago, day, dt, in_t, n, num, num_v, ok_time, plural, text, ts, usd, usd_v};
+use super::fmt::{self, D, H, Zone, ago, day, dt, duration_hours, in_t, n, num, num_v, ok_time, plural, text, ts, usd, usd_v};
 
 pub use crate::design::Tone;
 
@@ -152,6 +152,14 @@ impl<'a> Ctx<'a> {
     }
     pub fn in_t(&self, v: Option<&Value>) -> String {
         in_t(ts(v), self.now)
+    }
+
+    fn reset_when(&self, v: Option<&Value>) -> String {
+        match self.in_t(v).as_str() {
+            "" => "reset time unknown".into(),
+            "due" => "reset due".into(),
+            left => format!("resets in {left}"),
+        }
     }
 
     /// `act(text, "refresh")`
@@ -322,11 +330,16 @@ impl<'a> Ctx<'a> {
             .collect()
     }
 
+    /// When the first projected gap begins, not the cumulative hours short.
+    fn shortfall_when(&self, at: Option<&Value>) -> String {
+        fmt::shortfall_when(at, self.now)
+    }
+
     fn short_text(&self, r: Option<&Value>) -> String {
         if !truthy(r) {
             "?".into()
         } else if truthy(get(r, "firstOutageAt")) {
-            format!("~{} h short from {}", cat(get(r, "outageHours")), self.day(get(r, "firstOutageAt")))
+            format!("shortfall {} (~{} total short)", self.shortfall_when(get(r, "firstOutageAt")), duration_hours(get(r, "outageHours")))
         } else {
             "no shortfall".into()
         }
@@ -560,9 +573,9 @@ impl<'a> Ctx<'a> {
                 let n0 = get(s, "naturalOnly");
                 if truthy(get(n0, "firstOutageAt")) {
                     detail += &format!(
-                        "With window resets alone the gap would start {} (~{} h). ",
-                        self.day(get(n0, "firstOutageAt")),
-                        cat(get(n0, "outageHours"))
+                        "With window resets alone: shortfall {} (~{} total short). ",
+                        self.shortfall_when(get(n0, "firstOutageAt")),
+                        duration_hours(get(n0, "outageHours"))
                     );
                 }
                 if let Some(b) = b0 {
@@ -613,10 +626,10 @@ impl<'a> Ctx<'a> {
                     );
                 }
                 let title = format!(
-                    "{} short ~{} h from {}{}",
+                    "{} shortfall {} (~{} total short){}",
                     self.pname(&p),
-                    cat(get(pr, "outageHours")),
-                    self.day(get(pr, "firstOutageAt")),
+                    self.shortfall_when(get(pr, "firstOutageAt")),
+                    duration_hours(get(pr, "outageHours")),
                     if truthy(get(pr, "creditsModeled")) { format!(", after banked {t}s") } else { String::new() }
                 );
                 let why = format!(
@@ -707,9 +720,9 @@ impl<'a> Ctx<'a> {
                         Some(&p),
                         format!("{} at {}% of its weekly limit", label(a), js::round(used)),
                         format!(
-                            "Expected: it resets soonest, so it drains first. Resets {} (in {}); new sessions spill to the next account at the limit.",
-                            self.dt(w.get("resetAt")),
-                            self.in_t(w.get("resetAt"))
+                            "Expected: it resets soonest, so it drains first. Weekly limit: {} ({}); new sessions spill to the next account at the limit.",
+                            self.reset_when(w.get("resetAt")),
+                            self.dt(w.get("resetAt"))
                         ),
                         vec![Act::Account { text: "View".into(), id: text(a.get("id")) }],
                     ));
@@ -835,6 +848,10 @@ pub struct Ladder {
     pub note: Option<String>,
 }
 
+fn forecast_horizon(hours: Option<&Value>) -> String {
+    if js::nullish(hours) { "14d".into() } else { duration_hours(hours) }
+}
+
 fn wk(u: f64) -> String {
     format!("{} acct-weeks/week", num(u * 168.0, 1))
 }
@@ -879,18 +896,17 @@ impl<'a> Ctx<'a> {
             let r: Vec<String> = lapses.iter().map(|l| self.lapse_reason(p, l, b.get("firstOutageAt"))).collect();
             format!("Lapses: {}.", r.join("; "))
         });
-        Some(Ladder { heading: format!("Next {} days at current demand", js::round(or(get(s, "horizonHours"), 336.0) / 24.0)), title: None, rows, note })
+        Some(Ladder { heading: format!("Next {} at current demand", forecast_horizon(get(s, "horizonHours"))), title: None, rows, note })
     }
 
-    fn pace_parts(&self, p: &str) -> Option<(&'a Value, f64, f64)> {
+    fn pace_parts(&self, p: &str) -> Option<(&'a Value, f64, String)> {
         let f = self.f(p);
         let pc = get(f, "pace").filter(|v| truthy(Some(v)))?;
         if !get(Some(pc), "maxUnits").and_then(Value::as_f64).is_some_and(f64::is_finite) || s_eq(get(f, "state"), "unknown") {
             return None;
         }
         let lost = or(get(get(Some(pc), "atDemand"), "lostUnits"), 0.0);
-        let days = js::round(n(pc.get("horizonHours")) / 24.0);
-        Some((pc, lost, days))
+        Some((pc, lost, duration_hours(pc.get("horizonHours"))))
     }
 
     /// `paceSentence(p)`
@@ -902,7 +918,7 @@ impl<'a> Ctx<'a> {
                 num(n(g.get("recommendedGainUnits")), 1), self.dt(g.get("until")), num(n(g.get("extraWorkNeededUnits")), 1)
             );
         }
-        let Some((pc, lost, days)) = self.pace_parts(p) else { return String::new() };
+        let Some((pc, lost, span)) = self.pace_parts(p) else { return String::new() };
         if lost < 0.05 {
             return String::new();
         }
@@ -937,17 +953,16 @@ impl<'a> Ctx<'a> {
         let lapsing = n(get(get(pc, "atDemand"), "creditsLapsing"));
         let lapse_note = if lapsing != 0.0 && !lapsing.is_nan() { format!(", {} lapsing", plural(lapsing, t)) } else { String::new() };
         format!(
-            "To get the most out of {}: {how}{uses}. The current pace leaves {} unused over {} days{lapse_note}. ",
+            "To get the most out of {}: {how}{uses}. The current pace leaves {} unused over {span}{lapse_note}. ",
             self.pname(p),
-            aw(lost),
-            js::number_to_string(days)
+            aw(lost)
         )
     }
 
     /// `paceHtml(p)`
     pub fn pace(&self, p: &str) -> Option<Ladder> {
         if let Some(g) = self.benefit_guidance(p) { return Some(self.guidance_ladder(p, g)); }
-        let (pc, lost, days) = self.pace_parts(p)?;
+        let (pc, lost, span) = self.pace_parts(p)?;
         let t = self.term(p);
         let pc = Some(pc);
         let credits = n(get(pc, "credits"));
@@ -965,7 +980,7 @@ impl<'a> Ctx<'a> {
         };
         let gap = |v: Option<&Value>| {
             let h = n(get(v, "shortHours"));
-            if h != 0.0 && !h.is_nan() { format!("short ~{} h", js::number_to_string(h)) } else { "never short".into() }
+            if h != 0.0 && !h.is_nan() { format!("short ~{}", duration_hours(get(v, "shortHours"))) } else { "never short".into() }
         };
         let join = |a: String, b: String| [a, b].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
         let row = |label: String, value: String, note: String, main: bool| LRow { label, value, value_tone: None, note, main, assume: false, title: None };
@@ -1026,10 +1041,9 @@ impl<'a> Ctx<'a> {
                 ". A refill lasts only until that account's own reset date"
             }
         ));
-        let d = js::number_to_string(days);
         Some(Ladder {
-            heading: format!("Getting the most out of it (next {d} days)"),
-            title: Some(format!("Next {d} days, from the same simulation as the scenarios above. A signal for dispatchers; the pool does not enforce it.")),
+            heading: format!("Getting the most out of it (next {span})"),
+            title: Some(format!("Next {span}, from the same simulation as the scenarios above. A signal for dispatchers; the pool does not enforce it.")),
             rows,
             note: Some(format!("{}.", notes.join(". "))),
         })
@@ -1067,7 +1081,7 @@ impl<'a> Ctx<'a> {
             row("Capacity gain", aw(n(g.get("capacityGainUnits"))), "benchmark improvement over current policy, including terminal quota".into(), false),
             row("Recurring supply", wk(n(g.get("sustainableUnitsPerHour"))), "sustainable natural renewals only".into(), false),
             row("Including banked benefits", wk(n(g.get("finiteHorizonUnitsPerHour"))), format!("finite-horizon average through {}; {} marginal account-weeks", self.day(g.get("until")), num(n(g.get("knownCreditsMarginalUnits")), 1)), false),
-            row("Legacy baseline at current demand", format!("{} work + {} quota left", num(n(get(current, "deliveredUnits")), 1), num(n(get(current, "terminalWindowUnits")), 1)), if g["creditsModeled"] == false { "automation off; banked benefits excluded".into() } else { format!("{} {}s lapse; {} h short; not a replay of automation", cat(get(current, "creditsLapsing")), self.term(p), cat(get(current, "shortHours"))) }, false),
+            row("Legacy baseline at current demand", format!("{} work + {} quota left", num(n(get(current, "deliveredUnits")), 1), num(n(get(current, "terminalWindowUnits")), 1)), if g["creditsModeled"] == false { "automation off; banked benefits excluded".into() } else { format!("{} {}s lapse; {} short; not a replay of automation", cat(get(current, "creditsLapsing")), self.term(p), duration_hours(get(current, "shortHours"))) }, false),
             row("Better allocation, same demand", format!("{} additional work", num(n(g.get("observedDemandDeliveredGainUnits")), 1)), "not assumed extra demand".into(), false),
             row("Additional work in schedule", aw(n(g.get("extraWorkNeededUnits"))), format!("by {}; not a minimum workload claim", self.dt(g.get("until"))), false),
         ];
@@ -1190,7 +1204,7 @@ impl<'a> Ctx<'a> {
             let mut note = format!("{} acct-weeks per week", num(n(demand_rate) * 168.0, 1));
             let recovered = or(get(get(f, "demand"), "reconstructedHours"), 0.0);
             if recovered > 0.0 {
-                note.push_str(&format!("; {} observed hours from history", num(recovered, 0)));
+                note.push_str(&format!("; {} of observations from history", duration_hours(get(get(f, "demand"), "reconstructedHours"))));
             }
             note
         };
@@ -1208,13 +1222,13 @@ impl<'a> Ctx<'a> {
                 String::new()
             };
             let grant = if g.is_some() && !truthy(get(g, "firstOutageAt")) { format!("; none with 1 new {t}/week") } else { String::new() };
-            Stat { tone: Some(Tone::Bad), label: "Short from".into(), value: self.day(get(pr, "firstOutageAt")), sub: format!("~{} h{after}{grant}", cat(get(pr, "outageHours"))) }
+            Stat { tone: Some(Tone::Bad), label: "Time to shortfall".into(), value: self.shortfall_when(get(pr, "firstOutageAt")), sub: format!("~{} total short{after}{grant}", duration_hours(get(pr, "outageHours"))) }
         } else {
             let used = n(get(b, "creditsUsed"));
             let sub = if truthy(get(n0, "firstOutageAt")) && used != 0.0 && !used.is_nan() {
                 format!("covered by {}", plural(used, &format!("banked {t}")))
             } else {
-                format!("next {} days", js::round(or(get(pr, "horizonHours"), 336.0) / 24.0))
+                format!("next {}", forecast_horizon(get(pr, "horizonHours")))
             };
             Stat { tone: Some(Tone::Ok), label: "Runway".into(), value: "No shortfall".into(), sub }
         };
@@ -1261,7 +1275,7 @@ impl<'a> Ctx<'a> {
                     next: up.is_some_and(|u| u.get("id") == a.get("id")),
                     used: w.and_then(|w| fmt::number(w.get("used"))),
                     reset_title: format!("Weekly reset {}", w.map_or_else(String::new, |w| self.dt(w.get("resetAt")))),
-                    resets: w.map_or_else(String::new, |w| format!("resets {}", self.in_t(w.get("resetAt")))),
+                    resets: w.map_or_else(String::new, |w| self.reset_when(w.get("resetAt"))),
                     credits: (count != 0.0 && !count.is_nan()).then(|| (cat(a.get("creditCount")), format!("{t}{}", if count == 1.0 { "" } else { "s" }))),
                     no_credits: format!("no {t}s"),
                 }
@@ -1345,12 +1359,12 @@ impl<'a> Ctx<'a> {
                 let l = x(ts(get(pr, "firstOutageAt")));
                 let w = (100.0 - l).min(n(get(pr, "outageHours")) * H / span * 100.0);
                 let title = format!(
-                    "Projected shortfall{}: about {} h with every account at its limit, starting {}",
+                    "Projected shortfall{}: about {} with every account at its limit, starting {}",
                     if truthy(get(pr, "creditsModeled")) { " after banked credits" } else { "" },
-                    cat(get(pr, "outageHours")),
+                    duration_hours(get(pr, "outageHours")),
                     self.dt(get(pr, "firstOutageAt"))
                 );
-                (l, w, format!("~{} h short", cat(get(pr, "outageHours"))), title)
+                (l, w, format!("~{} short", duration_hours(get(pr, "outageHours"))), title)
             });
             rows.push(TlRow { provider: Some(p.clone()), label: self.pname(&p), title: String::new(), band, marks: Vec::new() });
             for a in self.accounts(&p).into_iter().filter(|a| !truthy(a.get("disabled"))) {
@@ -1620,7 +1634,10 @@ impl<'a> Ctx<'a> {
             model.map_or(String::new(), |(m, _)| format!("; plus {} model-only", cat(Some(&m))))
         );
         let next = truthy(a.get("nextCreditExpiry")).then(|| {
-            (format!("next expires in {}", self.in_t(a.get("nextCreditExpiry"))), self.dt(a.get("nextCreditExpiry")), days < 8.0)
+            let expiry = match self.in_t(a.get("nextCreditExpiry")).as_str() {
+                "" => "expiry time unknown".into(), "due" => "expiry due".into(), left => format!("next expires in {left}"),
+            };
+            (expiry, self.dt(a.get("nextCreditExpiry")), days < 8.0)
         });
         Cell::Credits { pips: count.clamp(0.0, 6.0) as usize, count: cat(a.get("creditCount")), title, next }
     }
@@ -1947,7 +1964,7 @@ impl<'a> Ctx<'a> {
                     let wk = weekly(a);
                     let sub = match (m, wk) {
                         (Some(m), Some(wk)) if (ts(m.get("resetAt")) - ts(wk.get("resetAt"))).abs() < H => "resets with weekly".to_string(),
-                        (Some(m), _) => format!("resets in {}", self.in_t(m.get("resetAt"))),
+                        (Some(m), _) => self.reset_when(m.get("resetAt")),
                         _ => String::new(),
                     };
                     self.wmeter(m, false, Some(sub))
@@ -1967,10 +1984,7 @@ impl<'a> Ctx<'a> {
                 cols.push(Col { head: label.clone(), w: 13, tip: Some(format!("{label} rolling window")), sm: true });
                 cells.push(Box::new(move |a: &Value, _| {
                     let m = find_window(a, &k);
-                    let sub = m.map(|m| {
-                        let left = self.in_t(m.get("resetAt"));
-                        if left == "due" { "reset due".to_string() } else { format!("resets in {left}") }
-                    });
+                    let sub = m.map(|m| self.reset_when(m.get("resetAt")));
                     self.wmeter(m, false, sub)
                 }));
             }
