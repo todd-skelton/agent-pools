@@ -51,7 +51,11 @@ impl Catalog {
             .filter(|s| valid_timestamp(s))
             .map(str::to_string);
         if let Some(models) = registry["models"].as_object() {
-            for (id, row) in models.iter().take(256) {
+            for (id, row) in models
+                .iter()
+                .filter(|(_, row)| row["role"] == "current")
+                .take(256)
+            {
                 let provider = match row["provider"].as_str() {
                     Some("codex") => "openai",
                     Some("claude") => "anthropic",
@@ -211,9 +215,32 @@ fn valid_timestamp(value: &str) -> bool {
 mod tests {
     use super::*;
     fn registry() -> Value {
-        json!({"models":{"gpt-fixture":{"provider":"codex","efforts":["low","high"],"admittedEfforts":["low","ultra"],"accounts":["private@example.test"],"token":"secret"},
-            "claude-fixture":{"provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]},
-            "../unsafe":{"provider":"codex","efforts":["low"]}}})
+        json!({"models":{"gpt-fixture":{"role":"current","provider":"codex","efforts":["low","high"],"admittedEfforts":["low","ultra"],"accounts":["private@example.test"],"token":"secret"},
+            "claude-fixture":{"role":"current","provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]},
+            "../unsafe":{"role":"current","provider":"codex","efforts":["low"]}}})
+    }
+    #[test]
+    fn only_current_models_are_registered_even_when_other_versions_are_admitted() {
+        let catalog = Catalog::from_registry(&json!({"models":{
+            "claude-fable-5-1":{"role":"historical","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-fable-5-2":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-fable-5-3":{"role":"candidate","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "gpt-6.1-sol":{"role":"historical","provider":"codex","efforts":["high"],"admittedEfforts":["high"]},
+            "gpt-6.2-sol":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]},
+            "unclassified":{"provider":"codex","efforts":["high"],"admittedEfforts":["high"]}
+        }}));
+        catalog.validate().unwrap();
+        assert_eq!(
+            catalog.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["claude-fable-5-2", "gpt-6.2-sol"]
+        );
+        assert_eq!(catalog.picker()["options"].as_array().unwrap().len(), 2);
+        let mut old = json!({"model":"pool--claude-fable-5-1--high"});
+        assert!(catalog.annotate(&mut old).is_err());
+        let mut pinned = json!({"model":"claude-fable-5-1"});
+        let original = pinned.clone();
+        assert!(catalog.annotate(&mut pinned).unwrap().is_none());
+        assert_eq!(pinned, original);
     }
     #[test]
     fn projection_is_bounded_and_excludes_private_registry_fields() {

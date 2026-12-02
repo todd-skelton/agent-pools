@@ -47,11 +47,13 @@ pub struct Failure {
     pub syntax: bool,
     /// The provider's `Retry-After`, in milliseconds, when it sent one in seconds.
     pub retry_after_ms: Option<f64>,
+    /// The upstream explicitly denied Claude subscription OAuth for this organization.
+    pub claude_oauth_denied: bool,
 }
 
 impl Failure {
     pub fn new(message: impl Into<String>) -> Failure {
-        Failure { message: message.into(), status: None, name: None, syntax: false, retry_after_ms: None }
+        Failure { message: message.into(), status: None, name: None, syntax: false, retry_after_ms: None, claude_oauth_denied: false }
     }
 
     pub fn with_status(message: impl Into<String>, status: u16) -> Failure {
@@ -280,6 +282,12 @@ impl<I: Io> Cycle<'_, I> {
             let mut f = Failure::new(format!("Account provider returned HTTP {shown}"));
             f.status = (status.fract() == 0.0 && (0.0..=65535.0).contains(&status)).then_some(status as u16);
             f.retry_after_ms = retry_after_ms(at(&r, "header"));
+            if f.status == Some(403) && str_at(file, "provider") == Some("claude")
+                && account::claude_oauth_denied(at(&r, "body"))
+            {
+                f.claude_oauth_denied = true;
+                f.message = account::CLAUDE_OAUTH_HINT.into();
+            }
             return Err(f);
         }
         match at(&r, "body") {
@@ -741,6 +749,13 @@ impl Refresh {
             }
             Ok(false) => {}
             Err(e) => self.recovery_error(io, &mut a, e).await,
+        }
+        if let Some(issue) = str_at(&a, "accountAccessIssue").filter(|_| {
+            at(&a, "accountAccessIssue") != saved.and_then(|old| at(old, "accountAccessIssue"))
+        }) {
+            let _ = io.event("account-access-issue", json!({
+                "accountId": at(&a, "id"), "code": issue, "message": account::CLAUDE_OAUTH_HINT,
+            })).await;
         }
         let weight_usage = usage.as_ref().filter(|_| track_weights);
         let weekly_usd = weight_usage.and_then(|u| crate::plan_weight::weekly_allowance(&a["provider"], u));

@@ -310,7 +310,8 @@ mod tests {
     #[test]
     fn generated_agents_are_explicit_and_do_not_grant_permissions() {
         let c = Catalog::from_registry(
-            &json!({"models":{"gpt-test":{"provider":"codex","efforts":["low","high"],"admittedEfforts":["high"]}}}),
+            &json!({"models":{"gpt-test":{"role":"current","provider":"codex","efforts":["low","high"],"admittedEfforts":["high"]},
+                "gpt-retired":{"role":"historical","provider":"codex","efforts":["high"],"admittedEfforts":["high"]}}}),
         );
         let files = agents(&c);
         assert_eq!(files.len(), 1);
@@ -338,7 +339,7 @@ mod tests {
         .unwrap();
         std::fs::write(config.join(".claude.json"), "trust-untouched").unwrap();
         let c = Catalog::from_registry(
-            &json!({"models":{"gpt-test":{"provider":"codex","efforts":["high"],"admittedEfforts":["high"]}}}),
+            &json!({"models":{"gpt-test":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]}}}),
         );
         install(&profile, &config, Some(c.clone())).unwrap();
         install(&profile, &config, Some(c.clone())).unwrap();

@@ -360,7 +360,7 @@ async fn usage_backoff_pauses_a_rate_limited_account_and_honors_retry_after() {
     let backoff = UsageBackoff::default();
     let mut refresh = Refresh::new(Options { usage_backoff: Some(backoff), ..Default::default() }, &state);
     let minute = 60_000.0;
-    // Runs a cycle `advance` ms later: how many usage reads each account made, and account 3's error.
+    // Runs a cycle `advance` ms later: read counts, account 3's error and its pause deadline.
     let mut cycle = async |advance: f64| {
         *fake.clock.lock().unwrap() += advance;
         fake.trace.lock().unwrap().calls.clear();
@@ -368,52 +368,54 @@ async fn usage_backoff_pauses_a_rate_limited_account_and_honors_retry_after() {
         let reads = |index: &str| fake.trace.lock().unwrap().calls.iter()
             .filter(|c| c["body"]["url"] == CLAUDE_USAGE_URL && c["body"]["auth_index"] == index).count();
         let account = state["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "claude-3.json").unwrap();
-        ((reads("claude-idx-1"), reads("claude-idx-3")), account["error"].as_str().map(str::to_string))
+        (reads("claude-idx-1"), reads("claude-idx-3"), account["error"].as_str().map(str::to_string), account["usageReadPausedUntil"].clone())
     };
     let iso = |ms: f64| js::iso(ms);
 
-    let limited_429 = |until: f64, asked: &str| format!("Account provider returned HTTP 429 ({asked}); usage reads paused until {}", iso(until));
+    let limited_429 = |duration: &str, asked: &str| format!("Account provider returned HTTP 429 ({asked}); usage reads paused for {duration}");
     let retry_after = |seconds: &str| json!({"status_code":429, "header":{"Retry-After":[seconds]}, "body":"{}"});
 
     // No Retry-After: the backoff's first pause.
-    let (reads, error) = cycle(0.0).await;
-    assert_eq!(reads, (1, 1));
-    assert_eq!(error.unwrap(), limited_429(t0 + 5.0 * minute, "no Retry-After"));
+    let (other_reads, reads, error, deadline) = cycle(0.0).await;
+    assert_eq!((other_reads, reads), (1, 1));
+    assert_eq!(error.unwrap(), limited_429("5m", "no Retry-After"));
+    assert_eq!(deadline, iso(t0 + 5.0 * minute));
 
     // Inside the pause: account 3 is not read and fails as paused; the others are read as usual.
-    let (reads, error) = cycle(2.0 * minute).await;
-    assert_eq!(reads, (1, 0));
-    assert_eq!(error.unwrap(), format!("Usage read paused after HTTP 429 (x1) until {}", iso(t0 + 5.0 * minute)));
+    let (other_reads, reads, error, deadline) = cycle(2.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 0));
+    assert_eq!(error.unwrap(), "Usage reads paused after HTTP 429 (x1); 3m remaining");
+    assert_eq!(deadline, iso(t0 + 5.0 * minute));
 
     // After it, a second 429 in a row doubles the pause.
-    let (reads, error) = cycle(4.0 * minute).await;
-    assert_eq!(reads, (1, 1));
-    assert_eq!(error.unwrap(), limited_429(t0 + 16.0 * minute, "no Retry-After"));
+    let (other_reads, reads, error, _) = cycle(4.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 1));
+    assert_eq!(error.unwrap(), limited_429("10m", "no Retry-After"));
 
     // A positive Retry-After decides the pause.
     fake.routes.lock().unwrap().insert(limited.clone(), retry_after("3600"));
-    let (reads, error) = cycle(11.0 * minute).await;
-    assert_eq!(reads, (1, 1));
-    assert_eq!(error.unwrap(), limited_429(t0 + 77.0 * minute, "Retry-After 3600 s"));
-    let (reads, _) = cycle(30.0 * minute).await;
-    assert_eq!(reads, (1, 0));
+    let (other_reads, reads, error, _) = cycle(11.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 1));
+    assert_eq!(error.unwrap(), limited_429("1h", "Retry-After 3600 s"));
+    let (other_reads, reads, _, _) = cycle(30.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 0));
 
     // A successful read ends the backoff: the account is read every cycle again.
     fake.routes.lock().unwrap().shift_remove(&limited);
-    let (reads, error) = cycle(31.0 * minute).await;
-    assert_eq!((reads, error), ((1, 1), None));
+    let (other_reads, reads, error, deadline) = cycle(31.0 * minute).await;
+    assert_eq!((other_reads, reads, error, deadline), (1, 1, None, Value::Null));
 
     // A Retry-After shorter than the backoff is honored too.
     fake.routes.lock().unwrap().insert(limited.clone(), retry_after("60"));
-    let (reads, error) = cycle(2.0 * minute).await;
-    assert_eq!(reads, (1, 1));
-    assert_eq!(error.unwrap(), limited_429(t0 + 81.0 * minute, "Retry-After 60 s"), "strikes start over");
+    let (other_reads, reads, error, _) = cycle(2.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 1));
+    assert_eq!(error.unwrap(), limited_429("1m", "Retry-After 60 s"), "strikes start over");
 
     // `retry-after: 0` says nothing: the backoff applies, the second strike's 10 minutes.
     fake.routes.lock().unwrap().insert(limited.clone(), retry_after("0"));
-    let (reads, error) = cycle(2.0 * minute).await;
-    assert_eq!(reads, (1, 1));
-    assert_eq!(error.unwrap(), limited_429(t0 + 92.0 * minute, "Retry-After 0 s"));
+    let (other_reads, reads, error, _) = cycle(2.0 * minute).await;
+    assert_eq!((other_reads, reads), (1, 1));
+    assert_eq!(error.unwrap(), limited_429("10m", "Retry-After 0 s"));
 }
 
 #[test]
@@ -427,6 +429,60 @@ fn usage_backoff_prefers_retry_after_and_doubles_to_its_cap_without_one() {
     assert_eq!(minutes(b.delay_ms(1, Some(1e12))), 360.0, "Retry-After is capped");
     assert_eq!(minutes(b.delay_ms(2, Some(0.0))), 10.0, "retry-after: 0 falls back to the backoff");
     assert_eq!(minutes(b.delay_ms(1, Some(f64::NAN))), 5.0);
+}
+
+#[tokio::test]
+async fn claude_subscription_denial_flags_the_account_without_retrying_or_claiming_a_payment_failure() {
+    use pool_core::refresh::{
+        account::{CLAUDE_OAUTH_HINT, CLAUDE_OAUTH_ISSUE},
+        adapters::CLAUDE_USAGE_URL,
+    };
+    let doc = traces();
+    let fixture = &doc["traces"].as_array().unwrap().iter().find(|t| t["name"] == "reauth-episode").unwrap()["scenario"];
+    let fake = Fake {
+        clock: Mutex::new(doc["t0"].as_f64().unwrap()), files: Mutex::new(fixture["files"].clone()),
+        routes: Mutex::new(fixture["routes"].as_object().unwrap().clone()), counts: Default::default(),
+        hooks: Default::default(), trace: Default::default(), uuids: Default::default(),
+        config: json!({}), versions: json!({}), org: None,
+    };
+    let denied = json!({"error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}},"request_id":"private-test-id"}).to_string();
+    let usage = format!("claude-idx-3 {CLAUDE_USAGE_URL}");
+    let account = |state: &Value| state["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "claude-3.json").unwrap().clone();
+    let mut state = json!({"accounts":[], "resetAutomation":false});
+    migrate_state(&mut state);
+    let mut refresh = Refresh::new(Default::default(), &state);
+    // The denial is non-transient and sanitized when received from the usage endpoint.
+    fake.routes.lock().unwrap().insert(usage.clone(), json!({"status_code":403, "body":denied}));
+    refresh.refresh(&mut state, &fake).await;
+    assert_eq!(account(&state)["error"], CLAUDE_OAUTH_HINT);
+    assert_eq!(account(&state)["errorTransient"], false);
+    assert_eq!(account(&state)["accountAccessIssue"], CLAUDE_OAUTH_ISSUE);
+    assert!(account(&state)["usageReadPausedUntil"].is_null());
+    let reads = || fake.trace.lock().unwrap().calls.iter().filter(|c| {
+        c["body"]["url"] == CLAUDE_USAGE_URL && c["body"]["auth_index"] == "claude-idx-3"
+    }).count();
+    assert_eq!(reads(), 1);
+    // Successful usage does not suppress an explicit inference denial in the proxy status.
+    fake.routes.lock().unwrap().shift_remove(&usage);
+    let set_routing_message = |message: &str| {
+        let mut files = fake.files.lock().unwrap();
+        let file = files.as_array_mut().unwrap().iter_mut().find(|f| f["id"] == "claude-3.json").unwrap();
+        file["status_message"] = json!(message);
+    };
+    set_routing_message(&denied);
+    refresh.refresh(&mut state, &fake).await;
+    assert!(account(&state)["error"].is_null());
+    assert_eq!(account(&state)["accountAccessIssue"], CLAUDE_OAUTH_ISSUE);
+    let events = fake.trace.lock().unwrap().events.clone();
+    assert_eq!(events.iter().filter(|e| e.to_string().contains("account-access-issue")).count(), 1);
+    assert!(!events.iter().any(|e| e.to_string().contains("private-test-id")));
+
+    // Generic 403s and the proxy's generic payment label neither assert billing nor keep the warning.
+    set_routing_message("payment_required");
+    fake.routes.lock().unwrap().insert(usage, json!({"status_code":403, "body":{"error":{"message":"Forbidden"}}}));
+    refresh.refresh(&mut state, &fake).await;
+    assert_eq!(account(&state)["error"], "Account provider returned HTTP 403");
+    assert!(account(&state)["accountAccessIssue"].is_null());
 }
 
 #[tokio::test]
