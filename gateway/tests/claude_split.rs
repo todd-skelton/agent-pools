@@ -283,8 +283,8 @@ async fn inference_and_control_have_separate_credentials_and_unchanged_bodies() 
 #[tokio::test]
 async fn opt_in_model_identity_is_current_and_does_not_change_control_or_signed_history() {
     let f = fixture(|c| c.model_catalog = Some(pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
-        "gpt-fixture":{"provider":"codex","efforts":["low","high"],"admittedEfforts":["low","high"]},
-        "claude-fixture":{"provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]}
+        "gpt-fixture":{"role":"current","provider":"codex","efforts":["low","high"],"admittedEfforts":["low","high"]},
+        "claude-fixture":{"role":"current","provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]}
     }})))).await;
     for (model, effort, provider) in [("gpt-fixture","high","openai"),("claude-fixture","medium","anthropic")] {
         let body = json!({"model":model,"system":[{"type":"text","text":"original"}],"output_config":{"effort":effort},
@@ -319,7 +319,7 @@ async fn opt_in_model_identity_is_current_and_does_not_change_control_or_signed_
 #[tokio::test]
 async fn thread_continuation_resolves_selection_without_resending_inherited_system() {
     let f = fixture(|c| c.model_catalog = Some(pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
-        "claude-fixture":{"provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]}
+        "claude-fixture":{"role":"current","provider":"claude","efforts":["medium"],"admittedEfforts":["medium"]}
     }})))).await;
     let body = json!({"model":"pool--claude-fixture--medium",
         "thread":{"type":"continue","previous_message_id":"msg_private"},
@@ -340,7 +340,7 @@ async fn thread_continuation_resolves_selection_without_resending_inherited_syst
 #[tokio::test]
 async fn compressed_picker_selection_resolves_for_messages_and_token_counting() {
     let f = fixture(|c| c.model_catalog = Some(pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
-        "gpt-fixture":{"provider":"codex","efforts":["low","high"],"admittedEfforts":["high"]}
+        "gpt-fixture":{"role":"current","provider":"codex","efforts":["low","high"],"admittedEfforts":["high"]}
     }})))).await;
     use std::io::Write;
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {

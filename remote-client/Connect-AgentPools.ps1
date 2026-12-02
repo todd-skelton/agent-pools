@@ -9,7 +9,7 @@ Run on the remote Windows machine:
   powershell -ExecutionPolicy Bypass -File .\Connect-AgentPools.ps1 -Url https://<the pool's public hostname>
 
 1. Asks for this machine's pool key (hidden input; the pool host issues it with
-   ops\Remote-Client.ps1 -Add <name>) and checks it against <Url>/v1/models.
+   ops\Remote-Client.ps1 -Add <name>) and reads the pool's current model catalog.
 2. Writes Claude Desktop's gateway entry 'Agent Pools' in
    %LOCALAPPDATA%\Claude-3p\configLibrary (gateway URL, x-api-key, static key,
    fixed model list, discovery off) and makes it the applied entry.
@@ -26,7 +26,8 @@ to its normal sign-in after a restart).
 param(
   # The pool's public URL (install.json publicGateway.hostname on the pool host); not needed with -Uninstall.
   [string]$Url,
-  [string[]]$Models = @('claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1'),
+  # Optional subset of the current, admitted Claude models.
+  [string[]]$Models,
   # Keep first-party/mobile identity for local Code instead of Desktop's gateway mode.
   [switch]$SignedInCode,
   [string]$Exe,
@@ -79,17 +80,21 @@ try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim() }
 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 if (-not $key) { throw 'No key entered.' }
 try {
-  $resp = Invoke-RestMethod -Uri "$Url/v1/models" -Headers @{ 'x-api-key' = $key; 'anthropic-version' = '2023-06-01' } -TimeoutSec 30
+  $resp = Invoke-RestMethod -Uri "$Url/v1/agent-pools/models" -Headers @{ 'x-api-key' = $key } -TimeoutSec 30 -MaximumRedirection 0
 } catch {
   $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
   if ($code -eq 401) { throw 'The pool did not accept that key. Issue one on the pool host with ops\Remote-Client.ps1 -Add <name>.' }
   if ($code -eq 0) { throw "Could not reach $Url ($($_.Exception.Message)). If a browser here also cannot open $Url/login, the network is blocking it." }
   throw "The pool answered HTTP $($code): $($_.Exception.Message)"
 }
-$available = @($resp.data.id)
-$missing = @($Models | Where-Object { $available -notcontains $_ })
-Write-Output "Pool reachable at $($Url): $($available.Count) models listed."
-if ($missing) { Write-Warning "Not offered by the pool right now: $($missing -join ', ')" }
+if ($resp.schema -ne 'agent-pools-model-catalog/v1') { throw 'The pool did not return a supported model catalog.' }
+$available = @($resp.models | Where-Object { $_.provider -ceq 'anthropic' -and $_.admittedEfforts -and $_.id -cmatch '^[a-zA-Z0-9._-]{1,128}$' } |
+  ForEach-Object { $_.id })
+if (-not $available.Count) { throw 'The pool has no current, admitted Claude models. No settings were changed.' }
+if (-not $PSBoundParameters.ContainsKey('Models')) { $Models = $available }
+$missing = @($Models | Where-Object { $available -cnotcontains $_ })
+if (-not $Models.Count -or $missing.Count) { throw "Select a non-empty subset of the pool's current Claude models. Unavailable: $($missing -join ', ')" }
+Write-Output "Pool reachable at $($Url): $($Models.Count) current Claude models selected."
 
 # 2. Claude Desktop gateway entry.
 $entry = [ordered]@{

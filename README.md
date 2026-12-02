@@ -964,8 +964,11 @@ an error before settings are changed. An optional final native argument, or help
 accepts a local sanitized catalog or model registry for offline provisioning. Never transfer
 the private registry, account files, configured client directory or DPAPI key between machines.
 
-The catalog projects only IDs, providers and supported/admitted effort levels. Only admitted
-Claude-compatible model/effort pairs become choices. A picker entry such as
+The catalog projects only current model IDs, providers and supported/admitted effort levels.
+Historical and not-yet-promoted versions never become picker choices or subagents, even when
+there are still recent probes for them. Only admitted Claude-compatible model/effort pairs
+become choices. Desktop gateway setup (`Connect-AgentPools.ps1`) takes its model list from
+the same catalog; rerun it when the pool promotes a new version. A picker entry such as
 `OpenAI / gpt-example / high` selects both model and effort. Its local
 `pool--gpt-example--high` ID is resolved by the splitter before any upstream call, overriding
 the host's effort default for that explicit choice. Unverified or unknown pooled selections
