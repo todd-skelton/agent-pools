@@ -407,6 +407,32 @@ async fn a_tab_is_kept_current_over_live() {
 }
 
 #[tokio::test]
+async fn account_alerts_show_subscription_denial_and_a_local_usage_pause_countdown() {
+    use pool_core::refresh::account::CLAUDE_OAUTH_ISSUE;
+    let t = snapshot("account-access-alerts", false);
+    let path = t.dir.join("state/pool-state.json");
+    let mut pool: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let now = crate::watch::now_ms();
+    let deadline = js::iso(now + 4.7 * 60_000.0);
+    let accounts = pool["accounts"].as_array_mut().unwrap();
+    let denied = accounts.iter_mut().find(|a| a["provider"] == "claude" && a["disabled"] != true).unwrap();
+    denied["accountAccessIssue"] = serde_json::json!(CLAUDE_OAUTH_ISSUE);
+    denied["status"] = serde_json::json!("unknown");
+    denied["usageReadPausedUntil"] = serde_json::json!(deadline);
+    let id = denied["id"].as_str().unwrap().to_owned();
+    std::fs::write(path, pool.to_string()).unwrap();
+    for path in ["/".to_string(), format!("/accounts?open={}", enc(&id))] {
+        let (status, page) = get(router(&t), &path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Subscription access denied"), "{path}");
+        assert!(page.contains("payment and subscription status"), "{path}");
+        assert!(page.contains("5m remaining (retry at "), "{path}");
+        assert!(page.contains(&crate::dash::fmt::dt_ms(crate::dash::fmt::Zone::from_env(), now + 4.7 * 60_000.0)), "{path}");
+        assert!(!page.contains(&deadline), "{path} exposed the UTC deadline");
+    }
+}
+
+#[tokio::test]
 async fn a_save_reaches_an_open_tab_at_once() {
     let t = snapshot("realtime", false);
     let shadow = Shadow::new(t.install(), "http://127.0.0.1:9".into(), t.dir.join("parity.jsonl"));

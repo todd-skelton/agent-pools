@@ -13,6 +13,44 @@ use serde_json::{json, Map, Value};
 /// A failed transport read is retried once after this pause.
 pub const READ_RETRY_DELAY_MS: f64 = 2000.0;
 
+pub const CLAUDE_OAUTH_ISSUE: &str = "claude_subscription_access_denied";
+pub const CLAUDE_OAUTH_HINT: &str =
+    "Anthropic denied Claude subscription access (HTTP 403). Check the account's payment and subscription status or the organization's Claude Code access.";
+
+/// Match the provider's explicit denial, not a generic 403 or the proxy's generic
+/// `payment_required` label (which it assigns to both 402 and 403).
+pub fn claude_oauth_denied(body: Option<&Value>) -> bool {
+    fn denial_text(s: &str) -> bool {
+        matches!(s.trim(),
+            "oauth_org_not_allowed" | "oauth_not_allowed_for_organization" |
+            "OAuth authentication is currently not allowed for this organization.")
+    }
+    fn denial_object(value: &Value) -> bool {
+        let error = value.get("error").unwrap_or(value);
+        [error.get("message"), error.get("code"), error.pointer("/details/error_code")]
+            .into_iter().flatten().filter_map(Value::as_str).any(denial_text)
+    }
+    match body {
+        Some(Value::String(s)) => denial_text(s)
+            || serde_json::from_str::<Value>(s).is_ok_and(|v| denial_object(&v)),
+        Some(value) => denial_object(value),
+        None => false,
+    }
+}
+
+/// Round remaining time up so the display never says zero while a read is paused.
+pub fn usage_pause_duration(ms: f64) -> String {
+    if ms < 60_000.0 {
+        return format!("{}s", (ms / 1000.0).ceil() as u64);
+    }
+    let minutes = (ms / 60_000.0).ceil() as u64;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
 /// `isTransientReadError(error)`: worth re-reading soon (a proxy 5xx, a timeout, a socket
 /// error); provider verdicts (401, 403, 429) and unreadable bodies are not.
 pub fn is_transient(e: &Failure) -> bool {
@@ -68,20 +106,24 @@ pub async fn refresh_usage<I: Io>(cycle: &Cycle<'_, I>, a: &mut Value, previous:
     // After a 429 the account is not read again until its pause ends (`Options::usage_backoff`);
     // it fails as the 429 did, without a call, so the provider's window can clear.
     let read = async {
-        if let Some(pause) = cycle.refresh.usage_pause(a, cycle.now()) {
+        let now = cycle.now();
+        if let Some(pause) = cycle.refresh.usage_pause(a, now) {
+            put(a, "usageReadPausedUntil", json!(js::iso(pause.until)));
             return Err(Failure::new(format!(
-                "Usage read paused after HTTP 429 (x{}) until {}",
+                "Usage reads paused after HTTP 429 (x{}); {} remaining",
                 pause.strikes,
-                js::iso(pause.until)
+                usage_pause_duration(pause.until - now)
             )));
         }
         let r = read.await;
-        let pause = cycle.refresh.note_usage_read(a, r.as_ref().map(|_| ()), cycle.now());
+        let now = cycle.now();
+        let pause = cycle.refresh.note_usage_read(a, r.as_ref().map(|_| ()), now);
         r.map_err(|mut e| {
             if let Some(p) = pause {
+                put(a, "usageReadPausedUntil", json!(js::iso(p.until)));
                 // What the provider asked for, so the event log shows the real limits over time.
                 let asked = e.retry_after_ms.map_or("no Retry-After".to_string(), |ms| format!("Retry-After {} s", ms / 1000.0));
-                e.message = format!("{} ({asked}); usage reads paused until {}", e.message, js::iso(p.until));
+                e.message = format!("{} ({asked}); usage reads paused for {}", e.message, usage_pause_duration(p.until - now));
             }
             e
         })
@@ -134,6 +176,9 @@ pub async fn refresh_usage<I: Io>(cycle: &Cycle<'_, I>, a: &mut Value, previous:
             put(a, "usageStale", json!(has_rows));
             put(a, "error", json!(e.message));
             put(a, "errorTransient", json!(is_transient(&e)));
+            if e.claude_oauth_denied {
+                put(a, "accountAccessIssue", json!(CLAUDE_OAUTH_ISSUE));
+            }
             invalidate(a);
             put(a, "status", json!("unknown"));
             for k in ["windows", "remaining", "nextReset", "rankReset", "rankRemaining"] {
@@ -282,6 +327,11 @@ fn long_block(routing: Option<&Value>, now: f64, min_ms: f64, keep: &[String]) -
 pub async fn reconcile_quota<I: Io>(cycle: &Cycle<'_, I>, a: &mut Value) -> Result<bool, Failure> {
     let snapshot = cycle.proxy_snapshot(a).await?;
     apply_routing(a, snapshot.as_ref());
+    if str_at(a, "provider") == Some("claude")
+        && claude_oauth_denied(snapshot.as_ref().and_then(|s| at(s, "status_message")))
+    {
+        put(a, "accountAccessIssue", json!(CLAUDE_OAUTH_ISSUE));
+    }
     if !can_recover_quota(a, snapshot.as_ref(), cycle.now()) {
         return Ok(false);
     }

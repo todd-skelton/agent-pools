@@ -3,6 +3,7 @@
 //! Function names follow the JavaScript's so the two can be read side by side.
 
 use pool_core::js;
+use pool_core::refresh::account::{CLAUDE_OAUTH_HINT, CLAUDE_OAUTH_ISSUE, usage_pause_duration};
 use serde_json::Value;
 
 use super::fmt::{self, D, H, Zone, ago, day, dt, duration_hours, in_t, n, num, num_v, ok_time, plural, text, ts, usd, usd_v};
@@ -50,6 +51,10 @@ fn truthy(v: Option<&Value>) -> bool {
 
 fn s_eq(v: Option<&Value>, s: &str) -> bool {
     v.and_then(Value::as_str) == Some(s)
+}
+
+fn subscription_access_denied(a: &Value) -> bool {
+    s_eq(a.get("accountAccessIssue"), CLAUDE_OAUTH_ISSUE)
 }
 
 fn arr(v: Option<&Value>) -> &[Value] {
@@ -495,6 +500,15 @@ impl<'a> Ctx<'a> {
             }
             let p = text(a.get("provider"));
             let e = a.get("refreshError");
+            if subscription_access_denied(a) {
+                items.push(Item::new(
+                    Tone::Bad,
+                    Some(&p),
+                    format!("Subscription access denied: {}", label(a)),
+                    CLAUDE_OAUTH_HINT.into(),
+                    vec![Act::Account { text: "View account".into(), id: text(a.get("id")) }],
+                ));
+            }
             if reauth_needed(a) {
                 let since = if truthy(get(e, "since")) { format!(" (since {})", self.dt(get(e, "since"))) } else { String::new() };
                 items.push(Item::new(
@@ -526,7 +540,7 @@ impl<'a> Ctx<'a> {
                 ));
             }
             if truthy(a.get("usageStale")) || s_eq(a.get("status"), "unknown") {
-                let err = if truthy(a.get("error")) { format!("{}. ", cat(a.get("error"))) } else { String::new() };
+                let err = self.usage_error(a).map_or_else(String::new, |err| format!("{}. ", err.trim_end_matches('.')));
                 let last = if truthy(a.get("usageUpdatedAt")) {
                     format!("Showing last known usage from {}.", self.dt(a.get("usageUpdatedAt")))
                 } else {
@@ -1524,9 +1538,23 @@ fn window_key(w: &Value) -> String {
 }
 
 impl<'a> Ctx<'a> {
+    fn usage_error(&self, a: &Value) -> Option<String> {
+        let until = ts(a.get("usageReadPausedUntil"));
+        if until.is_finite() {
+            let local = fmt::dt_ms(self.z, until);
+            return Some(if until > self.now {
+                format!("Usage reads paused after HTTP 429; {} remaining (retry at {local})", usage_pause_duration(until - self.now))
+            } else {
+                format!("Usage read pause ended at {local}; the next refresh can retry")
+            });
+        }
+        a.get("error").and_then(Value::as_str).filter(|e| !e.is_empty() && *e != CLAUDE_OAUTH_HINT).map(str::to_owned)
+    }
+
     fn needs_attention(&self, a: &Value) -> bool {
         !truthy(a.get("disabled"))
-            && (truthy(a.get("refreshError"))
+            && (subscription_access_denied(a)
+                || truthy(a.get("refreshError"))
                 || truthy(a.get("usageStale"))
                 || s_eq(a.get("status"), "unknown")
                 || !s_eq(a.get("routingStatus"), "ready")
@@ -1543,6 +1571,8 @@ impl<'a> Ctx<'a> {
     pub fn status_of(&self, a: &Value) -> (Tone, &'static str) {
         if truthy(a.get("disabled")) {
             (Tone::Neutral, "Disabled")
+        } else if subscription_access_denied(a) {
+            (Tone::Bad, "Subscription access denied")
         } else if reauth_needed(a) {
             (Tone::Bad, "Sign-in expired")
         } else if s_eq(a.get("status"), "exhausted") && !truthy(a.get("usageStale")) {
@@ -1573,15 +1603,18 @@ impl<'a> Ctx<'a> {
             let attempts = if n(get(e, "attempts")) > 1.0 { format!(" ({} attempts)", cat(get(e, "attempts"))) } else { String::new() };
             out.push((Tone::Warn, format!("Token refresh failing{}{attempts}; the proxy keeps retrying.", since(e))));
         }
-        if truthy(a.get("error")) {
-            out.push((Tone::Bad, cat(a.get("error"))));
+        if subscription_access_denied(a) {
+            out.push((Tone::Bad, CLAUDE_OAUTH_HINT.into()));
+        }
+        if let Some(err) = self.usage_error(a) {
+            out.push((Tone::Bad, err));
         }
         if truthy(a.get("usageStale")) {
             let from = if truthy(a.get("usageUpdatedAt")) { format!(" from {}", self.dt(a.get("usageUpdatedAt"))) } else { String::new() };
             out.push((Tone::Warn, format!("Showing last known usage{from}. Refresh retries automatically.")));
         }
         let rs = a.get("routingStatus");
-        if !truthy(a.get("disabled")) && s_eq(a.get("status"), "available") && !truthy(a.get("usageStale")) && truthy(rs) && !s_eq(rs, "ready") {
+        if !subscription_access_denied(a) && !truthy(a.get("disabled")) && s_eq(a.get("status"), "available") && !truthy(a.get("usageStale")) && truthy(rs) && !s_eq(rs, "ready") {
             let what = match rs.and_then(Value::as_str) {
                 Some("ready") => "ready",
                 Some("blocked") => "temporarily unavailable",
