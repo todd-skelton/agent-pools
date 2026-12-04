@@ -1,0 +1,247 @@
+//! `pool_core::work`: declarations are records, never gates; advice follows the forecast's
+//! recommended schedule; cost covers a body of work's whole fan-out.
+
+use pool_core::js;
+use pool_core::work::{self, Declaration};
+use serde_json::{Value, json};
+
+const HOUR: f64 = 3_600_000.0;
+
+fn t(s: &str) -> f64 {
+    js::date_parse_value(Some(&json!(s)))
+}
+
+fn now() -> f64 {
+    t("2026-12-04T14:10:00Z")
+}
+
+/// A forecast shaped as `capacity-forecast/v1` publishes one on 2026-12-04: Codex in an
+/// uncapped segment, then idle, then the natural pace; Claude with no schedule and a pace.
+fn forecast() -> Value {
+    json!({
+        "format": "capacity-forecast/v1",
+        "generatedAt": "2026-12-04T14:07:07.237Z",
+        "staleAfter": "2026-12-04T14:22:07.237Z",
+        "providers": {
+            "codex": {
+                "state": "spend",
+                "demand": { "unitsPerHour": 0.57908 },
+                "supply": { "naturalUnitsPerHour": 0.47619 },
+                "pace": { "computedAt": "2026-12-04T14:07:07.237Z", "fullUse": null, "then": null },
+                "guidance": { "recommended": { "segments": [
+                    { "from": "2026-12-04T14:07:07.237Z", "until": "2026-12-04T19:07:07.237Z", "unitsPerHour": 47.61904761904761, "uncapped": true },
+                    { "from": "2026-12-04T19:07:07.237Z", "until": "2026-12-11T15:07:07.237Z", "unitsPerHour": 0, "uncapped": false },
+                    { "from": "2026-12-11T15:07:07.237Z", "until": "2027-01-02T08:07:07.237Z", "unitsPerHour": 0.47619047619047616, "uncapped": false }
+                ] } }
+            },
+            "claude": {
+                "state": "conserve",
+                "demand": { "unitsPerHour": 0.2 },
+                "supply": { "naturalUnitsPerHour": 0.41667 },
+                "pace": { "computedAt": "2026-12-04T14:05:05Z", "fullUse": { "unitsPerHour": 0.30924 }, "then": null },
+                "guidance": null
+            }
+        }
+    })
+}
+
+fn declare(events: &mut Vec<Value>, input: Value, at: f64) -> Result<Declaration, String> {
+    let e = work::event(&input, at)?;
+    let d = work::preview(events, &e)?;
+    events.push(e);
+    Ok(d)
+}
+
+#[test]
+fn writes_are_checked_but_never_refused_for_capacity() {
+    assert!(work::event(&json!({ "id": "a", "colour": "red" }), now()).unwrap_err().contains("unknown field"));
+    assert!(work::event(&json!({ "id": "a b" }), now()).is_err());
+    assert!(work::event(&json!({ "id": "a", "provider": "gemini" }), now()).is_err());
+    assert!(work::event(&json!({ "id": "a", "ended": false }), now()).is_err());
+    assert!(work::event(&json!({ "project": "p" }), now()).unwrap_err().contains("id is required"));
+
+    let mut log = Vec::new();
+    // An undeclared id needs project, kind and provider.
+    assert!(declare(&mut log, json!({ "id": "lane-1", "rootSid": "s1" }), now()).is_err());
+    assert!(log.is_empty());
+    // A declaration is accepted whatever the capacity: none is consulted.
+    let d = declare(&mut log, json!({ "id": "lane-1", "project": "chase-sets", "kind": "implementation", "provider": "codex", "model": "gpt-6.2-sol", "effort": "high" }), now()).unwrap();
+    assert_eq!(d.started_at, now());
+    assert_eq!(d.root_sid, None);
+    // Later writes upsert; ended is set once.
+    let d = declare(&mut log, json!({ "id": "lane-1", "rootSid": "s1" }), now() + 60_000.0).unwrap();
+    assert_eq!(d.root_sid.as_deref(), Some("s1"));
+    assert_eq!(d.started_at, now());
+    declare(&mut log, json!({ "id": "lane-1", "ended": true }), now() + HOUR).unwrap();
+    let d = declare(&mut log, json!({ "id": "lane-1", "ended": true }), now() + 2.0 * HOUR).unwrap();
+    assert_eq!(d.ended_at, Some(now() + HOUR));
+    assert_eq!(work::declarations(&log).len(), 1);
+}
+
+#[test]
+fn an_uncapped_segment_advises_burn_without_a_rate() {
+    let doc = work::build_advice(Some(&forecast()), None, &[], now());
+    assert_eq!(doc["format"], "work-advice/v1");
+    assert_eq!(doc["advisoryOnly"], true);
+    let a = &doc["providers"]["codex"]["advice"];
+    assert_eq!(a["mode"], "burn");
+    assert_eq!(a["source"], "guidance");
+    assert_eq!(a["targetUnitsPerHour"], Value::Null);
+    assert_eq!(a["spareUnitsPerHour"], Value::Null);
+    assert_eq!(a["ceilingUnitsPerHour"].as_f64(), Some(47.619048));
+    assert_eq!(a["until"], "2026-12-04T19:07:07.237Z");
+    assert_eq!(a["next"]["mode"], "idle");
+    assert_eq!(a["next"]["until"], "2026-12-11T15:07:07.237Z");
+    assert_eq!(a["observedUnitsPerHour"].as_f64(), Some(0.57908));
+}
+
+#[test]
+fn idle_and_paced_segments_report_signed_spare() {
+    let f = forecast();
+    let idle = work::build_advice(Some(&with_stale_after(&f, "2026-12-05T00:00:00Z")), None, &[], t("2026-12-04T20:00:00Z"));
+    let a = &idle["providers"]["codex"]["advice"];
+    assert_eq!(a["mode"], "idle");
+    assert_eq!(a["targetUnitsPerHour"].as_f64(), Some(0.0));
+    assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(-0.57908));
+
+    let paced = work::build_advice(Some(&with_stale_after(&f, "2026-12-12T00:00:00Z")), None, &[], t("2026-12-11T16:00:00Z"));
+    let a = &paced["providers"]["codex"]["advice"];
+    assert_eq!(a["mode"], "pace");
+    assert_eq!(a["targetUnitsPerHour"].as_f64(), Some(0.47619));
+    assert_eq!(a["next"], Value::Null);
+}
+
+fn with_stale_after(f: &Value, at: &str) -> Value {
+    let mut f = f.clone();
+    f["staleAfter"] = json!(at);
+    f
+}
+
+#[test]
+fn without_a_schedule_the_fresh_pace_is_the_target_then_the_natural_rate() {
+    let doc = work::build_advice(Some(&forecast()), None, &[], now());
+    let a = &doc["providers"]["claude"]["advice"];
+    assert_eq!(a["mode"], "pace");
+    assert_eq!(a["source"], "pace");
+    assert_eq!(a["targetUnitsPerHour"].as_f64(), Some(0.30924));
+    assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(0.10924));
+
+    let mut f = forecast();
+    f["providers"]["claude"]["pace"]["computedAt"] = json!("2026-12-04T13:00:00Z");
+    let doc = work::build_advice(Some(&f), None, &[], now());
+    let a = &doc["providers"]["claude"]["advice"];
+    assert_eq!(a["source"], "natural");
+    assert_eq!(a["targetUnitsPerHour"].as_f64(), Some(0.41667));
+}
+
+#[test]
+fn missing_or_stale_data_is_unknown_not_spare() {
+    let doc = work::build_advice(None, None, &[], now());
+    assert_eq!(doc["providers"]["codex"]["advice"]["mode"], "unknown");
+    assert_eq!(doc["providers"]["codex"]["advice"]["reason"], "NO_FORECAST");
+    let doc = work::build_advice(Some(&forecast()), None, &[], t("2026-12-04T15:00:00Z"));
+    assert_eq!(doc["providers"]["codex"]["advice"]["reason"], "FORECAST_STALE");
+    assert_eq!(doc["providers"]["codex"]["advice"]["spareUnitsPerHour"], Value::Null);
+    let mut f = forecast();
+    f["providers"]["claude"]["stale"] = json!(true);
+    let doc = work::build_advice(Some(&f), None, &[], now());
+    assert_eq!(doc["providers"]["claude"]["advice"]["mode"], "unknown");
+}
+
+fn session(sid: &str, root: &str, provider: &str, units: Value, first: &str, last: &str) -> Value {
+    json!({ "sid": sid, "psid": if sid == root { Value::Null } else { json!(root) }, "rootSid": root, "provider": provider,
+        "firstAt": first, "lastAt": last, "quotaUnits": units })
+}
+
+/// A benchmark that fans out under one Claude root and one Codex root, beside undeclared work.
+fn usage() -> Value {
+    json!({
+        "format": "session-usage/v1",
+        "generatedAt": "2026-12-04T14:00:00Z",
+        "from": "2026-11-20T14:00:00Z",
+        "sessions": [
+            // Codex: subagents share the root's session id; one session carries all of it.
+            session("bench", "bench", "codex", json!(6.0), "2026-12-04T08:00:00Z", "2026-12-04T10:00:00Z"),
+            session("lane-a", "lane-a", "codex", json!(0.5), "2026-12-04T09:00:00Z", "2026-12-04T10:00:00Z"),
+            session("lane-b", "lane-b", "codex", json!(1.5), "2026-12-04T10:00:00Z", "2026-12-04T11:00:00Z"),
+            session("someone", "someone", "codex", json!(4.0), "2026-12-04T09:00:00Z", "2026-12-04T13:00:00Z"),
+            session("unmeasured", "unmeasured", "codex", Value::Null, "2026-12-04T09:00:00Z", "2026-12-04T13:00:00Z"),
+            // Claude: subagents are sessions of their own that name the root.
+            session("c-root", "c-root", "claude", json!(1.0), "2026-12-04T08:00:00Z", "2026-12-04T09:00:00Z"),
+            session("c-sub-1", "c-root", "claude", json!(2.0), "2026-12-04T08:10:00Z", "2026-12-04T08:50:00Z"),
+            session("c-sub-2", "c-root", "claude", json!(3.0), "2026-12-04T08:20:00Z", "2026-12-04T08:55:00Z")
+        ]
+    })
+}
+
+fn declared() -> Vec<Declaration> {
+    let mut log = Vec::new();
+    let at = t;
+    for (id, project, kind, provider, root, start, end) in [
+        ("bench-1", "corten", "benchmark", "codex", "bench", "2026-12-04T08:00:00Z", "2026-12-04T10:00:00Z"),
+        ("lane-a", "chase-sets", "implementation", "codex", "lane-a", "2026-12-04T09:00:00Z", "2026-12-04T10:00:00Z"),
+        ("lane-b", "chase-sets", "implementation", "codex", "lane-b", "2026-12-04T10:00:00Z", "2026-12-04T11:00:00Z"),
+        ("c-1", "corten", "benchmark", "claude", "c-root", "2026-12-04T08:00:00Z", "2026-12-04T09:00:00Z"),
+    ] {
+        declare(&mut log, json!({ "id": id, "project": project, "kind": kind, "provider": provider, "rootSid": root }), at(start)).unwrap();
+        declare(&mut log, json!({ "id": id, "ended": true }), at(end)).unwrap();
+    }
+    // Running: one the report has seen nothing of yet, one of an unmeasured kind.
+    declare(&mut log, json!({ "id": "lane-c", "project": "chase-sets", "kind": "implementation", "provider": "codex", "rootSid": "lane-c" }), at("2026-12-04T14:05:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "plan-1", "project": "chase-sets", "kind": "planning", "provider": "codex" }), at("2026-12-04T14:06:00Z")).unwrap();
+    // Abandoned without an end: not running after two quiet hours.
+    declare(&mut log, json!({ "id": "lost", "project": "chase-sets", "kind": "planning", "provider": "codex" }), at("2026-12-04T09:00:00Z")).unwrap();
+    work::declarations(&log)
+}
+
+#[test]
+fn cost_covers_the_whole_fan_out_and_other_projects_count_as_observed_use() {
+    let doc = work::build_advice(Some(&forecast()), Some(&usage()), &declared(), now());
+    let codex = &doc["providers"]["codex"];
+    let costs = codex["costs"].as_array().unwrap();
+    let find = |p: &str, k: &str| costs.iter().find(|c| c["project"] == p && c["kind"] == k).unwrap();
+    // The benchmark's fan-out is one body of work: 6 units over 2 hours.
+    let bench = find("corten", "benchmark");
+    assert_eq!(bench["samples"], 1);
+    assert_eq!(bench["unitsPerHour"].as_f64(), Some(3.0));
+    // Two lanes: 0.5/h and 1.5/h; median 1.0.
+    let lane = find("chase-sets", "implementation");
+    assert_eq!(lane["samples"], 2);
+    assert_eq!(lane["unitsPerHour"].as_f64(), Some(1.0));
+    assert_eq!(lane["fitsInSpare"], Value::Null, "burn has no rate to divide");
+    // Claude subagents roll up to their root: 1 + 2 + 3 units in one hour.
+    let c = &doc["providers"]["claude"]["costs"][0];
+    assert_eq!(c["unitsPerHour"].as_f64(), Some(6.0));
+
+    let attribution = &codex["attribution"];
+    assert_eq!(attribution["byProject"]["corten"].as_f64(), Some(6.0));
+    assert_eq!(attribution["byProject"]["chase-sets"].as_f64(), Some(2.0));
+    assert_eq!(attribution["undeclaredUnits"].as_f64(), Some(4.0));
+    assert_eq!(attribution["unmeasuredRoots"], 1);
+
+    let running: Vec<&str> = codex["running"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(running, ["lane-c", "plan-1"]);
+    assert_eq!(codex["advice"]["pendingUnitsPerHour"].as_f64(), Some(1.0));
+    assert_eq!(codex["advice"]["pendingUnknown"], 1);
+}
+
+#[test]
+fn spare_subtracts_pending_work_and_fits_by_measured_cost() {
+    // The same work, ten days later in the natural pace segment, with fresh inputs.
+    let mut f = with_stale_after(&forecast(), "2026-12-12T00:00:00Z");
+    f["providers"]["codex"]["demand"]["unitsPerHour"] = json!(0.1);
+    let later = t("2026-12-11T16:00:00Z");
+    let mut log = Vec::new();
+    declare(&mut log, json!({ "id": "x", "project": "chase-sets", "kind": "implementation", "provider": "codex", "rootSid": "lane-a" }), t("2026-12-04T09:00:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "x", "ended": true }), t("2026-12-04T10:00:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "y", "project": "chase-sets", "kind": "review", "provider": "codex" }), later - 60_000.0).unwrap();
+    let doc = work::build_advice(Some(&f), Some(&usage()), &work::declarations(&log), later);
+    let a = &doc["providers"]["codex"]["advice"];
+    assert_eq!(a["mode"], "pace");
+    // 0.47619 target - 0.1 observed - 0 known pending (review has no samples yet).
+    assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(0.37619));
+    assert_eq!(a["pendingUnknown"], 1);
+    let lane = &doc["providers"]["codex"]["costs"][0];
+    assert_eq!(lane["unitsPerHour"].as_f64(), Some(0.5));
+    assert_eq!(lane["fitsInSpare"], 0);
+}

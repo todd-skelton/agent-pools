@@ -292,6 +292,9 @@ pub mod url {
     #[route("/api/capacity", get = dashboard_read)]
     pub struct Capacity;
 
+    #[route("/api/work", get = dashboard_read)]
+    pub struct Work;
+
     #[route("/api/ladders", get = dashboard_read)]
     pub struct Ladders;
 
