@@ -53,4 +53,5 @@ pub mod routing;
 pub mod status;
 pub mod summary;
 pub mod value;
+pub mod work;
 pub mod plan_weight;

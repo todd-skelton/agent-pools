@@ -29,6 +29,7 @@ mod testing;
 mod tests;
 pub mod ui;
 mod watch;
+mod work_log;
 mod writer;
 
 use std::path::PathBuf;

@@ -1225,3 +1225,40 @@ fn a_document_is_kept_parsed_until_its_file_changes() {
     std::fs::remove_dir(dir.join("state")).unwrap();
     std::fs::remove_dir(&dir).unwrap();
 }
+
+/// `/api/work` on a copy: a same-origin declaration is recorded and read back in the advice; an
+/// undeclared id without its fields is 400 and a cross-origin write 403. The read-only shadow
+/// answers the advice but has no write.
+#[tokio::test]
+async fn a_copy_records_declared_work_and_answers_advice() {
+    let t = snapshot("copy-work", false);
+    let key = "test-key".to_string();
+    let proxy = crate::writer::fake_proxy::start(t.dir.clone(), key.clone(), None).await.unwrap();
+    let io = std::sync::Arc::new(crate::writer::io::FileIo::new(t.dir.clone(), proxy, key));
+    let copy = std::sync::Arc::new(crate::writer::Copy::new(io));
+    let shadow = Shadow::new(t.install(), "(a copy)".into(), t.dir.join("parity.jsonl"));
+    let app = crate::app::app_copy(shadow, copy, Default::default(), Default::default()).router();
+    let declaration = r#"{"id":"lane-1","project":"chase-sets","kind":"implementation","provider":"codex","rootSid":"s-1"}"#;
+
+    assert_eq!(send_json(app.clone(), "POST", "/api/work", None, declaration).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = send_json(app.clone(), "POST", "/api/work", Some("http://localhost"), r#"{"id":"lane-2"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = send_json(app.clone(), "POST", "/api/work", Some("http://localhost"), declaration).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rootSid"], "s-1");
+    assert_eq!(body["endedAt"], Value::Null);
+
+    let (status, text) = get(app.clone(), "/api/work").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["format"], "work-advice/v1");
+    assert_eq!(doc["advisoryOnly"], true);
+    assert_eq!(doc["providers"]["codex"]["running"][0]["id"], "lane-1");
+
+    let (status, body) = send_json(app.clone(), "POST", "/api/work", Some("http://localhost"), r#"{"id":"lane-1","ended":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["endedAt"].is_string());
+
+    assert_eq!(send_json(router(&t), "POST", "/api/work", Some("http://localhost"), declaration).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(router(&t), "/api/work").await.0, StatusCode::OK);
+}

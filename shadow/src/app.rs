@@ -8,6 +8,8 @@
 //! | `GET /parity` | the parity checks: counts per kind, the last difference, the recent checks |
 //! | `GET /api/summary` | `agent-pools-summary/v1`, as `JSON.stringify` writes it |
 //! | `GET /api/status`, `/api/capacity`, `/api/ladders`, `/api/value` | the service's documents, from the files |
+//! | `GET /api/work` | `work-advice/v1`: capacity advice per provider and declared work's measured cost (`pool_core::work`) |
+//! | `POST /api/work` | on a copy only: records a declaration (same-origin JSON); never refused for capacity |
 //! | `GET /api/parity` | the parity counts and recent checks as JSON |
 //! | `GET /api/health`, `POST /api/refresh`, `/api/login`, `/api/callback` | on a copy only (`run-copy`): the write side, through the stand-in proxy; 404 on the read-only shadow |
 //! | `POST /api/shutdown` | on a copy only: with the run's management key as a Bearer, 202 and the copy stops (`corten::shutdown`); other writes get 503 while it does |
@@ -205,6 +207,9 @@ pub mod url {
     #[route("/api/capacity", get = capacity_json)]
     pub struct Capacity;
 
+    #[route("/api/work", get = work_json, post = work_declare)]
+    pub struct Work;
+
     #[route("/api/value", get = value_json)]
     pub struct ValueJson;
 
@@ -233,9 +238,10 @@ fn error(status: StatusCode, message: &str) -> JsonStatus {
     send(status, json!({ "error": message }))
 }
 
-/// `/api/capacity`: the forecast as last published (`capacity.current()`), or 503.
-async fn capacity_json(State(shadow): State<Shared>) -> RawJson {
-    let doc = match shadow.copy.get() {
+/// The forecast as last published (`capacity.current()`): the write side's memory on a copy,
+/// else the file.
+async fn current_forecast(shadow: &Shared) -> Option<std::sync::Arc<Value>> {
+    match shadow.copy.get() {
         Some(c) => c.io.memory.forecast(),
         None => {
             let s = shadow.clone();
@@ -245,8 +251,60 @@ async fn capacity_json(State(shadow): State<Shared>) -> RawJson {
                 .flatten()
                 .filter(|d| d.get("format").and_then(Value::as_str) == Some(pool_core::forecast::FORECAST_FORMAT))
         }
+    }
+}
+
+/// The directory the documents are read from: the copy's on a copy, else the install's.
+fn data_root(shadow: &Shared) -> std::path::PathBuf {
+    shadow.copy.get().map_or_else(|| shadow.install.root().to_path_buf(), |c| c.io.root.clone())
+}
+
+/// `GET /api/work`: `work-advice/v1` (`pool_core::work`), built per request from the forecast,
+/// `state/session-usage.json` and the declarations. Advice only: nothing here admits or refuses.
+async fn work_json(State(shadow): State<Shared>) -> JsonStatus {
+    let forecast = current_forecast(&shadow).await;
+    let root = data_root(&shadow);
+    let built = tokio::task::spawn_blocking(move || {
+        let sessions = std::fs::read(root.join("state/session-usage.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let events = crate::work_log::read(&root)?;
+        let declared = pool_core::work::declarations(&events);
+        Ok::<Value, String>(pool_core::work::build_advice(forecast.as_deref(), sessions.as_ref(), &declared, now_ms()))
+    })
+    .await;
+    match built {
+        Ok(Ok(doc)) => send(StatusCode::OK, doc),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `POST /api/work` `{ id, project?, kind?, provider?, model?, effort?, rootSid?, ended? }`:
+/// records a declaration (an upsert by `id`) and answers it as it now reads. It is never
+/// refused for capacity; only a malformed write (400) or the file (500) fails it.
+async fn work_declare(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+    let copy = match copy_of(&shadow) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
-    match doc {
+    if let Err(e) = refuse_while_closing(&copy) {
+        return e;
+    }
+    let input = match json_input(&headers, &body, tailnet_origin(&shadow, owner)) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let root = copy.io.root.clone();
+    match tokio::task::spawn_blocking(move || crate::work_log::declare(&root, &input, now_ms())).await {
+        Ok(Ok(d)) => send(StatusCode::OK, pool_core::work::view(&d)),
+        Ok(Err(crate::work_log::Refusal::Invalid(m))) => error(StatusCode::BAD_REQUEST, &m),
+        Ok(Err(crate::work_log::Refusal::Io(m))) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `/api/capacity`: the forecast as last published (`capacity.current()`), or 503.
+async fn capacity_json(State(shadow): State<Shared>) -> RawJson {
+    match current_forecast(&shadow).await {
         Some(doc) => RawJson(StatusCode::OK, shadow.capacity_bytes.bytes(&doc)),
         None => RawJson::error(StatusCode::SERVICE_UNAVAILABLE, "No capacity forecast yet"),
     }

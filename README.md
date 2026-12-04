@@ -274,6 +274,44 @@ attributes ([corten#139 A size or position drawn from data needs style attribute
 closed). `dash-text.mjs` compares the live page's `width:42%` with the shadow's
 `--meter__width:42%`. The markup is the design system's components (below).
 
+#### Declared work and capacity advice
+
+`GET /api/work` (`work-advice/v1`, also through the public gateway for a signed-in session)
+tells dispatchers in every project how far current use is from what the forecast recommends,
+and what each kind of declared work costs. It is **advice only**: Agent Pools never refuses,
+delays or reserves work, and a declaration is never refused for capacity. Each dispatcher reads
+the advice and decides.
+
+Per provider, `advice.mode` follows the forecast's recommended schedule:
+
+| mode | meaning |
+|---|---|
+| `burn` | an `uncapped` segment: use quota as fast as useful work allows until `until`. A Codex reset restarts its window's clock, so draining before a redemption is the modeled best; `ceilingUnitsPerHour` is the model's ceiling, not a target. |
+| `pace` | a target rate (`targetUnitsPerHour`, from the segment, else a fresh `pace.fullUse`, else natural renewal). `spareUnitsPerHour` = target - observed (all traffic, every project) - pending (running declared work the hourly usage report has not seen yet); it can be negative. |
+| `idle` | the schedule expects no quota until `until` (target 0). |
+| `unknown` | see `reason`; a missing or stale forecast is not spare capacity. |
+
+A dispatcher declares a body of work with `POST /api/work` (same-origin JSON, as the
+service's other writes: send `Origin: http://127.0.0.1:8318`), an upsert by `id`:
+
+```json
+{ "id": "chase-sets/lane-07/20261204T1410", "project": "chase-sets", "kind": "implementation",
+  "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "rootSid": "<root session id>" }
+```
+
+`project`, `kind` and `provider` are required the first time an id is written; `rootSid` can
+follow once the worker's session id is known (the Codex thread id, or the id given to
+`claude --session-id`), and `{ "id": ..., "ended": true }` marks the end. Work without an end,
+update or usage for two hours stops counting as running. Events are appended to
+`state/work.jsonl`.
+
+A body of work is its root session and everything under it: Codex subagents share the
+root's session id and Claude subagents name their parent, so a benchmark that fans out ten
+ways measures as one costlier kind of work. `costs` gives, per project, kind, model and
+effort, the median quota units per declared hour of ended work (with `fitsInSpare`, spare
+divided by that median, in `pace` mode). `attribution` divides the usage window between
+declared projects and undeclared use (interactive threads, orchestrators, projects that do
+not declare). Units are the forecast's baseline weekly allowances.
 ### The design system
 
 The dashboard is drawn with Corten's UI kit (`corten ui`, copied into the app as source) themed
