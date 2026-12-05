@@ -980,6 +980,48 @@ are recorded as incomplete, not successful responses. Logs contain metadata, nev
 credentials, session URLs or query strings. Image-generation endpoints and other unclassified APIs on
 `api.anthropic.com` stay closed: blind tunnels never reach the decrypted router.
 
+### Hard-quota fallback
+
+The proxy can route a self-contained Messages or Responses request (including token counting,
+Responses compaction and Responses WebSockets) to a different model **before dispatch**.
+This is off by default. It applies to inference sent through Agent Pools, not to hosted
+desktop chats that bypass it. The client keeps its requested model selection.
+
+Configure exact model pairs in the proxy YAML, for each authenticated ingress key allowed
+to send conversations to the other provider:
+
+```yaml
+quota-fallback:
+  pool-state: /path/to/install/state/pool-state.json
+  model-registry: /path/to/install/state/model-registry.json
+  scopes:
+    "<caller-scope>":
+      "<preferred Claude model ID>": "<approved GPT model ID>"
+```
+
+Use the actual proxy key's caller scope (lowercase hex SHA-256 of
+`cli-proxy-api:caller-scope:v1`, one NUL byte, then the key), **not** the API key in this
+mapping. An ingress relay that replaces clients' keys with one shared key opts in **all**
+clients of that relay: do not enable that scope for callers with different data-sharing
+requirements. Keep WebSocket authentication enabled. Do not change a client's sign-in.
+Remove the mapping to disable substitution. A reverse mapping is optional and independent.
+
+The decision uses the pool's measurements, not a forecast or an arbitrary HTTP 429. All
+enabled accounts of the preferred provider must have a fresh, exhausted, blocked *common*
+quota window that has not reset; the destination needs a fresh ready account. Measurements
+older than three minutes, partial/model-only limits and unreadable files do not trigger a
+switch. Both models must be current and admitted; an explicit effort must be admitted for
+the destination. Recheck on every request: after recovery, a self-contained turn uses the
+preferred model again. A first rejection before the quota poll catches up is not retried.
+
+No partial reply or issued tool call is replayed. Stateless HTTP clients using a mapped
+selection must supply full history instead of a previous response or thread handle, even
+after recovery; a live WebSocket can keep its own provider affinity. Nonportable context (such as signed thinking or
+provider-owned resources) or unsupported tools cannot be handed off. A Responses checkpoint
+still requires the normal portable-compaction configuration and caller scope. Proxy logs
+record the requested and routed model; routed HTTP responses carry
+`X-Agent-Pools-Effective-Model` at the proxy. The model picker is not an execution receipt.
+
 ### Mixed-provider Claude sessions
 
 The existing pool translates Claude Messages to the selected provider. OpenAI inference still

@@ -1658,10 +1658,19 @@ index 18ef558e29f2495a3f1b742bbdd0b632b7d2036e..00d1ea86893555cc8af93edc7ebd1a1e
  	LiveMediaRelay CodexLiveMediaRelayConfig `yaml:"live-media-relay" json:"live-media-relay"`
  }
 diff --git a/internal/config/sdk_config.go b/internal/config/sdk_config.go
-index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..884a2ad75713b89973748b1bbb58fb3efb4d1856 100644
+index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..565c4f4d065637b4ca1f1eff0d2a3d2031e2710c 100644
 --- a/internal/config/sdk_config.go
 +++ b/internal/config/sdk_config.go
-@@ -48,12 +48,26 @@ type SDKConfig struct {
+@@ -6,6 +6,8 @@ package config
+ 
+ // SDKConfig represents the application's configuration, loaded from a YAML file.
+ type SDKConfig struct {
++	// QuotaFallback is opt-in per authenticated ingress key; see Agent Pools documentation.
++	QuotaFallback *QuotaFallbackConfig `yaml:"quota-fallback,omitempty" json:"quota-fallback,omitempty"`
+ 	// ProxyURL is the URL of an optional proxy server to use for outbound requests.
+ 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
+ 
+@@ -48,12 +50,26 @@ type SDKConfig struct {
  	// CodexOrphanDelegationCompatibility mirrors the provider-wide runtime setting for API handlers.
  	CodexOrphanDelegationCompatibility bool `yaml:"-" json:"-"`
  
@@ -1688,6 +1697,19 @@ index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..884a2ad75713b89973748b1bbb58fb3e
  	// PassthroughHeaders controls whether upstream response headers are forwarded to downstream clients.
  	// Default is false (disabled).
  	PassthroughHeaders bool `yaml:"passthrough-headers" json:"passthrough-headers"`
+@@ -66,6 +82,12 @@ type SDKConfig struct {
+ 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
+ }
+ 
++type QuotaFallbackConfig struct {
++	PoolState     string                       `yaml:"pool-state" json:"pool-state"`
++	ModelRegistry string                       `yaml:"model-registry" json:"model-registry"`
++	Scopes        map[string]map[string]string `yaml:"scopes" json:"scopes"`
++}
++
+ // ClaudeCodeConfig configures Claude Code compatibility behavior.
+ type ClaudeCodeConfig struct {
+ 	// DisableCloakingModelList disables model ID cloaking in Anthropic model list responses.
 diff --git a/internal/livemodels/livemodels.go b/internal/livemodels/livemodels.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..d788e3b807acbdc6e73df85e17d9b125fb195fef
@@ -10043,6 +10065,32 @@ index 89b4aae5d316f722fe786fdb296ac2da0b1be212..1aa1f0839f6603a1b1932fb0ca8eebe3
  func (w *Watcher) authUpdateKey(update AuthUpdate, ts int64) string {
  	if update.ID != "" {
  		return update.ID
+diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
+index c72263157048a8d5c5ee6443ab70385776d034c2..724ade36f4efc29994814e157c87516fdb3cf8aa 100644
+--- a/sdk/api/handlers/claude/code_handlers.go
++++ b/sdk/api/handlers/claude/code_handlers.go
+@@ -83,6 +83,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+ 
+ 	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
+ 	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
++	rawJSON, ok := h.HTTPQuotaFallback(c, rawJSON, true)
++	if !ok {
++		return
++	}
+ 
+ 	// Check if the client requested a streaming response.
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+@@ -115,6 +119,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
+ 
+ 	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
+ 	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
++	rawJSON, ok := h.HTTPQuotaFallback(c, rawJSON, true)
++	if !ok {
++		return
++	}
+ 
+ 	c.Header("Content-Type", "application/json")
+ 
 diff --git a/sdk/api/handlers/handlers.go b/sdk/api/handlers/handlers.go
 index 32b21f8c0d2c13e46ad47b68c2e92e51498ed2ba..3927d6611372dd74216282eed7220433b8d47195 100644
 --- a/sdk/api/handlers/handlers.go
@@ -11035,18 +11083,35 @@ index 0000000000000000000000000000000000000000..495519fea8633fba588ee85b61d17b49
 +	}
 +}
 diff --git a/sdk/api/handlers/openai/openai_responses_handlers.go b/sdk/api/handlers/openai/openai_responses_handlers.go
-index ea5723db924822b4ca7818d8560c94a5ff571991..cbd1065ba18350d460b51c913d1792e88c5199b0 100644
+index ea5723db924822b4ca7818d8560c94a5ff571991..088eda127d70c6a307a0ac74f7c1ad7b27fd6017 100644
 --- a/sdk/api/handlers/openai/openai_responses_handlers.go
 +++ b/sdk/api/handlers/openai/openai_responses_handlers.go
-@@ -554,6 +554,7 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
+@@ -552,8 +552,13 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
+ 		return
+ 	}
  
++	rawJSON, ok := h.HTTPQuotaFallback(c, rawJSON, false)
++	if !ok {
++		return
++	}
  	rawJSON = h.prepareCodexMultiAgentV2Tools(c, rawJSON)
  	rawJSON = h.prepareCodexOrphanDelegation(c, rawJSON)
 +	rawJSON = h.prepareCodexRuntimeIdentity(rawJSON)
  
  	// Check if the client requested a streaming response.
  	streamResult := gjson.GetBytes(rawJSON, "stream")
-@@ -692,6 +693,9 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
+@@ -577,6 +582,10 @@ func (h *OpenAIResponsesAPIHandler) Compact(c *gin.Context) {
+ 		return
+ 	}
+ 
++	rawJSON, ok := h.HTTPQuotaFallback(c, rawJSON, false)
++	if !ok {
++		return
++	}
+ 	rawJSON = h.prepareCodexOrphanDelegation(c, rawJSON)
+ 
+ 	streamResult := gjson.GetBytes(rawJSON, "stream")
+@@ -692,6 +701,9 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
  			if framer.dataFrames == 0 {
  				safeErrMsg = sanitizeResponsesInitialErrorMessage(errMsg)
  			}
@@ -11056,7 +11121,7 @@ index ea5723db924822b4ca7818d8560c94a5ff571991..cbd1065ba18350d460b51c913d1792e8
  			if safeErrMsg != nil && framer.dataFrames > 0 {
  				setSSEHeaders()
  				handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-@@ -728,6 +732,9 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
+@@ -728,6 +740,9 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
  				} else {
  					errMsg = sanitizeResponsesInitialErrorMessage(errMsg)
  				}
@@ -11066,7 +11131,7 @@ index ea5723db924822b4ca7818d8560c94a5ff571991..cbd1065ba18350d460b51c913d1792e8
  
  				if framer.dataFrames > 0 {
  					setSSEHeaders()
-@@ -781,20 +788,25 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
+@@ -781,20 +796,25 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
  	}
  }
  
@@ -11486,10 +11551,59 @@ index 0000000000000000000000000000000000000000..d39cb17d99352014055ada029306f681
 +}
 \ No newline at end of file
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
-index a265db068d461c92c4115f159f78bcfde4aeaed1..502de515aaa227b1e5c035a88395841dae068304 100644
+index a265db068d461c92c4115f159f78bcfde4aeaed1..3ebe7254077fd8978270d6bddd0b4ed3340d434b 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket.go
 +++ b/sdk/api/handlers/openai/openai_responses_websocket.go
-@@ -485,6 +485,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -336,6 +336,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 	// Preserve independent upstream auth affinity when a downstream session switches providers.
+ 	pinnedAuthByProvider := make(map[string]responsesWebsocketPinnedAuthState)
+ 	passthroughModelName := ""
++	// Retain the requested selection separately from the physical upstream on this socket.
++	var quotaRequested, quotaEffective string
+ 	upstreamMode := responsesWebsocketUpstreamModeUnknown
+ 	upstreamWebsocketAuthID := ""
+ 	sessionAuthByIDWithSource := func(authID string) (*coreauth.Auth, bool, bool) {
+@@ -413,12 +415,39 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 
+ 		explicitRequestModelName := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+ 		requestModelName := explicitRequestModelName
++		if requestModelName == "" && quotaRequested != "" {
++			requestModelName = quotaRequested
++		}
+ 		if requestModelName == "" {
+ 			requestModelName = passthroughModelName
+ 		}
+ 		if requestModelName == "" {
+ 			requestModelName = strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
+ 		}
++		requestedBeforeQuota := requestModelName
++		target := h.QuotaTarget(c, requestModelName, payload)
++		delta := responsesWebsocketRequestRequiresCurrentUpstream(payload)
++		if target != "" && !delta && !handlers.PortableFallbackBody(payload) {
++			if _, err := writeResponsesWebsocketError(writer, wsTimelineLog, quotaFallbackIncompatible()); err != nil {
++				return
++			}
++			continue
++		}
++		effective := requestModelName
++		if target != "" {
++			effective = target
++		}
++		if delta && ((target != "" && quotaEffective != effective) || (quotaRequested != "" && quotaEffective != effective)) {
++			// Same contract as losing the pinned upstream: no delta goes to the new
++			// provider. The client can resend authoritative history on a new socket.
++			wsTerminateErr = responsesWebsocketHTTPReplayRequiredError()
++			writer.closeForUpstreamError(wsTerminateErr)
++			return
++		}
++		if target != "" {
++			payload = handlers.ApplyQuotaTarget(payload, target)
++			requestModelName = target
++		}
+ 		executionParent := context.WithValue(c.Request.Context(), "gin", c)
+ 		executionParent, routeOverridesModelResolution := h.PrepareStreamModelRoute(
+ 			executionParent,
+@@ -485,6 +514,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  		}
  
  		allowCompactionReplayBypass := false
@@ -11499,7 +11613,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..502de515aaa227b1e5c035a88395841d
  		if !nativeWebsocketPassthrough {
  			if pinnedAuthID != "" {
  				if pinnedAuth, ok := sessionAuthByID(pinnedAuthID); ok && pinnedAuth != nil {
-@@ -494,6 +497,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -494,6 +526,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  				allowCompactionReplayBypass = h.websocketUpstreamSupportsCompactionReplayForModel(requestModelName)
  			}
  		}
@@ -11518,14 +11632,57 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..502de515aaa227b1e5c035a88395841d
  
  		var requestJSON []byte
  		var updatedLastRequest []byte
-@@ -556,6 +571,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -554,8 +598,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			continue
+ 		}
  
++		if target != "" && !(delta && nativeWebsocketPassthrough && quotaEffective == target) && !handlers.PortableFallbackBody(requestJSON) {
++			if _, err := writeResponsesWebsocketError(writer, wsTimelineLog, quotaFallbackIncompatible()); err != nil {
++				return
++			}
++			continue
++		}
  		requestJSON = h.prepareCodexMultiAgentV2Tools(c, requestJSON)
  		requestJSON = h.prepareCodexOrphanDelegation(c, requestJSON)
 +		requestJSON = h.prepareCodexRuntimeIdentity(requestJSON)
  
  		if !useUpstreamWebsocketPassthrough && shouldHandleResponsesWebsocketPrewarmLocally(payload, lastRequest, false) {
  			if updated, errDelete := sjson.DeleteBytes(requestJSON, "generate"); errDelete == nil {
+@@ -574,6 +625,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 				return
+ 			}
+ 			pendingPrewarmID = prewarmID
++			if target != "" {
++				quotaRequested, quotaEffective = requestedBeforeQuota, target
++			} else {
++				quotaRequested, quotaEffective = "", ""
++			}
+ 			continue
+ 		}
+ 
+@@ -673,6 +729,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			continue
+ 		}
+ 
++		if target != "" {
++			quotaRequested, quotaEffective = requestedBeforeQuota, target
++		} else {
++			quotaRequested, quotaEffective = "", ""
++		}
+ 		toolCacheTurn.commit()
+ 		pendingPrewarmID = ""
+ 		upstreamMode = attemptedUpstreamMode
+@@ -700,6 +761,10 @@ func responsesWebsocketHTTPReplayRequiredError() error {
+ 	return cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+ }
+ 
++func quotaFallbackIncompatible() *interfaces.ErrorMessage {
++	return &interfaces.ErrorMessage{StatusCode: http.StatusConflict, Error: errors.New(`{"error":{"type":"invalid_request_error","code":"quota_fallback_incompatible","message":"The preferred provider is exhausted and this request uses nonportable context or tools. No handoff was attempted."}}`)}
++}
++
+ func responsesWebsocketRequestRequiresCurrentUpstream(payload []byte) bool {
+ 	return strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String()) != "" ||
+ 		strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == wsRequestTypeAppend
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket_forward.go b/sdk/api/handlers/openai/openai_responses_websocket_forward.go
 index da366663386477fafebc23c41d996a3ee1699ae0..0249296855695728ec9c2a81d046b490fac60fd4 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket_forward.go
@@ -12052,6 +12209,438 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +	direct := &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests, DirectResponse: true, Error: fmt.Errorf("x")}
 +	if got := ShapeCodexErrorMessage(direct); got != direct {
 +		t.Fatal("direct responses must be unchanged")
++	}
++}
+diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..513643bd57478dffd1a332d474308262c0093a18
+--- /dev/null
++++ b/sdk/api/handlers/quota_fallback.go
+@@ -0,0 +1,284 @@
++package handlers
++
++import (
++	"encoding/json"
++	"io"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	log "github.com/sirupsen/logrus"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++type fallbackAccount struct {
++	Provider, Status, RoutingStatus string
++	Disabled, UsageStale            *bool
++	Remaining                       *float64
++	UsageUpdatedAt                  time.Time
++	Windows                         []struct {
++		Common  bool
++		Used    *float64
++		ResetAt int64
++	}
++}
++
++type fallbackSnapshot struct {
++	CheckedAt time.Time
++	Error     json.RawMessage
++	Accounts  []fallbackAccount
++}
++
++func freshQuota(t, now time.Time) bool {
++	return !t.After(now) && now.Sub(t) <= 3*time.Minute
++}
++
++func (s *fallbackSnapshot) exhausted(from, to string, now time.Time) bool {
++	if !freshQuota(s.CheckedAt, now) || (len(s.Error) > 0 && string(s.Error) != "null") {
++		return false
++	}
++	primary, spare := false, false
++	for _, a := range s.Accounts {
++		if a.Provider != from && a.Provider != to {
++			continue
++		}
++		if a.Disabled == nil {
++			return false
++		}
++		if *a.Disabled {
++			continue
++		}
++		fresh := a.UsageStale != nil && !*a.UsageStale && freshQuota(a.UsageUpdatedAt, now) && a.Remaining != nil
++		if a.Provider == to {
++			spare = spare || (fresh && a.Status == "available" && a.RoutingStatus == "ready" && *a.Remaining > 0)
++			continue
++		}
++		if !fresh || a.Status != "exhausted" || a.RoutingStatus != "blocked" || *a.Remaining != 0 {
++			return false
++		}
++		full := false
++		for _, w := range a.Windows {
++			if w.Common && w.Used != nil && *w.Used == 100 && w.ResetAt > now.UnixMilli() {
++				full = true
++				break
++			}
++		}
++		if !full {
++			return false
++		}
++		primary = true
++	}
++	return primary && spare
++}
++
++func readFallbackJSON(path string, out any) bool {
++	f, err := os.Open(path)
++	if err != nil {
++		return false
++	}
++	defer f.Close()
++	const limit = 4 << 20
++	b, err := io.ReadAll(io.LimitReader(f, limit+1))
++	return err == nil && len(b) <= limit && json.Unmarshal(b, out) == nil
++}
++
++func (h *BaseAPIHandler) configuredQuotaTarget(c *gin.Context, requested string) string {
++	if h == nil || h.Cfg == nil || h.Cfg.QuotaFallback == nil {
++		return ""
++	}
++	scope := requestCallerScope(c)
++	target := h.Cfg.QuotaFallback.Scopes[scope][requested]
++	if scope == "" || target == "" || target == requested {
++		return ""
++	}
++	return target
++}
++
++// QuotaTarget is evaluated before dispatch, never as a retry of a partial response.
++// The selector remains authoritative for the chosen model and its accounts.
++func (h *BaseAPIHandler) QuotaTarget(c *gin.Context, requested string, body []byte) string {
++	target := h.configuredQuotaTarget(c, requested)
++	if target == "" {
++		return ""
++	}
++	cfg := h.Cfg.QuotaFallback
++	var catalog struct {
++		Models map[string]struct {
++			Role, Provider  string
++			AdmittedEfforts []string
++		}
++	}
++	if !readFallbackJSON(cfg.ModelRegistry, &catalog) {
++		return ""
++	}
++	a, b := catalog.Models[requested], catalog.Models[target]
++	if a.Role != "current" || b.Role != "current" || len(a.AdmittedEfforts) == 0 || len(b.AdmittedEfforts) == 0 ||
++		!(a.Provider == "claude" && b.Provider == "codex" || a.Provider == "codex" && b.Provider == "claude") {
++		return ""
++	}
++	for _, key := range []string{"output_config.effort", "reasoning.effort"} {
++		if e := gjson.GetBytes(body, key); e.Exists() {
++			found := false
++			for _, level := range b.AdmittedEfforts {
++				if e.Type == gjson.String && level == e.String() {
++					found = true
++				}
++			}
++			if !found {
++				return ""
++			}
++		}
++	}
++	var s fallbackSnapshot
++	if !readFallbackJSON(cfg.PoolState, &s) || !s.exhausted(a.Provider, b.Provider, time.Now()) {
++		return ""
++	}
++	return target
++}
++
++// PortableFallbackBody accepts self-contained conversations. Do not silently drop provider-owned
++// handles, remotely executed tools, or signed/private content during translation.
++func PortableFallbackBody(body []byte) bool {
++	if !gjson.ValidBytes(body) {
++		return false
++	}
++	v := gjson.ParseBytes(body)
++	for _, key := range []string{"previous_response_id", "previous_message_id", "conversation", "container", "prompt", "mcp_servers", "thread.previous_message_id"} {
++		if v.Get(key).Exists() {
++			return false
++		}
++	}
++	// Claude Code requests "keep all" even on a new conversation with no thinking
++	// blocks. It is a no-op. Unknown edits and signed history still stay native.
++	if cm := v.Get("context_management"); cm.Exists() {
++		edits := cm.Get("edits")
++		if !cm.IsObject() || len(cm.Map()) != 1 || !edits.IsArray() {
++			return false
++		}
++		for _, edit := range edits.Array() {
++			if len(edit.Map()) != 2 || edit.Get("type").String() != "clear_thinking_20251015" || edit.Get("keep").String() != "all" {
++				return false
++			}
++		}
++	}
++	if t := v.Get("thread"); t.Exists() && t.Get("type").String() != "create" {
++		return false
++	}
++	var safe func(gjson.Result) bool
++	safe = func(x gjson.Result) bool {
++		if x.IsArray() {
++			ok := true
++			x.ForEach(func(_, y gjson.Result) bool { ok = safe(y); return ok })
++			return ok
++		}
++		if !x.IsObject() {
++			return true
++		}
++		for _, k := range []string{"file_id", "container_id", "thread_id", "signature"} {
++			if x.Get(k).Exists() {
++				return false
++			}
++		}
++		switch x.Get("type").String() {
++		case "", "message", "text", "input_text", "output_text", "tool_use", "tool_result", "function_call", "function_call_output",
++			"custom_tool_call", "custom_tool_call_output", "compaction_trigger", "ephemeral":
++		case "compaction", "compaction_summary":
++			return x.Get("encrypted_content").Type == gjson.String && v.Get("input").IsArray() // resolved by the Responses checkpoint executor
++		default:
++			return false
++		}
++		if x.Get("encrypted_content").Exists() {
++			return false
++		}
++		ok := true
++		x.ForEach(func(k, y gjson.Result) bool {
++			// User-defined schema keys are not provider handles.
++			if !(k.String() == "input" && x.Get("type").String() == "tool_use") {
++				ok = safe(y)
++			}
++			return ok
++		})
++		return ok
++	}
++	var toolsOK func(gjson.Result) bool
++	toolsOK = func(ts gjson.Result) bool {
++		for _, t := range ts.Array() {
++			switch t.Get("type").String() {
++			case "", "function", "custom":
++			case "namespace":
++				if !toolsOK(t.Get("tools")) {
++					return false
++				}
++			default:
++				return false
++			}
++		}
++		return true
++	}
++	if !toolsOK(v.Get("tools")) {
++		return false
++	}
++	return safe(v.Get("input")) && safe(v.Get("messages")) && safe(v.Get("system"))
++}
++
++// ApplyQuotaTarget changes only the selection and the pool's own identity annotation;
++// it leaves user and assistant turns intact. Never echo prompt or credential data.
++func ApplyQuotaTarget(body []byte, target string) []byte {
++	from := gjson.GetBytes(body, "model").String()
++	updated, err := sjson.SetBytes(body, "model", target)
++	if err != nil {
++		return body
++	}
++	for i, block := range gjson.GetBytes(updated, "system").Array() {
++		text := block.Get("text").String()
++		const prefix = "Runtime identity supplied by Agent Pools for this request: provider="
++		if !strings.HasPrefix(text, prefix) {
++			continue
++		}
++		for _, p := range []string{"anthropic", "openai"} {
++			old := prefix + p + ", model=" + from + ", requested reasoning effort="
++			if strings.HasPrefix(text, old) {
++				other := "openai"
++				if p == "openai" {
++					other = "anthropic"
++				}
++				updated, _ = sjson.SetBytes(updated, "system."+strconv.Itoa(i)+".text", prefix+other+", model="+target+", requested reasoning effort="+strings.TrimPrefix(text, old))
++			}
++		}
++	}
++	log.WithFields(log.Fields{"requested_model": from, "routed_model": target}).Info("agent pools hard quota fallback")
++	return updated
++}
++
++func (h *BaseAPIHandler) HTTPQuotaFallback(c *gin.Context, body []byte, claude bool) ([]byte, bool) {
++	if h == nil || h.Cfg == nil || h.Cfg.QuotaFallback == nil {
++		return body, true
++	}
++	requested := gjson.GetBytes(body, "model").String()
++	if h.configuredQuotaTarget(c, requested) == "" {
++		return body, true
++	}
++	// Stateless HTTP has no receipt for which provider owns an incoming ID.
++	// Even after recovery, never send an old fallback ID to the preferred provider.
++	if claude && gjson.GetBytes(body, "thread.type").String() == "continue" {
++		c.JSON(404, gin.H{"type": "error", "error": gin.H{"type": "not_found_error", "message": "This selection can change providers; resend full conversation history.", "details": gin.H{"error_code": "thread_not_found"}}})
++		return nil, false
++	}
++	if !claude && gjson.GetBytes(body, "previous_response_id").Exists() {
++		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "previous_response_not_found", "message": "This selection can change providers; resend full conversation input."}})
++		return nil, false
++	}
++	target := h.QuotaTarget(c, requested, body)
++	if target == "" {
++		return body, true
++	}
++	if !PortableFallbackBody(body) {
++		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": "The preferred provider is exhausted and this request uses nonportable context or tools. No handoff was attempted."}})
++		return nil, false
++	}
++	c.Header("X-Agent-Pools-Effective-Model", target)
++	return ApplyQuotaTarget(body, target), true
++}
+diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..abc761dfceb5dcf8bad0bb0df3cfdc21a206e327
+--- /dev/null
++++ b/sdk/api/handlers/quota_fallback_test.go
+@@ -0,0 +1,136 @@
++package handlers
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
++	"github.com/tidwall/gjson"
++)
++
++func TestQuotaFallbackDecisions(t *testing.T) {
++	now := time.Now()
++	row := func(provider string) map[string]any {
++		return map[string]any{"provider": provider, "disabled": false, "usageStale": false, "usageUpdatedAt": now, "remaining": 0, "status": "exhausted", "routingStatus": "blocked", "windows": []map[string]any{{"common": true, "used": 100, "resetAt": now.Add(time.Hour).UnixMilli()}}}
++	}
++	fixture := func() (map[string]any, map[string]any) {
++		a, b := row("claude"), row("codex")
++		b["remaining"], b["status"], b["routingStatus"] = 18, "available", "ready"
++		return a, b
++	}
++	for _, tc := range []struct {
++		name   string
++		change func(map[string]any, map[string]any)
++		want   bool
++	}{
++		{"full", func(a, b map[string]any) {}, true},
++		{"remaining", func(a, b map[string]any) { a["remaining"] = 1 }, false},
++		{"unknown", func(a, b map[string]any) { delete(a, "usageStale") }, false},
++		{"expired", func(a, b map[string]any) { a["usageUpdatedAt"] = now.Add(-4 * time.Minute) }, false},
++		{"reset", func(a, b map[string]any) { a["windows"].([]map[string]any)[0]["resetAt"] = now.UnixMilli() }, false},
++		{"throttle", func(a, b map[string]any) { a["windows"].([]map[string]any)[0]["used"] = 20 }, false},
++		{"model-only", func(a, b map[string]any) { a["windows"].([]map[string]any)[0]["common"] = false }, false},
++		{"no-spare", func(a, b map[string]any) { b["remaining"] = 0 }, false},
++		{"no-source", func(a, b map[string]any) { a["disabled"] = true }, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, b := fixture()
++			tc.change(a, b)
++			raw, _ := json.Marshal(map[string]any{"checkedAt": now, "accounts": []any{a, b}})
++			var s fallbackSnapshot
++			_ = json.Unmarshal(raw, &s)
++			if got := s.exhausted("claude", "codex", now); got != tc.want {
++				t.Fatalf("got %v want %v", got, tc.want)
++			}
++		})
++	}
++	dir := t.TempDir()
++	state, registry := filepath.Join(dir, "state.json"), filepath.Join(dir, "models.json")
++	put := func(p string, v any) {
++		t.Helper()
++		b, e := json.Marshal(v)
++		if e != nil {
++			t.Fatal(e)
++		}
++		if e = os.WriteFile(p, b, 0600); e != nil {
++			t.Fatal(e)
++		}
++	}
++	a, b := fixture()
++	save := func(rows ...any) { put(state, map[string]any{"checkedAt": now, "accounts": rows}) }
++	save(a, b)
++	put(registry, map[string]any{"models": map[string]any{"primary": map[string]any{"role": "current", "provider": "claude", "admittedEfforts": []string{"high"}}, "backup": map[string]any{"role": "current", "provider": "codex", "admittedEfforts": []string{"medium", "high"}}}})
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Set("userApiKey", "test")
++	h := NewBaseAPIHandlers(&config.SDKConfig{QuotaFallback: &config.QuotaFallbackConfig{PoolState: state, ModelRegistry: registry, Scopes: map[string]map[string]string{requestCallerScope(c): {"primary": "backup"}}}}, nil)
++	body := []byte(`{"model":"primary","reasoning":{"effort":"high"},"input":[{"type":"function_call_output","call_id":"call1","output":"marker"}]}`)
++	result, ok := h.HTTPQuotaFallback(c, body, false)
++	if !ok || gjson.GetBytes(result, "model").String() != "backup" || gjson.GetBytes(result, "input.0.output").String() != "marker" || w.Header().Get("X-Agent-Pools-Effective-Model") != "backup" {
++		t.Fatal("fallback did not preserve tool result")
++	}
++	for _, payload := range []string{`{"type":"item_reference","id":"rs_1"}`, `{"type":"reasoning","encrypted_content":"opaque"}`, `{"type":"redacted_thinking","data":"signed"}`} {
++		if PortableFallbackBody([]byte(`{"input":[` + payload + `]}`)) {
++			t.Fatal("opaque input accepted")
++		}
++	}
++	if _, ok = h.HTTPQuotaFallback(c, []byte(`{"model":"primary","thread":{"type":"continue","previous_message_id":"id"}}`), true); ok || w.Code != 404 {
++		t.Fatal("did not request full Claude history")
++	}
++	if got := h.QuotaTarget(c, "primary", []byte(`{"output_config":{"effort":"ultra"}}`)); got != "" {
++		t.Fatal("unadmitted effort")
++	}
++	c.Set("userApiKey", "different")
++	if got := h.QuotaTarget(c, "primary", body); got != "" {
++		t.Fatal("scope leak")
++	}
++	c.Set("userApiKey", "test")
++	healthy, _ := fixture()
++	healthy["remaining"], healthy["status"], healthy["routingStatus"] = 50, "available", "ready"
++	save(a, b, healthy)
++	if got := h.QuotaTarget(c, "primary", body); got != "" {
++		t.Fatal("recovered pool still routed away")
++	}
++	w2 := httptest.NewRecorder()
++	c2, _ := gin.CreateTestContext(w2)
++	c2.Set("userApiKey", "test")
++	if _, ok := h.HTTPQuotaFallback(c2, []byte(`{"model":"primary","previous_response_id":"old-fallback-id","input":[]}`), false); ok || w2.Code != 409 {
++		t.Fatal("HTTP carried a stale provider handle across recovery")
++	}
++	if err := os.Remove(state); err != nil {
++		t.Fatal(err)
++	}
++	if got := h.QuotaTarget(c, "primary", body); got != "" {
++		t.Fatal("missing state treated as exhaustion")
++	}
++}
++
++func TestQuotaFallbackPortableHistory(t *testing.T) {
++	for _, tc := range []struct {
++		name, body string
++		want       bool
++	}{
++		{"keep thinking no-op", `{"messages":[],"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}}`, true},
++		{"provider compaction", `{"messages":[],"context_management":{"edits":[{"type":"compact","keep":"all"}]}}`, false},
++		{"signed thinking", `{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"signed"}]}]}`, false},
++		{"local tool input", `{"messages":[{"content":[{"type":"tool_use","input":{"type":"image","file_id":"user-data"}}]}]}`, true},
++		{"unknown history", `{"input":[{"type":"future_hosted_tool","id":"private"}]}`, false},
++		{"hosted tool", `{"tools":[{"type":"namespace","tools":[{"type":"web_search"}]}]}`, false},
++		{"local namespace", `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"lookup"}]}]}`, true},
++		{"previous response", `{"previous_response_id":"r1","input":[]}`, false},
++		{"folder handle", `{"container":"id","input":[]}`, false},
++		{"checkpoint", `{"input":[{"type":"compaction","encrypted_content":"pool-compact-v1:opaque"}]}`, true},
++		{"native Messages checkpoint", `{"messages":[{"role":"assistant","content":[{"type":"compaction","encrypted_content":"unknown"}]}]}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := PortableFallbackBody([]byte(tc.body)); got != tc.want {
++				t.Fatalf("portable=%v; want %v", got, tc.want)
++			}
++		})
 +	}
 +}
 diff --git a/sdk/cliproxy/auth/conductor.go b/sdk/cliproxy/auth/conductor.go
