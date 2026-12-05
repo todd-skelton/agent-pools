@@ -12224,10 +12224,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a6d870c2d
+index 0000000000000000000000000000000000000000..4bef2000d3344464b6c330254d65b1c6b7cb1e6e
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,165 @@
 +package handlers
 +
 +import (
@@ -12246,14 +12246,14 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +// or send a provider-owned reference to another provider. The ordinary portability check still
 +// applies to the whole projected request.
 +func claudeHandoffHistory(body []byte) (out []byte, changed bool, problem string) {
-+	const unsupported = "The conversation contains unsupported provider-owned context."
++	const unsupported = "The portable conversation could not be encoded."
 +	const unfinished = "The conversation has an unfinished or unmatched tool call."
 +	if !gjson.ValidBytes(body) {
-+		return nil, false, unsupported
++		return nil, false, "The Messages request is not valid JSON."
 +	}
 +	messages := gjson.GetBytes(body, "messages")
 +	if !messages.IsArray() {
-+		return nil, false, unsupported
++		return nil, false, "Full Messages history is missing."
 +	}
 +	seen, open := map[string]bool{}, map[string]bool{}
 +	var projected []string
@@ -12261,7 +12261,7 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +	for _, msg := range messages.Array() {
 +		role := msg.Get("role").String()
 +		if role != "user" && role != "assistant" {
-+			return nil, false, unsupported
++			return nil, false, "The history contains a nonstandard message role."
 +		}
 +		lastRole = role
 +		if role == "assistant" && len(open) != 0 {
@@ -12276,8 +12276,11 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +				raw := block.Raw
 +				switch block.Get("type").String() {
 +				case "thinking", "redacted_thinking":
-+					if role != "assistant" || !handoffPrivateBlock(block) {
-+						return nil, false, unsupported
++					if role != "assistant" {
++						return nil, false, "Private reasoning appeared outside an assistant message."
++					}
++					if !handoffPrivateBlock(block) {
++						return nil, false, "An assistant reasoning block has an unsupported shape."
 +					}
 +					modified = true
 +					continue
@@ -12302,8 +12305,11 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +								continue
 +							}
 +							name := item.Get("tool_name")
-+							if len(item.Map()) != 2 || name.Type != gjson.String || !handoffToolName.MatchString(name.Str) {
-+								return nil, false, unsupported
++							if handoffFieldCount(item) != 2 {
++								return nil, false, "A deferred tool reference contains unsupported metadata."
++							}
++							if name.Type != gjson.String || !handoffToolName.MatchString(name.Str) {
++								return nil, false, "A deferred tool reference has no portable name."
 +							}
 +							text, _ := json.Marshal(map[string]string{"type": "text", "text": "[Referenced tool: " + name.Str + "]"})
 +							items = append(items, string(text))
@@ -12326,8 +12332,8 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +				if len(blocks) == 0 {
 +					// Only private reasoning was present. No empty assistant turn or
 +					// invented visible text should appear in the destination history.
-+					if len(msg.Map()) != 2 {
-+						return nil, false, unsupported
++					if handoffFieldCount(msg) != 2 {
++						return nil, false, "A reasoning-only message has unsupported envelope metadata."
 +					}
 +					continue
 +				}
@@ -12338,7 +12344,7 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +				}
 +			}
 +		} else if content.Type != gjson.String {
-+			return nil, false, unsupported
++			return nil, false, "A message has neither text nor a content-block array."
 +		}
 +		projected = append(projected, rawMsg)
 +	}
@@ -12349,7 +12355,7 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +		return body, false, ""
 +	}
 +	if lastRole != "user" {
-+		return nil, false, unsupported
++		return nil, false, "A projected handoff must end with user input or completed tool results."
 +	}
 +	out, err := sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(projected, ",")+"]"))
 +	if err != nil {
@@ -12359,18 +12365,40 @@ index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a
 +}
 +
 +func handoffPrivateBlock(b gjson.Result) bool {
-+	fields := b.Map()
++	fields := handoffFieldCount(b)
 +	if b.Get("type").String() == "redacted_thinking" {
-+		return len(fields) == 2 && b.Get("data").Type == gjson.String
++		return fields == 2 && b.Get("data").Type == gjson.String
 +	}
-+	return b.Get("thinking").Type == gjson.String && (len(fields) == 2 || (len(fields) == 3 && b.Get("signature").Type == gjson.String))
++	return b.Get("thinking").Type == gjson.String && (fields == 2 || (fields == 3 && b.Get("signature").Type == gjson.String))
++}
++
++// A cache breakpoint on a discarded provider-only block contains no conversation
++// state. Leave all breakpoints on retained blocks untouched.
++func handoffFieldCount(b gjson.Result) int {
++	n := len(b.Map())
++	c := b.Get("cache_control")
++	if !c.IsObject() || c.Get("type").String() != "ephemeral" {
++		return n
++	}
++	for k, v := range c.Map() {
++		switch k {
++		case "type":
++		case "ttl":
++			if v.String() != "5m" && v.String() != "1h" {
++				return n
++			}
++		default:
++			return n
++		}
++	}
++	return n - 1
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..163cd694cb67713e2a3b0bb0271b7dc49f824e39
+index 0000000000000000000000000000000000000000..1e3df21aae71d92d1e2b0c92254615904ff807c8
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,71 @@
 +package handlers
 +
 +import (
@@ -12426,6 +12454,20 @@ index 0000000000000000000000000000000000000000..163cd694cb67713e2a3b0bb0271b7dc4
 +				t.Fatal("accepted unsafe handoff")
 +			}
 +		})
++	}
++}
++
++func TestClaudeHandoffPrivateBreakpoints(t *testing.T) {
++	for _, needle := range []string{`"type":"thinking"`, `"type":"tool_reference"`} {
++		b := []byte(strings.Replace(handoffHistoryFixture, needle, needle+`,"cache_control":{"type":"ephemeral","ttl":"1h"}`, 1))
++		out, changed, why := claudeHandoffHistory(b)
++		if why != "" || !changed || !PortableFallbackBody(out, false) || bytes.Contains(out, []byte("PRIVATE_")) {
++			t.Fatal("private breakpoint did not project safely")
++		}
++		b = []byte(strings.Replace(string(b), `"ttl":"1h"`, `"file_id":"foreign"`, 1))
++		if _, _, why = claudeHandoffHistory(b); why == "" {
++			t.Fatal("unknown provider state in private breakpoint accepted")
++		}
 +	}
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
