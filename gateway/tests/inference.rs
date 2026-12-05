@@ -310,6 +310,12 @@ async fn file_authentication_follows_refresh_account_changes_rotation_and_logout
     assert_eq!(ask("Bearer second").await.unwrap().as_deref(), Some("pool1"));
     std::fs::write(&secrets, r#"{"clientKey":"pool2"}"#).unwrap();
     assert_eq!(ask("Bearer second").await.unwrap().as_deref(), Some("pool2"));
+    std::fs::write(&secrets, r#"{"clientKey":"pool2","desktopInferenceKey":"desktop-only"}"#).unwrap();
+    assert_eq!(ask("Bearer second").await.unwrap().as_deref(), Some("desktop-only"));
+    assert_eq!(ask("Bearer forged").await.unwrap(), None);
+    std::fs::write(&secrets, r#"{"clientKey":"pool2","desktopInferenceKey":""}"#).unwrap();
+    assert!(ask("Bearer second").await.is_err());
+    std::fs::write(&secrets, r#"{"clientKey":"pool2"}"#).unwrap();
     std::fs::write(&auth, "{}").unwrap();
     assert_eq!(ask("Bearer second").await.unwrap(), None);
     std::fs::remove_file(&auth).unwrap();

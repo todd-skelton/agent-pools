@@ -604,7 +604,7 @@ fn read_json(path: &std::path::Path) -> Result<Value, String> {
 
 /// inference-auth.mjs `fileCredentials(authFile, secretsFile)`: the caller must present Codex's
 /// own current sign-in (`auth.json`: a ChatGPT access token, or an API key); the pool key is
-/// `clientKey` from `secrets`. Both are read on every check, never cached.
+/// `desktopInferenceKey` when configured, otherwise `clientKey`. Both files are read on every check.
 pub fn file_credentials(auth_file: std::path::PathBuf, secrets_file: std::path::PathBuf) -> Authorize {
     Arc::new(move |authorization: Option<String>| {
         let (auth_file, secrets_file) = (auth_file.clone(), secrets_file.clone());
@@ -623,7 +623,8 @@ pub fn file_credentials(auth_file: std::path::PathBuf, secrets_file: std::path::
                 if !same_secret(authorization.as_deref().unwrap_or(""), &format!("Bearer {token}")) {
                     return Ok(None);
                 }
-                match read_json(&secrets_file)?.get("clientKey").and_then(Value::as_str) {
+                let keys = read_json(&secrets_file)?;
+                match keys.get("desktopInferenceKey").or_else(|| keys.get("clientKey")).and_then(Value::as_str) {
                     Some(k) if !k.is_empty() => Ok(Some(k.to_string())),
                     _ => Err("Pool credential unavailable".into()),
                 }

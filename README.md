@@ -1009,6 +1009,11 @@ Use the actual proxy key's caller scope (lowercase hex SHA-256 of
 mapping. An ingress relay that replaces clients' keys with one shared key opts in **all**
 clients of that relay: do not enable that scope for callers with different data-sharing
 requirements. Keep WebSocket authentication enabled. Do not change a client's sign-in.
+The local inference relay can use a dedicated upstream key: set `desktopInferenceKey` in its
+secret store and register it with the proxy. The local Claude splitter can use a dedicated
+key in its DPAPI store. Opt in those ingress keys instead of the general API or public gateway
+key. To retain earlier portable checkpoints, alias the new caller scope to the old effective
+checkpoint scope; tier opt-in itself uses the unaliased ingress scope.
 Remove the scope to disable tier fallback. The older one-way exact-ID mappings under
 `scopes.<caller-scope>` remain supported for callers not using tier fallback. An enabled
 tier scope takes precedence over any exact-ID mapping for the same key.
