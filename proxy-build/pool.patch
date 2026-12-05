@@ -11552,7 +11552,7 @@ index 0000000000000000000000000000000000000000..d39cb17d99352014055ada029306f681
 +}
 \ No newline at end of file
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
-index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd0f8cc901 100644
+index a265db068d461c92c4115f159f78bcfde4aeaed1..eb5be2d9f740445cd75b5cc386781d667f63b232 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket.go
 +++ b/sdk/api/handlers/openai/openai_responses_websocket.go
 @@ -336,6 +336,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
@@ -11564,7 +11564,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
  	upstreamMode := responsesWebsocketUpstreamModeUnknown
  	upstreamWebsocketAuthID := ""
  	sessionAuthByIDWithSource := func(authID string) (*coreauth.Auth, bool, bool) {
-@@ -413,12 +415,39 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -413,12 +415,43 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  
  		explicitRequestModelName := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
  		requestModelName := explicitRequestModelName
@@ -11600,11 +11600,15 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
 +		if target != "" {
 +			payload = handlers.ApplyQuotaTarget(payload, target)
 +			requestModelName = target
++		} else if quotaRequested != "" && explicitRequestModelName == "" {
++			// The prior normalized request had the fallback model. On recovery an
++			// implicit model still denotes the client's original selection.
++			payload, _ = sjson.SetBytes(payload, "model", requestModelName)
 +		}
  		executionParent := context.WithValue(c.Request.Context(), "gin", c)
  		executionParent, routeOverridesModelResolution := h.PrepareStreamModelRoute(
  			executionParent,
-@@ -485,6 +514,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -485,6 +518,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  		}
  
  		allowCompactionReplayBypass := false
@@ -11614,7 +11618,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
  		if !nativeWebsocketPassthrough {
  			if pinnedAuthID != "" {
  				if pinnedAuth, ok := sessionAuthByID(pinnedAuthID); ok && pinnedAuth != nil {
-@@ -494,6 +526,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -494,6 +530,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  				allowCompactionReplayBypass = h.websocketUpstreamSupportsCompactionReplayForModel(requestModelName)
  			}
  		}
@@ -11633,7 +11637,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
  
  		var requestJSON []byte
  		var updatedLastRequest []byte
-@@ -554,8 +598,15 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -554,6 +602,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  			continue
  		}
  
@@ -11645,11 +11649,8 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
 +		}
  		requestJSON = h.prepareCodexMultiAgentV2Tools(c, requestJSON)
  		requestJSON = h.prepareCodexOrphanDelegation(c, requestJSON)
-+		requestJSON = h.prepareCodexRuntimeIdentity(requestJSON)
  
- 		if !useUpstreamWebsocketPassthrough && shouldHandleResponsesWebsocketPrewarmLocally(payload, lastRequest, false) {
- 			if updated, errDelete := sjson.DeleteBytes(requestJSON, "generate"); errDelete == nil {
-@@ -574,6 +625,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -574,6 +628,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  				return
  			}
  			pendingPrewarmID = prewarmID
@@ -11661,7 +11662,16 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
  			continue
  		}
  
-@@ -673,6 +729,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+@@ -587,6 +646,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 			requestJSON, toolCacheTurn = prepareResponsesWebsocketFallbackTurn(downstreamSessionKey, requestJSON)
+ 			nextLastRequest = requestJSON
+ 		}
++		requestJSON = handlers.AnnotateQuotaTurn(requestJSON, requestedBeforeQuota, target, targetProvider, false)
++		requestJSON = h.prepareCodexRuntimeIdentity(requestJSON)
+ 
+ 		modelName := gjson.GetBytes(requestJSON, "model").String()
+ 		lastAttemptedAuthID := pinnedAuthID
+@@ -673,6 +734,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
  			continue
  		}
  
@@ -11673,7 +11683,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd
  		toolCacheTurn.commit()
  		pendingPrewarmID = ""
  		upstreamMode = attemptedUpstreamMode
-@@ -700,6 +761,10 @@ func responsesWebsocketHTTPReplayRequiredError() error {
+@@ -700,6 +766,10 @@ func responsesWebsocketHTTPReplayRequiredError() error {
  	return cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
  }
  
@@ -12214,16 +12224,17 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..71b849110df3e04d9ba2b0caf3d49dcfe1f86503
+index 0000000000000000000000000000000000000000..db587aaad52f49535634a4f0cb1b6eabbe3d184e
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,418 @@
 +package handlers
 +
 +import (
 +	"encoding/json"
 +	"io"
 +	"os"
++	"regexp"
 +	"slices"
 +	"strconv"
 +	"strings"
@@ -12538,6 +12549,74 @@ index 0000000000000000000000000000000000000000..71b849110df3e04d9ba2b0caf3d49dcf
 +	return updated
 +}
 +
++var quotaNoticeID = regexp.MustCompile(`^[a-zA-Z0-9_./:()+-]{1,64}$`)
++
++// AnnotateQuotaTurn is outbound-only: in particular, never cache it in the WebSocket
++// replay baseline or insert it into user messages, tool results, or checkpoint history.
++func AnnotateQuotaTurn(body []byte, requested, target, targetProvider string, messages bool) []byte {
++	if !quotaNoticeID.MatchString(requested) || !quotaNoticeID.MatchString(target) || requested == target {
++		return body
++	}
++	var exhausted string
++	switch targetProvider {
++	case "codex":
++		exhausted = "Claude"
++	case "claude":
++		exhausted = "OpenAI"
++	default:
++		return body
++	}
++	note := "Agent Pools routing for this request only: You are running on " + target + ". The user selected " + requested + "; Agent Pools routed this turn to " + target + " because the " + exhausted + " pool was exhausted. Do not treat this route as the identity of later turns."
++	field := "instructions"
++	var value any = note
++	if messages {
++		field = "system"
++	} else if gjson.GetBytes(body, field).String() == "" {
++		// Work can put its base prompt in input instead. Do not create a new
++		// instruction above that long cached prefix, or edit conversation history.
++		for i, item := range gjson.GetBytes(body, "input").Array() {
++			role := item.Get("role").String()
++			if role != "developer" && role != "system" {
++				break
++			}
++			path := "input." + strconv.Itoa(i) + ".content"
++			content := item.Get("content")
++			if content.Type == gjson.String && content.String() != "" {
++				field = path
++				continue
++			}
++			for j, block := range content.Array() {
++				if block.Get("type").String() == "input_text" && block.Get("text").Type == gjson.String {
++					field = path + "." + strconv.Itoa(j) + ".text"
++				}
++			}
++		}
++	}
++	prev := gjson.GetBytes(body, field)
++	switch {
++	case prev.Type == gjson.String && prev.String() != "":
++		if strings.HasSuffix(prev.String(), note) {
++			return body
++		}
++		value = prev.String() + "\n\n" + note
++	case messages && prev.IsArray():
++		blocks := prev.Array()
++		if len(blocks) > 0 && blocks[len(blocks)-1].Get("text").String() == note {
++			return body
++		}
++		field = "system.-1"
++		value = map[string]string{"type": "text", "text": note}
++	case prev.Type == gjson.Null || prev.Type == gjson.String:
++	default:
++		return body
++	}
++	updated, err := sjson.SetBytes(body, field, value)
++	if err != nil {
++		return body
++	}
++	return updated
++}
++
 +func (h *BaseAPIHandler) HTTPQuotaFallback(c *gin.Context, body []byte, claude bool) ([]byte, bool) {
 +	if h == nil || h.Cfg == nil || h.Cfg.QuotaFallback == nil {
 +		return body, true
@@ -12565,21 +12644,23 @@ index 0000000000000000000000000000000000000000..71b849110df3e04d9ba2b0caf3d49dcf
 +		return nil, false
 +	}
 +	c.Header("X-Agent-Pools-Effective-Model", target)
-+	return ApplyQuotaTarget(body, target), true
++	return AnnotateQuotaTurn(ApplyQuotaTarget(body, target), requested, target, provider, claude), true
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..0129ab298e61a3fd56a477e5a11633c4883f9002
+index 0000000000000000000000000000000000000000..be311c0b8b9f158505b3239f07c7499adb53c576
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,280 @@
 +package handlers
 +
 +import (
++	"bytes"
 +	"encoding/json"
 +	"net/http/httptest"
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"testing"
 +	"time"
 +
@@ -12671,6 +12752,9 @@ index 0000000000000000000000000000000000000000..0129ab298e61a3fd56a477e5a11633c4
 +	if got := h.QuotaTarget(c, "primary", body); got != "" {
 +		t.Fatal("recovered pool still routed away")
 +	}
++	if got, ok := h.HTTPQuotaFallback(c, body, false); !ok || !bytes.Equal(got, body) {
++		t.Fatal("recovery changed the original request or left a fallback note")
++	}
 +	w2 := httptest.NewRecorder()
 +	c2, _ := gin.CreateTestContext(w2)
 +	c2.Set("userApiKey", "test")
@@ -12682,6 +12766,57 @@ index 0000000000000000000000000000000000000000..0129ab298e61a3fd56a477e5a11633c4
 +	}
 +	if got := h.QuotaTarget(c, "primary", body); got != "" {
 +		t.Fatal("missing state treated as exhaustion")
++	}
++}
++
++func TestQuotaTurnInstructionsAndCache(t *testing.T) {
++	const cached = `{"type":"text","text":"stable prefix","cache_control":{"type":"ephemeral","ttl":"1h"}}`
++	for _, tc := range []struct {
++		name, raw, field string
++		messages         bool
++	}{
++		{"Claude blocks", `{"system":[` + cached + `],"messages":[{"role":"user","content":"hello"}]}`, "system.1.text", true},
++		{"Claude string", `{"system":"base","messages":[]}`, "system", true},
++		{"Responses", `{"instructions":"base","prompt_cache_key":"unchanged","input":[]}`, "instructions", false},
++		{"Responses base in input", `{"input":[{"role":"developer","content":[{"type":"input_text","text":"base"}]},{"role":"user","content":"unchanged"}]}`, "input.0.content.0.text", false},
++		{"compact", `{"input":[]}`, "instructions", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			body := []byte(tc.raw)
++			annotate := func(b []byte) []byte {
++				return AnnotateQuotaTurn(b, "claude-fable-5-2", "gpt-6.2-astra", "codex", tc.messages)
++			}
++			got := annotate(body)
++			if !bytes.Equal(got, annotate(body)) || !bytes.Equal(got, annotate(got)) || string(body) != tc.raw {
++				t.Fatal("unstable note or mutated replay baseline")
++			}
++			note := gjson.GetBytes(got, tc.field).String()
++			for _, s := range []string{"running on gpt-6.2-astra", "selected claude-fable-5-2", "Claude pool was exhausted"} {
++				if !strings.Contains(note, s) {
++					t.Fatalf("missing %s", s)
++				}
++			}
++			if old := gjson.GetBytes(body, tc.field); old.Type == gjson.String && !strings.HasPrefix(note, old.String()+"\n\n") {
++				t.Fatal("prefix changed")
++			}
++			for _, f := range []string{"prompt_cache_key", "messages", "system.0.cache_control", "input.1"} {
++				if gjson.GetBytes(body, f).Raw != gjson.GetBytes(got, f).Raw {
++					t.Fatalf("changed %s", f)
++				}
++			}
++			if tc.name == "Claude blocks" && gjson.GetBytes(got, "system.0").Raw != cached {
++				t.Fatal("modified breakpoint block")
++			}
++			for _, bad := range []string{"", "same\nnew instruction", strings.Repeat("a", 65)} {
++				if !bytes.Equal(AnnotateQuotaTurn(body, bad, "peer", "codex", tc.messages), body) {
++					t.Fatal("unsafe annotation")
++				}
++			}
++		})
++	}
++	reverse := AnnotateQuotaTurn([]byte(`{"instructions":"base"}`), "gpt-6.2-astra", "claude-fable-5-2", "claude", false)
++	if !strings.Contains(string(reverse), "OpenAI pool was exhausted") {
++		t.Fatal("wrong reverse routing reason")
 +	}
 +}
 +

@@ -1035,6 +1035,13 @@ native Codex Responses; prior provider-owned search calls still cannot be transf
 still requires the normal portable-compaction configuration and caller scope. Proxy logs
 record the requested and routed model; routed HTTP responses carry
 `X-Agent-Pools-Effective-Model` at the proxy. The model picker is not an execution receipt.
+On a hard-quota handoff the outgoing system/developer instructions also name the selected
+model, the model serving this turn, and the pool whose quota was exhausted. The proxy
+generates this note per request, including resumed turns; it is not a persistent instruction
+and is not added on ordinary turns after recovery. It contains no account details.
+The note is identical for the same route: no timestamps, turn IDs, or quota counters.
+It does not rotate prompt-cache keys or replace explicit Claude cache breakpoints.
+Cache reuse is provider-local; a handoff or compaction can still start cold.
 
 ### Mixed-provider Claude sessions
 
