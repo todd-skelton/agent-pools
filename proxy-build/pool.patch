@@ -12224,10 +12224,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..db587aaad52f49535634a4f0cb1b6eabbe3d184e
+index 0000000000000000000000000000000000000000..819b3a7ccefd7c842e6fb015b5f7def2906f4bd1
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,434 @@
 +package handlers
 +
 +import (
@@ -12500,7 +12500,23 @@ index 0000000000000000000000000000000000000000..db587aaad52f49535634a4f0cb1b6eab
 +					return false
 +				}
 +				for k, field := range t.Map() {
-+					if k != "type" && !(k == "external_web_access" && (field.Type == gjson.True || field.Type == gjson.False)) {
++					switch k {
++					case "type":
++					case "external_web_access":
++						if field.Type != gjson.True && field.Type != gjson.False {
++							return false
++						}
++					case "search_content_types":
++						modes := field.Array()
++						if !field.IsArray() || len(modes) == 0 || len(modes) > 2 {
++							return false
++						}
++						for _, mode := range modes {
++							if mode.Type != gjson.String || (mode.Str != "text" && mode.Str != "image") {
++								return false
++							}
++						}
++					default:
 +						return false
 +					}
 +				}
@@ -12648,10 +12664,10 @@ index 0000000000000000000000000000000000000000..db587aaad52f49535634a4f0cb1b6eab
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..be311c0b8b9f158505b3239f07c7499adb53c576
+index 0000000000000000000000000000000000000000..52210b9e857ce912f9cd79e4c46801e6d60d4f17
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,284 @@
 +package handlers
 +
 +import (
@@ -12896,6 +12912,10 @@ index 0000000000000000000000000000000000000000..be311c0b8b9f158505b3239f07c7499a
 +	}{
 +		{`{"input":[],"tools":[{"type":"web_search","external_web_access":false}]}`, true},
 +		{`{"input":[],"tools":[{"type":"web_search","external_web_access":true}]}`, true},
++		{`{"input":[],"tools":[{"type":"web_search","external_web_access":false,"search_content_types":["text","image"]}]}`, true},
++		{`{"input":[],"tools":[{"type":"web_search","search_content_types":["audio"]}]}`, false},
++		{`{"input":[],"tools":[{"type":"web_search","search_content_types":"text"}]}`, false},
++		{`{"input":[],"tools":[{"type":"web_search","search_content_types":[{"file_id":"prior"}]}]}`, false},
 +		{`{"input":[],"tools":[{"type":"web_search","resource_id":"old"}]}`, false},
 +		{`{"input":[],"tools":[{"type":"web_search","external_web_access":"false"}]}`, false},
 +		{`{"messages":[],"tools":[{"type":"web_search"}]}`, false},
