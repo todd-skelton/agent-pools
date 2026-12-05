@@ -1029,7 +1029,13 @@ preferred model again. A first rejection before the quota poll catches up is not
 No partial reply or issued tool call is replayed. Stateless HTTP clients using a mapped
 selection (or a tier-enabled key) must supply full history instead of a previous response or thread handle, even
 after recovery; a live WebSocket can keep its own provider affinity. Nonportable context (such as signed thinking or
-provider-owned resources) or unsupported tools cannot be handed off. A Responses request
+provider-owned resources) or unsupported tools cannot be handed off unchanged. For an
+existing Claude Messages conversation falling back to Codex, the proxy builds a temporary
+visible-history copy. It omits assistant thinking and signatures, keeps visible text and
+completed tool calls/results in order, and renders deferred tool references inside those
+results as names, not callable capabilities. Open, duplicate or unmatched calls and
+unknown provider-owned blocks still stop the handoff. The proxy never edits the original
+thread, repeats a tool execution, or uses a generated summary for this conversion. A Responses request
 can include the desktop's standard web-search declaration when the destination speaks
 native Codex Responses; prior provider-owned search calls still cannot be transferred. A checkpoint
 still requires the normal portable-compaction configuration and caller scope. Proxy logs

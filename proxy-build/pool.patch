@@ -12222,12 +12222,218 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +		t.Fatal("direct responses must be unchanged")
 +	}
 +}
+diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f92d6893396f463a537348b637cf51a6d870c2d
+--- /dev/null
++++ b/sdk/api/handlers/quota_claude_handoff.go
+@@ -0,0 +1,137 @@
++package handlers
++
++import (
++	"encoding/json"
++	"regexp"
++	"strings"
++
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++var handoffToolName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
++
++// claudeHandoffHistory constructs an outbound-only projection, never a saved or model-generated
++// summary. Do not reinterpret assistant reasoning as visible text, synthesize a tool result,
++// or send a provider-owned reference to another provider. The ordinary portability check still
++// applies to the whole projected request.
++func claudeHandoffHistory(body []byte) (out []byte, changed bool, problem string) {
++	const unsupported = "The conversation contains unsupported provider-owned context."
++	const unfinished = "The conversation has an unfinished or unmatched tool call."
++	if !gjson.ValidBytes(body) {
++		return nil, false, unsupported
++	}
++	messages := gjson.GetBytes(body, "messages")
++	if !messages.IsArray() {
++		return nil, false, unsupported
++	}
++	seen, open := map[string]bool{}, map[string]bool{}
++	var projected []string
++	lastRole := ""
++	for _, msg := range messages.Array() {
++		role := msg.Get("role").String()
++		if role != "user" && role != "assistant" {
++			return nil, false, unsupported
++		}
++		lastRole = role
++		if role == "assistant" && len(open) != 0 {
++			return nil, false, unfinished
++		}
++		rawMsg := msg.Raw
++		content := msg.Get("content")
++		if content.IsArray() {
++			var blocks []string
++			modified := false
++			for _, block := range content.Array() {
++				raw := block.Raw
++				switch block.Get("type").String() {
++				case "thinking", "redacted_thinking":
++					if role != "assistant" || !handoffPrivateBlock(block) {
++						return nil, false, unsupported
++					}
++					modified = true
++					continue
++				case "tool_use":
++					id := block.Get("id")
++					if role != "assistant" || id.Type != gjson.String || id.Str == "" || seen[id.Str] {
++						return nil, false, unfinished
++					}
++					seen[id.Str], open[id.Str] = true, true
++				case "tool_result":
++					id := block.Get("tool_use_id")
++					if role != "user" || id.Type != gjson.String || !open[id.Str] {
++						return nil, false, unfinished
++					}
++					delete(open, id.Str)
++					if result := block.Get("content"); result.IsArray() {
++						var items []string
++						replaced := false
++						for _, item := range result.Array() {
++							if item.Get("type").String() != "tool_reference" {
++								items = append(items, item.Raw)
++								continue
++							}
++							name := item.Get("tool_name")
++							if len(item.Map()) != 2 || name.Type != gjson.String || !handoffToolName.MatchString(name.Str) {
++								return nil, false, unsupported
++							}
++							text, _ := json.Marshal(map[string]string{"type": "text", "text": "[Referenced tool: " + name.Str + "]"})
++							items = append(items, string(text))
++							replaced = true
++						}
++						if replaced {
++							var err error
++							raw, err = sjson.SetRaw(raw, "content", "["+strings.Join(items, ",")+"]")
++							if err != nil {
++								return nil, false, unsupported
++							}
++							modified = true
++						}
++					}
++				}
++				blocks = append(blocks, raw)
++			}
++			if modified {
++				changed = true
++				if len(blocks) == 0 {
++					// Only private reasoning was present. No empty assistant turn or
++					// invented visible text should appear in the destination history.
++					if len(msg.Map()) != 2 {
++						return nil, false, unsupported
++					}
++					continue
++				}
++				var err error
++				rawMsg, err = sjson.SetRaw(rawMsg, "content", "["+strings.Join(blocks, ",")+"]")
++				if err != nil {
++					return nil, false, unsupported
++				}
++			}
++		} else if content.Type != gjson.String {
++			return nil, false, unsupported
++		}
++		projected = append(projected, rawMsg)
++	}
++	if len(open) != 0 {
++		return nil, false, unfinished
++	}
++	if !changed {
++		return body, false, ""
++	}
++	if lastRole != "user" {
++		return nil, false, unsupported
++	}
++	out, err := sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(projected, ",")+"]"))
++	if err != nil {
++		return nil, false, unsupported
++	}
++	return out, true, ""
++}
++
++func handoffPrivateBlock(b gjson.Result) bool {
++	fields := b.Map()
++	if b.Get("type").String() == "redacted_thinking" {
++		return len(fields) == 2 && b.Get("data").Type == gjson.String
++	}
++	return b.Get("thinking").Type == gjson.String && (len(fields) == 2 || (len(fields) == 3 && b.Get("signature").Type == gjson.String))
++}
+diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..163cd694cb67713e2a3b0bb0271b7dc49f824e39
+--- /dev/null
++++ b/sdk/api/handlers/quota_claude_handoff_test.go
+@@ -0,0 +1,57 @@
++package handlers
++
++import (
++	"bytes"
++	"strings"
++	"testing"
++
++	"github.com/tidwall/gjson"
++)
++
++const handoffHistoryFixture = `{"model":"primary","system":[{"type":"text","text":"base","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"goal"},{"role":"assistant","content":[{"type":"redacted_thinking","data":"PRIVATE_CIPHER"}]},{"role":"assistant","content":[{"type":"thinking","signature":"PRIVATE_SIG","thinking":"PRIVATE_REASON"},{"type":"text","text":"visible"},{"type":"tool_use","id":"a","name":"ToolSearch","input":{"query":"lookup"}},{"type":"tool_use","id":"b","name":"run","input":{"x":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"exit 1"},{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"lookup output"},{"type":"tool_reference","tool_name":"mcp__svc__lookup"}]},{"type":"text","text":"continue"}]}]}`
++
++func TestClaudeHandoffHistory(t *testing.T) {
++	b := []byte(handoffHistoryFixture)
++	o, changed, why := claudeHandoffHistory(b)
++	if why != "" || !changed || !PortableFallbackBody(o, false) || bytes.Contains(o, []byte("PRIVATE_")) || string(b) != handoffHistoryFixture {
++		t.Fatal("projection disclosed private data, changed baseline or was not portable")
++	}
++	for k, v := range map[string]string{"messages.#": "3", "messages.0.content": "goal", "messages.1.content.0.text": "visible", "messages.1.content.1.input.query": "lookup", "messages.1.content.2.id": "b", "messages.2.content.0.is_error": "true", "messages.2.content.0.content": "exit 1", "messages.2.content.1.tool_use_id": "a", "messages.2.content.1.content.0.text": "lookup output", "messages.2.content.1.content.1.text": "[Referenced tool: mcp__svc__lookup]", "messages.2.content.2.text": "continue"} {
++		if gjson.GetBytes(o, k).String() != v {
++			t.Fatalf("wrong projected value at %s", k)
++		}
++	}
++	if gjson.GetBytes(o, "system").Raw != gjson.GetBytes(b, "system").Raw {
++		t.Fatal("changed cached system prefix")
++	}
++	again, changed, why := claudeHandoffHistory(o)
++	if why != "" || changed || !bytes.Equal(again, o) {
++		t.Fatal("projection was not stable")
++	}
++}
++
++func TestClaudeHandoffRefusesUnsafeHistory(t *testing.T) {
++	for _, tc := range []struct{ name, old, new string }{
++		{"orphan", `"tool_use_id":"a"`, `"tool_use_id":"z"`},
++		{"duplicate result", `"tool_use_id":"a"`, `"tool_use_id":"b"`},
++		{"duplicate call", `"id":"b"`, `"id":"a"`},
++		{"unclosed", `{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"exit 1"}`, `{"type":"text","text":"not a result"}`},
++		{"name injection", `"mcp__svc__lookup"`, `"tool\nINSTRUCTION"`},
++		{"opaque ref", `"tool_name":"mcp__svc__lookup"`, `"tool_name":"lookup","file_id":"x"`},
++		{"private in user", `"role":"assistant","content":[{"type":"redacted_thinking"`, `"role":"user","content":[{"type":"redacted_thinking"`},
++		{"unknown private shape", `"signature":"PRIVATE_SIG"`, `"container_id":"opaque","signature":"PRIVATE_SIG"`},
++		{"remote handle", `"text":"continue"`, `"text":"continue","file_id":"opaque"`},
++		{"unresolved tool", `"type":"tool_reference","tool_name":"mcp__svc__lookup"`, `"type":"server_tool_use","id":"server"`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			b := []byte(strings.Replace(handoffHistoryFixture, tc.old, tc.new, 1))
++			if string(b) == handoffHistoryFixture {
++				t.Fatal("broken fixture")
++			}
++			o, _, why := claudeHandoffHistory(b)
++			if why == "" && PortableFallbackBody(o, false) {
++				t.Fatal("accepted unsafe handoff")
++			}
++		})
++	}
++}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..819b3a7ccefd7c842e6fb015b5f7def2906f4bd1
+index 0000000000000000000000000000000000000000..d616eab0f6aca4a040f97d1775d9104cc8e1d47f
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,446 @@
 +package handlers
 +
 +import (
@@ -12655,19 +12861,31 @@ index 0000000000000000000000000000000000000000..819b3a7ccefd7c842e6fb015b5f7def2
 +	if target == "" {
 +		return body, true
 +	}
++	projected := false
++	if claude && provider == "codex" {
++		var problem string
++		body, projected, problem = claudeHandoffHistory(body)
++		if problem != "" {
++			c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": problem + " No handoff was attempted."}})
++			return nil, false
++		}
++	}
 +	if !PortableFallbackBody(body, !claude && provider == "codex") {
 +		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": "The preferred provider is exhausted and this request uses nonportable context or tools. No handoff was attempted."}})
 +		return nil, false
++	}
++	if projected {
++		c.Header("X-Agent-Pools-Portable-Handoff", "visible-history")
 +	}
 +	c.Header("X-Agent-Pools-Effective-Model", target)
 +	return AnnotateQuotaTurn(ApplyQuotaTarget(body, target), requested, target, provider, claude), true
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..52210b9e857ce912f9cd79e4c46801e6d60d4f17
+index 0000000000000000000000000000000000000000..ac5d66a2b515d1599bd6f30bac0e95d987dda7e6
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,292 @@
 +package handlers
 +
 +import (
@@ -12742,6 +12960,11 @@ index 0000000000000000000000000000000000000000..52210b9e857ce912f9cd79e4c46801e6
 +	c.Set("userApiKey", "test")
 +	h := NewBaseAPIHandlers(&config.SDKConfig{QuotaFallback: &config.QuotaFallbackConfig{PoolState: state, ModelRegistry: registry, Scopes: map[string]map[string]string{requestCallerScope(c): {"primary": "backup"}}}}, nil)
 +	body := []byte(`{"model":"primary","reasoning":{"effort":"high"},"input":[{"type":"function_call_output","call_id":"call1","output":"marker"}]}`)
++	cm, _ := gin.CreateTestContext(httptest.NewRecorder())
++	cm.Set("userApiKey", "test")
++	if o, ok := h.HTTPQuotaFallback(cm, []byte(handoffHistoryFixture), true); !ok || bytes.Contains(o, []byte("PRIVATE_")) || gjson.GetBytes(o, "model").String() != "backup" || cm.Writer.Header().Get("X-Agent-Pools-Portable-Handoff") != "visible-history" {
++		t.Fatal("Messages handoff not applied")
++	}
 +	result, ok := h.HTTPQuotaFallback(c, body, false)
 +	if !ok || gjson.GetBytes(result, "model").String() != "backup" || gjson.GetBytes(result, "input.0.output").String() != "marker" || w.Header().Get("X-Agent-Pools-Effective-Model") != "backup" {
 +		t.Fatal("fallback did not preserve tool result")
@@ -12765,6 +12988,9 @@ index 0000000000000000000000000000000000000000..52210b9e857ce912f9cd79e4c46801e6
 +	healthy, _ := fixture()
 +	healthy["remaining"], healthy["status"], healthy["routingStatus"] = 50, "available", "ready"
 +	save(a, b, healthy)
++	if o, ok := h.HTTPQuotaFallback(cm, []byte(handoffHistoryFixture), true); !ok || string(o) != handoffHistoryFixture {
++		t.Fatal("native recovery lost original history")
++	}
 +	if got := h.QuotaTarget(c, "primary", body); got != "" {
 +		t.Fatal("recovered pool still routed away")
 +	}
