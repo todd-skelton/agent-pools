@@ -987,24 +987,31 @@ Responses compaction and Responses WebSockets) to a different model **before dis
 This is off by default. It applies to inference sent through Agent Pools, not to hosted
 desktop chats that bypass it. The client keeps its requested model selection.
 
-Configure exact model pairs in the proxy YAML, for each authenticated ingress key allowed
+Enable same-tier fallback in the proxy YAML for each authenticated ingress key allowed
 to send conversations to the other provider:
 
 ```yaml
 quota-fallback:
   pool-state: /path/to/install/state/pool-state.json
   model-registry: /path/to/install/state/model-registry.json
-  scopes:
-    "<caller-scope>":
-      "<preferred Claude model ID>": "<approved GPT model ID>"
+  tier-scopes:
+    "<caller-scope>": true
 ```
+
+The pairs work in both directions: **Fable / Astra**, **Opus / Sol**, **Sonnet / Terra**,
+and **Haiku / Luna**. Each side resolves through its family's current registry entry.
+If a peer is absent, retired, or has no usable account for the requested effort, the
+proxy does not cross tiers or change the effort. A promoted successor in the same family
+needs no configuration change.
 
 Use the actual proxy key's caller scope (lowercase hex SHA-256 of
 `cli-proxy-api:caller-scope:v1`, one NUL byte, then the key), **not** the API key in this
 mapping. An ingress relay that replaces clients' keys with one shared key opts in **all**
 clients of that relay: do not enable that scope for callers with different data-sharing
 requirements. Keep WebSocket authentication enabled. Do not change a client's sign-in.
-Remove the mapping to disable substitution. A reverse mapping is optional and independent.
+Remove the scope to disable tier fallback. The older one-way exact-ID mappings under
+`scopes.<caller-scope>` remain supported for callers not using tier fallback. An enabled
+tier scope takes precedence over any exact-ID mapping for the same key.
 
 The decision uses the pool's measurements, not a forecast or an arbitrary HTTP 429. All
 enabled accounts of the preferred provider must have a fresh, exhausted, blocked *common*
@@ -1015,7 +1022,7 @@ the destination. Recheck on every request: after recovery, a self-contained turn
 preferred model again. A first rejection before the quota poll catches up is not retried.
 
 No partial reply or issued tool call is replayed. Stateless HTTP clients using a mapped
-selection must supply full history instead of a previous response or thread handle, even
+selection (or a tier-enabled key) must supply full history instead of a previous response or thread handle, even
 after recovery; a live WebSocket can keep its own provider affinity. Nonportable context (such as signed thinking or
 provider-owned resources) or unsupported tools cannot be handed off. A Responses checkpoint
 still requires the normal portable-compaction configuration and caller scope. Proxy logs

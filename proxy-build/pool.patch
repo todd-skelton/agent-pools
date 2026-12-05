@@ -1658,7 +1658,7 @@ index 18ef558e29f2495a3f1b742bbdd0b632b7d2036e..00d1ea86893555cc8af93edc7ebd1a1e
  	LiveMediaRelay CodexLiveMediaRelayConfig `yaml:"live-media-relay" json:"live-media-relay"`
  }
 diff --git a/internal/config/sdk_config.go b/internal/config/sdk_config.go
-index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..565c4f4d065637b4ca1f1eff0d2a3d2031e2710c 100644
+index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..c851a2568f788401bab181ab6e8bef3f5e229e66 100644
 --- a/internal/config/sdk_config.go
 +++ b/internal/config/sdk_config.go
 @@ -6,6 +6,8 @@ package config
@@ -1697,7 +1697,7 @@ index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..565c4f4d065637b4ca1f1eff0d2a3d20
  	// PassthroughHeaders controls whether upstream response headers are forwarded to downstream clients.
  	// Default is false (disabled).
  	PassthroughHeaders bool `yaml:"passthrough-headers" json:"passthrough-headers"`
-@@ -66,6 +82,12 @@ type SDKConfig struct {
+@@ -66,6 +82,13 @@ type SDKConfig struct {
  	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
  }
  
@@ -1705,6 +1705,7 @@ index 1c5a1bb63e8a648a9f88fe9f1c877e1b1845e46e..565c4f4d065637b4ca1f1eff0d2a3d20
 +	PoolState     string                       `yaml:"pool-state" json:"pool-state"`
 +	ModelRegistry string                       `yaml:"model-registry" json:"model-registry"`
 +	Scopes        map[string]map[string]string `yaml:"scopes" json:"scopes"`
++	TierScopes    map[string]bool              `yaml:"tier-scopes,omitempty" json:"tier-scopes,omitempty"`
 +}
 +
  // ClaudeCodeConfig configures Claude Code compatibility behavior.
@@ -12213,16 +12214,17 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..513643bd57478dffd1a332d474308262c0093a18
+index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0bdd8213c
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,333 @@
 +package handlers
 +
 +import (
 +	"encoding/json"
 +	"io"
 +	"os"
++	"slices"
 +	"strconv"
 +	"strings"
 +	"time"
@@ -12304,45 +12306,93 @@ index 0000000000000000000000000000000000000000..513643bd57478dffd1a332d474308262
 +	return err == nil && len(b) <= limit && json.Unmarshal(b, out) == nil
 +}
 +
-+func (h *BaseAPIHandler) configuredQuotaTarget(c *gin.Context, requested string) string {
-+	if h == nil || h.Cfg == nil || h.Cfg.QuotaFallback == nil {
++type quotaModel struct {
++	Role, Family, Provider string
++	AdmittedEfforts        []string
++	UsableAccountsByEffort map[string][]string
++}
++
++type quotaCatalog struct {
++	Models   map[string]quotaModel
++	Families map[string]struct{ Current, Provider string }
++}
++
++// Family membership and promotion come from the registry, never model-name parsing.
++func (catalog *quotaCatalog) tierPeer(requested string) string {
++	a := catalog.Models[requested]
++	f := catalog.Families[a.Family]
++	if requested == "" || f.Current != requested || f.Provider != a.Provider || a.Role != "current" {
 +		return ""
++	}
++	for _, pair := range [...][2]string{{"fable", "astra"}, {"opus", "sol"}, {"sonnet", "terra"}, {"haiku", "luna"}} {
++		var peer, provider string
++		switch {
++		case a.Family == pair[0] && a.Provider == "claude":
++			peer, provider = pair[1], "codex"
++		case a.Family == pair[1] && a.Provider == "codex":
++			peer, provider = pair[0], "claude"
++		default:
++			continue
++		}
++		f := catalog.Families[peer]
++		b := catalog.Models[f.Current]
++		if f.Provider == provider && b.Provider == provider && b.Family == peer && b.Role == "current" {
++			return f.Current
++		}
++	}
++	return ""
++}
++
++func (h *BaseAPIHandler) quotaSelection(c *gin.Context, requested string) (string, bool) {
++	if h == nil || h.Cfg == nil || h.Cfg.QuotaFallback == nil {
++		return "", false
 +	}
 +	scope := requestCallerScope(c)
-+	target := h.Cfg.QuotaFallback.Scopes[scope][requested]
-+	if scope == "" || target == "" || target == requested {
-+		return ""
++	if scope == "" {
++		return "", false
 +	}
-+	return target
++	if h.Cfg.QuotaFallback.TierScopes[scope] {
++		return "", true
++	}
++	target := h.Cfg.QuotaFallback.Scopes[scope][requested]
++	if target == requested {
++		return "", false
++	}
++	return target, false
 +}
 +
 +// QuotaTarget is evaluated before dispatch, never as a retry of a partial response.
 +// The selector remains authoritative for the chosen model and its accounts.
 +func (h *BaseAPIHandler) QuotaTarget(c *gin.Context, requested string, body []byte) string {
-+	target := h.configuredQuotaTarget(c, requested)
-+	if target == "" {
++	target, tiers := h.quotaSelection(c, requested)
++	if target == "" && !tiers {
 +		return ""
 +	}
 +	cfg := h.Cfg.QuotaFallback
-+	var catalog struct {
-+		Models map[string]struct {
-+			Role, Provider  string
-+			AdmittedEfforts []string
-+		}
-+	}
++	var catalog quotaCatalog
 +	if !readFallbackJSON(cfg.ModelRegistry, &catalog) {
 +		return ""
++	}
++	if tiers {
++		target = catalog.tierPeer(requested)
++		if target == "" {
++			return ""
++		}
 +	}
 +	a, b := catalog.Models[requested], catalog.Models[target]
 +	if a.Role != "current" || b.Role != "current" || len(a.AdmittedEfforts) == 0 || len(b.AdmittedEfforts) == 0 ||
 +		!(a.Provider == "claude" && b.Provider == "codex" || a.Provider == "codex" && b.Provider == "claude") {
 +		return ""
 +	}
++	usable := func(level string) bool { return !tiers || len(b.UsableAccountsByEffort[level]) > 0 }
++	if !slices.ContainsFunc(b.AdmittedEfforts, usable) {
++		return ""
++	}
 +	for _, key := range []string{"output_config.effort", "reasoning.effort"} {
 +		if e := gjson.GetBytes(body, key); e.Exists() {
 +			found := false
 +			for _, level := range b.AdmittedEfforts {
-+				if e.Type == gjson.String && level == e.String() {
++				if e.Type == gjson.String && level == e.String() && usable(level) {
 +					found = true
 +				}
 +			}
@@ -12477,7 +12527,7 @@ index 0000000000000000000000000000000000000000..513643bd57478dffd1a332d474308262
 +		return body, true
 +	}
 +	requested := gjson.GetBytes(body, "model").String()
-+	if h.configuredQuotaTarget(c, requested) == "" {
++	if exact, tiers := h.quotaSelection(c, requested); exact == "" && !tiers {
 +		return body, true
 +	}
 +	// Stateless HTTP has no receipt for which provider owns an incoming ID.
@@ -12503,10 +12553,10 @@ index 0000000000000000000000000000000000000000..513643bd57478dffd1a332d474308262
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..abc761dfceb5dcf8bad0bb0df3cfdc21a206e327
+index 0000000000000000000000000000000000000000..e2e4fba6a7cdd821b856fa40d072993da8c6a0d6
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,205 @@
 +package handlers
 +
 +import (
@@ -12617,6 +12667,75 @@ index 0000000000000000000000000000000000000000..abc761dfceb5dcf8bad0bb0df3cfdc21
 +	if got := h.QuotaTarget(c, "primary", body); got != "" {
 +		t.Fatal("missing state treated as exhaustion")
 +	}
++}
++
++func TestTierQuotaFallback(t *testing.T) {
++	dir := t.TempDir()
++	state, reg := filepath.Join(dir, "state.json"), filepath.Join(dir, "catalog.json")
++	put := func(path string, v any) {
++		t.Helper()
++		raw, err := json.Marshal(v)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(path, raw, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	models, families := map[string]quotaModel{}, map[string]map[string]string{}
++	promote := func(family, provider, id string) {
++		families[family] = map[string]string{"current": id, "provider": provider}
++		models[id] = quotaModel{Role: "current", Family: family, Provider: provider, AdmittedEfforts: []string{"medium", "high"}, UsableAccountsByEffort: map[string][]string{"high": {"usable"}}}
++	}
++	save := func() { put(reg, map[string]any{"models": models, "families": families}) }
++	pairs := [][2]string{{"fable", "astra"}, {"opus", "sol"}, {"terra", "sonnet"}, {"luna", "haiku"}}
++	for _, name := range []string{"fable", "opus", "sonnet", "haiku"} {
++		promote(name, "claude", "id-"+name)
++	}
++	for _, name := range []string{"astra", "sol", "terra", "luna"} {
++		promote(name, "codex", "id-"+name)
++	}
++	save()
++	c, _ := gin.CreateTestContext(httptest.NewRecorder())
++	c.Set("userApiKey", "tier-scope")
++	scope := requestCallerScope(c)
++	h := NewBaseAPIHandlers(&config.SDKConfig{QuotaFallback: &config.QuotaFallbackConfig{PoolState: state, ModelRegistry: reg, TierScopes: map[string]bool{scope: true},
++		Scopes: map[string]map[string]string{scope: {"id-sonnet": "id-sol"}}}}, nil)
++	check := func(from, to, effort string) {
++		t.Helper()
++		p := models[from].Provider
++		q := "claude"
++		if p == "claude" {
++			q = "codex"
++		}
++		now := time.Now()
++		put(state, map[string]any{"checkedAt": now, "accounts": []any{
++			map[string]any{"provider": p, "status": "exhausted", "routingStatus": "blocked", "usageUpdatedAt": now, "usageStale": false, "disabled": false, "remaining": 0, "windows": []any{map[string]any{"common": true, "used": 100, "resetAt": now.Add(time.Hour).UnixMilli()}}},
++			map[string]any{"provider": q, "status": "available", "routingStatus": "ready", "usageUpdatedAt": now, "usageStale": false, "disabled": false, "remaining": 50},
++		}})
++		body, _ := json.Marshal(map[string]any{"reasoning": map[string]string{"effort": effort}})
++		if got := h.QuotaTarget(c, from, body); got != to {
++			t.Fatalf("%s/%s -> %q, want %q", from, effort, got, to)
++		}
++	}
++	for _, pair := range pairs {
++		check("id-"+pair[0], "id-"+pair[1], "high")
++		check("id-"+pair[1], "id-"+pair[0], "high")
++	}
++	check("id-opus", "", "low")
++	check("id-opus", "", "medium") // unadmitted, then admitted without a usable account
++	promote("astra", "codex", "successor")
++	save()
++	check("id-fable", "successor", "high")
++	check("id-astra", "", "high")
++	delete(families, "terra")
++	save()
++	check("id-sonnet", "", "high") // no downgrade or conflicting exact override
++	promote("terra", "codex", "new-terra")
++	save()
++	check("id-sonnet", "new-terra", "high")
++	c.Set("userApiKey", "unconfigured")
++	check("id-fable", "", "high")
 +}
 +
 +func TestQuotaFallbackPortableHistory(t *testing.T) {
