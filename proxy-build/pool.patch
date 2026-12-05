@@ -11552,7 +11552,7 @@ index 0000000000000000000000000000000000000000..d39cb17d99352014055ada029306f681
 +}
 \ No newline at end of file
 diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
-index a265db068d461c92c4115f159f78bcfde4aeaed1..3ebe7254077fd8978270d6bddd0b4ed3340d434b 100644
+index a265db068d461c92c4115f159f78bcfde4aeaed1..35ba7bab60e8957c31e8e271865b29dd0f8cc901 100644
 --- a/sdk/api/handlers/openai/openai_responses_websocket.go
 +++ b/sdk/api/handlers/openai/openai_responses_websocket.go
 @@ -336,6 +336,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
@@ -11578,9 +11578,9 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..3ebe7254077fd8978270d6bddd0b4ed3
  			requestModelName = strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
  		}
 +		requestedBeforeQuota := requestModelName
-+		target := h.QuotaTarget(c, requestModelName, payload)
++		target, targetProvider := h.QuotaRoute(c, requestModelName, payload)
 +		delta := responsesWebsocketRequestRequiresCurrentUpstream(payload)
-+		if target != "" && !delta && !handlers.PortableFallbackBody(payload) {
++		if target != "" && !delta && !handlers.PortableFallbackBody(payload, targetProvider == "codex") {
 +			if _, err := writeResponsesWebsocketError(writer, wsTimelineLog, quotaFallbackIncompatible()); err != nil {
 +				return
 +			}
@@ -11637,7 +11637,7 @@ index a265db068d461c92c4115f159f78bcfde4aeaed1..3ebe7254077fd8978270d6bddd0b4ed3
  			continue
  		}
  
-+		if target != "" && !(delta && nativeWebsocketPassthrough && quotaEffective == target) && !handlers.PortableFallbackBody(requestJSON) {
++		if target != "" && !(delta && nativeWebsocketPassthrough && quotaEffective == target) && !handlers.PortableFallbackBody(requestJSON, targetProvider == "codex") {
 +			if _, err := writeResponsesWebsocketError(writer, wsTimelineLog, quotaFallbackIncompatible()); err != nil {
 +				return
 +			}
@@ -12214,10 +12214,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0bdd8213c
+index 0000000000000000000000000000000000000000..71b849110df3e04d9ba2b0caf3d49dcfe1f86503
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,349 @@
 +package handlers
 +
 +import (
@@ -12364,29 +12364,34 @@ index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0
 +// QuotaTarget is evaluated before dispatch, never as a retry of a partial response.
 +// The selector remains authoritative for the chosen model and its accounts.
 +func (h *BaseAPIHandler) QuotaTarget(c *gin.Context, requested string, body []byte) string {
++	model, _ := h.QuotaRoute(c, requested, body)
++	return model
++}
++
++func (h *BaseAPIHandler) QuotaRoute(c *gin.Context, requested string, body []byte) (string, string) {
 +	target, tiers := h.quotaSelection(c, requested)
 +	if target == "" && !tiers {
-+		return ""
++		return "", ""
 +	}
 +	cfg := h.Cfg.QuotaFallback
 +	var catalog quotaCatalog
 +	if !readFallbackJSON(cfg.ModelRegistry, &catalog) {
-+		return ""
++		return "", ""
 +	}
 +	if tiers {
 +		target = catalog.tierPeer(requested)
 +		if target == "" {
-+			return ""
++			return "", ""
 +		}
 +	}
 +	a, b := catalog.Models[requested], catalog.Models[target]
 +	if a.Role != "current" || b.Role != "current" || len(a.AdmittedEfforts) == 0 || len(b.AdmittedEfforts) == 0 ||
 +		!(a.Provider == "claude" && b.Provider == "codex" || a.Provider == "codex" && b.Provider == "claude") {
-+		return ""
++		return "", ""
 +	}
 +	usable := func(level string) bool { return !tiers || len(b.UsableAccountsByEffort[level]) > 0 }
 +	if !slices.ContainsFunc(b.AdmittedEfforts, usable) {
-+		return ""
++		return "", ""
 +	}
 +	for _, key := range []string{"output_config.effort", "reasoning.effort"} {
 +		if e := gjson.GetBytes(body, key); e.Exists() {
@@ -12397,20 +12402,20 @@ index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0
 +				}
 +			}
 +			if !found {
-+				return ""
++				return "", ""
 +			}
 +		}
 +	}
 +	var s fallbackSnapshot
 +	if !readFallbackJSON(cfg.PoolState, &s) || !s.exhausted(a.Provider, b.Provider, time.Now()) {
-+		return ""
++		return "", ""
 +	}
-+	return target
++	return target, b.Provider
 +}
 +
 +// PortableFallbackBody accepts self-contained conversations. Do not silently drop provider-owned
 +// handles, remotely executed tools, or signed/private content during translation.
-+func PortableFallbackBody(body []byte) bool {
++func PortableFallbackBody(body []byte, nativeResponses bool) bool {
 +	if !gjson.ValidBytes(body) {
 +		return false
 +	}
@@ -12477,6 +12482,17 @@ index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0
 +		for _, t := range ts.Array() {
 +			switch t.Get("type").String() {
 +			case "", "function", "custom":
++			case "web_search":
++				// This is a native Responses declaration, not a prior search or resource.
++				// Forward the desktop's exact external-access setting; never translate it.
++				if !nativeResponses || !v.Get("input").IsArray() || !t.IsObject() {
++					return false
++				}
++				for k, field := range t.Map() {
++					if k != "type" && !(k == "external_web_access" && (field.Type == gjson.True || field.Type == gjson.False)) {
++						return false
++					}
++				}
 +			case "namespace":
 +				if !toolsOK(t.Get("tools")) {
 +					return false
@@ -12540,11 +12556,11 @@ index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0
 +		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "previous_response_not_found", "message": "This selection can change providers; resend full conversation input."}})
 +		return nil, false
 +	}
-+	target := h.QuotaTarget(c, requested, body)
++	target, provider := h.QuotaRoute(c, requested, body)
 +	if target == "" {
 +		return body, true
 +	}
-+	if !PortableFallbackBody(body) {
++	if !PortableFallbackBody(body, !claude && provider == "codex") {
 +		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": "The preferred provider is exhausted and this request uses nonportable context or tools. No handoff was attempted."}})
 +		return nil, false
 +	}
@@ -12553,10 +12569,10 @@ index 0000000000000000000000000000000000000000..c074800f94d37e9b6362151d8aae98e0
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2e4fba6a7cdd821b856fa40d072993da8c6a0d6
+index 0000000000000000000000000000000000000000..0129ab298e61a3fd56a477e5a11633c4883f9002
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,224 @@
 +package handlers
 +
 +import (
@@ -12634,7 +12650,7 @@ index 0000000000000000000000000000000000000000..e2e4fba6a7cdd821b856fa40d072993d
 +		t.Fatal("fallback did not preserve tool result")
 +	}
 +	for _, payload := range []string{`{"type":"item_reference","id":"rs_1"}`, `{"type":"reasoning","encrypted_content":"opaque"}`, `{"type":"redacted_thinking","data":"signed"}`} {
-+		if PortableFallbackBody([]byte(`{"input":[` + payload + `]}`)) {
++		if PortableFallbackBody([]byte(`{"input":[`+payload+`]}`), false) {
 +			t.Fatal("opaque input accepted")
 +		}
 +	}
@@ -12738,6 +12754,25 @@ index 0000000000000000000000000000000000000000..e2e4fba6a7cdd821b856fa40d072993d
 +	check("id-fable", "", "high")
 +}
 +
++func TestQuotaFallbackNativeSearchDeclaration(t *testing.T) {
++	for _, tc := range []struct {
++		body string
++		want bool
++	}{
++		{`{"input":[],"tools":[{"type":"web_search","external_web_access":false}]}`, true},
++		{`{"input":[],"tools":[{"type":"web_search","external_web_access":true}]}`, true},
++		{`{"input":[],"tools":[{"type":"web_search","resource_id":"old"}]}`, false},
++		{`{"input":[],"tools":[{"type":"web_search","external_web_access":"false"}]}`, false},
++		{`{"messages":[],"tools":[{"type":"web_search"}]}`, false},
++		{`{"input":[{"type":"web_search_call","id":"old"}],"tools":[{"type":"web_search"}]}`, false},
++		{`{"input":[],"tools":[{"type":"computer_use"}]}`, false},
++	} {
++		if PortableFallbackBody([]byte(tc.body), false) || PortableFallbackBody([]byte(tc.body), true) != tc.want {
++			t.Fatalf("wrong native search declaration decision: %s", tc.body)
++		}
++	}
++}
++
 +func TestQuotaFallbackPortableHistory(t *testing.T) {
 +	for _, tc := range []struct {
 +		name, body string
@@ -12756,7 +12791,7 @@ index 0000000000000000000000000000000000000000..e2e4fba6a7cdd821b856fa40d072993d
 +		{"native Messages checkpoint", `{"messages":[{"role":"assistant","content":[{"type":"compaction","encrypted_content":"unknown"}]}]}`, false},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
-+			if got := PortableFallbackBody([]byte(tc.body)); got != tc.want {
++			if got := PortableFallbackBody([]byte(tc.body), false); got != tc.want {
 +				t.Fatalf("portable=%v; want %v", got, tc.want)
 +			}
 +		})

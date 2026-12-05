@@ -1029,7 +1029,9 @@ preferred model again. A first rejection before the quota poll catches up is not
 No partial reply or issued tool call is replayed. Stateless HTTP clients using a mapped
 selection (or a tier-enabled key) must supply full history instead of a previous response or thread handle, even
 after recovery; a live WebSocket can keep its own provider affinity. Nonportable context (such as signed thinking or
-provider-owned resources) or unsupported tools cannot be handed off. A Responses checkpoint
+provider-owned resources) or unsupported tools cannot be handed off. A Responses request
+can include the desktop's standard web-search declaration when the destination speaks
+native Codex Responses; prior provider-owned search calls still cannot be transferred. A checkpoint
 still requires the normal portable-compaction configuration and caller scope. Proxy logs
 record the requested and routed model; routed HTTP responses carry
 `X-Agent-Pools-Effective-Model` at the proxy. The model picker is not an execution receipt.
