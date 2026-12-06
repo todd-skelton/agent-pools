@@ -258,7 +258,11 @@
     "max",
     "medium"
    ],
-   "quotaUnits": 0.32965528733094573
+   "quotaUnits": 0.20301577670477985,
+   "quotaUnitsByProvider": {
+    "claude": 0.20301577670477985,
+    "codex": 0.2660943699384562
+   }
   },
   {
    "sid": "01a1617c-a5b0-72d2-90b6-64f2de4189d4",

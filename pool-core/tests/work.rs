@@ -300,10 +300,12 @@ fn conservative_spare_counts_unpriced_work_and_shared_roots_give_no_sample() {
     let running = codex["running"].as_array().unwrap();
     let by_id = |id: &str| running.iter().find(|r| r["id"] == id).unwrap();
     assert_eq!(by_id("y")["estimateBasis"], "model-effort-max");
-    assert_eq!(by_id("y")["rootUnderOtherProvider"], false);
+    assert_eq!(by_id("y")["rootProvider"], Value::Null);
     assert_eq!(by_id("w")["estimateBasis"], "provider-max");
     assert_eq!(by_id("w")["estimatedUnitsPerHour"].as_f64(), Some(1.5));
-    assert_eq!(by_id("w")["rootUnderOtherProvider"], true);
+    // Its root is a Claude session's; the report predates the lane, so it is still unseen.
+    assert_eq!(by_id("w")["rootProvider"], "claude");
+    assert_eq!(by_id("w")["usageSeen"], false);
     assert_eq!(codex["costs"][0]["fitsInSpare"], 0);
     assert_eq!(codex["costs"][0]["fitsInConservativeSpare"], 0);
 
@@ -315,4 +317,34 @@ fn conservative_spare_counts_unpriced_work_and_shared_roots_give_no_sample() {
     assert_eq!(a["pendingUnestimated"], 1);
     assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(0.37619));
     assert_eq!(a["conservativeSpareUnitsPerHour"], Value::Null);
+}
+
+/// Lanes start from either provider's client: a Codex lane whose root is a Claude session is
+/// measured under Claude, and is seen once the report has run since it started.
+#[test]
+fn a_root_under_the_other_provider_is_measured_there() {
+    let mut log = Vec::new();
+    declare(&mut log, json!({ "id": "cross", "project": "corten", "kind": "optimization", "provider": "codex", "model": "gpt-6.2-astra", "effort": "high", "rootSid": "c-root" }), t("2026-12-04T08:00:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "cross", "ended": true }), t("2026-12-04T09:00:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "live", "project": "corten", "kind": "review", "provider": "codex", "rootSid": "c-root-2" }), t("2026-12-04T13:00:00Z")).unwrap();
+    // Declared from a session active for hours either side of it: that session's usage is not
+    // this run's, so it gives no sample.
+    declare(&mut log, json!({ "id": "from-coordinator", "project": "corten", "kind": "audit", "provider": "codex", "rootSid": "someone" }), t("2026-12-04T11:00:00Z")).unwrap();
+    declare(&mut log, json!({ "id": "from-coordinator", "ended": true }), t("2026-12-04T12:00:00Z")).unwrap();
+    let mut u = usage();
+    u["sessions"].as_array_mut().unwrap().push(session("c-root-2", "c-root-2", "claude", json!(0.25), "2026-12-04T13:00:00Z", "2026-12-04T13:30:00Z"));
+    let doc = work::build_advice(Some(&forecast()), Some(&u), &work::declarations(&log), now());
+    // The sample is Claude's: 6 Claude units over the hour, none under Codex.
+    let claude_costs = doc["providers"]["claude"]["costs"].as_array().unwrap();
+    assert_eq!(claude_costs.len(), 1);
+    assert_eq!(claude_costs[0]["kind"], "optimization");
+    assert_eq!(claude_costs[0]["unitsPerHour"].as_f64(), Some(6.0));
+    assert!(doc["providers"]["codex"]["costs"].as_array().unwrap().is_empty());
+    assert_eq!(doc["providers"]["codex"]["rootOutsideRunSamplesExcluded"], 1);
+    assert_eq!(doc["providers"]["claude"]["attribution"]["byProject"]["corten"].as_f64(), Some(6.25));
+    // The running lane is listed under the provider it declared, seen through its Claude root.
+    let live = &doc["providers"]["codex"]["running"][0];
+    assert_eq!((live["id"].as_str(), &live["usageSeen"], &live["rootProvider"]), (Some("live"), &json!(true), &json!("claude")));
+    assert_eq!(live["unitsSoFar"].as_f64(), Some(0.25));
+    assert_eq!(doc["providers"]["codex"]["advice"]["pendingUnknown"], 0);
 }

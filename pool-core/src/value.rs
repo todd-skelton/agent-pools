@@ -933,6 +933,10 @@ struct AnalysisSession {
     failed: f64,
     usd: f64,
     usd_by_model: NumObj,
+    /// The same spend by the provider that served it: a session can move between providers
+    /// (a quota handoff, or a client switched mid-thread), and each provider's spend is priced
+    /// in that provider's quota units only.
+    usd_by_provider: Vec<(String, NumObj)>,
     efforts: Vec<Value>,
 }
 
@@ -1217,6 +1221,7 @@ pub fn build_usage_reports(
                     failed: 0.0,
                     usd: 0.0,
                     usd_by_model: NumObj::default(),
+                    usd_by_provider: Vec::new(),
                     efforts: Vec::new(),
                 });
                 if row.psid.is_some() && s.psid.is_none() {
@@ -1228,6 +1233,14 @@ pub fn build_usage_reports(
                 }
                 s.usd += usd;
                 s.usd_by_model.add(&model, usd);
+                match s.usd_by_provider.iter_mut().find(|(p, _)| *p == provider) {
+                    Some((_, m)) => m.add(&model, usd),
+                    None => {
+                        let mut m = NumObj::default();
+                        m.add(&model, usd);
+                        s.usd_by_provider.push((provider.clone(), m));
+                    }
+                }
                 if let Some(e) = &row.eff {
                     if !s.efforts.contains(e) {
                         s.efforts.push(e.clone());
@@ -2345,19 +2358,26 @@ pub fn build_usage_reports(
             by_model.sort_by(|a, b| a.0.cmp(b.0));
             let mut efforts = s.efforts.clone();
             efforts.sort_by_key(|e| text(Some(e)));
-            json!({
+            // Each provider's spend in its own units; null where that provider has no fit.
+            let units_of = |p: &str, m: &NumObj| if units_basis(p) { est_units(p, m).map_or(Value::Null, js::number_value) } else { Value::Null };
+            let own = s.usd_by_provider.iter().find(|(p, _)| *p == s.provider).map(|(_, m)| m);
+            let mut row = json!({
                 "sid": s.sid, "psid": s.psid, "rootSid": root_of(s), "provider": s.provider, "client": s.client,
                 "firstAt": js::iso(s.first_at), "lastAt": js::iso(s.last_at),
                 "requests": s.requests, "failedRequests": s.failed,
                 "apiEquivalentUsd": js::number_value(s.usd),
                 "usdByModel": obj(by_model.into_iter().map(|(m, v)| (m.to_string(), js::number_value(v))).collect()),
                 "efforts": efforts,
-                "quotaUnits": if units_basis(&s.provider) {
-                    est_units(&s.provider, &s.usd_by_model).map_or(Value::Null, js::number_value)
-                } else {
-                    Value::Null
-                },
-            })
+                // The session's own provider's units: until 0.2.47 every provider's spend was
+                // priced in them, so a thread handed between providers was charged to the first.
+                "quotaUnits": own.map_or(json!(0), |m| units_of(&s.provider, m)),
+            });
+            if s.usd_by_provider.len() > 1 {
+                let mut by_provider = s.usd_by_provider.iter().map(|(p, m)| (p.clone(), units_of(p, m))).collect::<Vec<_>>();
+                by_provider.sort_by(|a, b| a.0.cmp(&b.0));
+                row["quotaUnitsByProvider"] = obj(by_provider);
+            }
+            row
         })
         .collect();
     let unattributed_value = obj(unattributed_requests

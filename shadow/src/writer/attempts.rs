@@ -66,32 +66,64 @@ pub fn build(session_usage: &Value, orchestrator_root: Option<&str>, declared: &
     if let Some(root) = root {
         dispatched(&mut attempts, root, &sessions, &roots, key, from, until)?;
     }
-    declared_attempts(&mut attempts, declared, &roots, from, until);
+    // What ran under each root, whichever provider served it: dollars by model, and efforts.
+    let mut ran: HashMap<String, Ran> = HashMap::new();
+    for s in &list {
+        let r = ran.entry(js::to_string(s.get("rootSid"))).or_default();
+        if let Some(by) = s.get("usdByModel").and_then(Value::as_object) {
+            for (m, v) in by {
+                *r.usd_by_model.entry(m.clone()).or_insert(0.0) += js::to_number(Some(v));
+            }
+        }
+        for e in js::values(s.get("efforts")) {
+            if let Some(e) = e.as_str() {
+                r.efforts.insert(e.to_string());
+            }
+        }
+    }
+    declared_attempts(&mut attempts, declared, &roots, &ran, from, until);
     report.insert("attempts".into(), Value::Array(attempts));
     Ok(Value::Object(report))
 }
 
 type Roots = HashMap<String, (f64, f64, Option<f64>, f64)>;
 
+#[derive(Default)]
+struct Ran {
+    usd_by_model: HashMap<String, f64>,
+    efforts: HashSet<String>,
+}
+
+/// The share of a root's spend below which its declared model does not name what ran (a thread
+/// switched models, or the pool handed it to another provider). Claude Code's own small calls to
+/// a lighter model stay under it.
+const MODEL_SHARE: f64 = 0.9;
+
 /// One attempt per root session that declared work names, in the order first declared. Several
 /// declarations under one root (a thread reused for follow-up work) are one attempt: its row,
 /// model, effort, project and kind are those they agree on, else null, so a ladder never takes a
 /// shared root's cost for one configuration. A root with no recorded usage yet, or declared
 /// outside the report's window, is left out.
-fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots: &Roots, from: f64, until: f64) {
+///
+/// Threads change provider, model and effort as they run. A ladder compares configurations, so
+/// an attempt names its declared model only when that model is at least [`MODEL_SHARE`] of the
+/// root's spend, and its effort only when that is the one effort the root ran at (spend is not
+/// recorded per effort); otherwise the field is null and the ladder leaves the attempt out.
+fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots: &Roots, ran: &HashMap<String, Ran>, from: f64, until: f64) {
     let covered: HashSet<String> = attempts.iter().filter_map(|a| a.get("rootSid").and_then(Value::as_str).map(str::to_string)).collect();
-    let mut order: Vec<(String, &str)> = Vec::new();
-    let mut groups: HashMap<String, Vec<&Declaration>> = HashMap::new();
+    // A lane may run under either provider's client whatever it declares, so its root is looked
+    // up under the provider it declares, then the other.
+    let mut order: Vec<&str> = Vec::new();
+    let mut groups: HashMap<&str, Vec<&Declaration>> = HashMap::new();
     for d in declared {
         let Some(root) = d.root_sid.as_deref() else { continue };
         if covered.contains(root) {
             continue;
         }
-        let k = format!("{}|{root}", d.provider);
         groups
-            .entry(k.clone())
+            .entry(root)
             .or_insert_with(|| {
-                order.push((k, root));
+                order.push(root);
                 Vec::new()
             })
             .push(d);
@@ -103,18 +135,46 @@ fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots:
             _ => Value::Null,
         }
     }
-    for (k, root) in order {
-        let g = &groups[&k];
-        let Some(&(first, last, quota, usd)) = roots.get(&k) else { continue };
+    for root in order {
+        let g = &groups[root];
+        let declared_provider = g[0].provider.as_str();
+        let found = std::iter::once(declared_provider)
+            .chain(["claude", "codex"].into_iter().filter(|p| *p != declared_provider))
+            .find_map(|p| roots.get(&format!("{p}|{root}")).map(|r| (p, *r)));
+        let Some((root_provider, (first, last, quota, usd))) = found else { continue };
         let at = g.iter().map(|d| d.started_at).fold(f64::INFINITY, f64::min);
         if !at.is_finite() || at < from || at > until {
             continue;
         }
+        // A root that was active before the work was declared (the coordinating session a lane
+        // was started from) is not that work's own.
+        if first.is_nan() || first < at - pool_core::work::ROOT_SLACK_MS {
+            continue;
+        }
+        let what = ran.get(root);
+        let mut model = agreed(g, |d| d.model.as_deref());
+        let mut share = Value::Null;
+        if let (Some(m), Some(w)) = (model.as_str(), what) {
+            let total: f64 = w.usd_by_model.values().sum();
+            if total > 0.0 {
+                let s = w.usd_by_model.get(m).copied().unwrap_or(0.0) / total;
+                share = js::number_value((s * 1e4).round() / 1e4);
+                if s < MODEL_SHARE {
+                    model = Value::Null;
+                }
+            }
+        }
+        let mut effort = agreed(g, |d| d.effort.as_deref());
+        let mut efforts: Vec<&str> = what.map_or_else(Vec::new, |w| w.efforts.iter().map(String::as_str).collect());
+        efforts.sort_unstable();
+        if effort.as_str().is_some_and(|e| !efforts.is_empty() && efforts != [e]) {
+            effort = Value::Null;
+        }
         let mut a = Map::new();
         a.insert("label".into(), json!(g[0].label.as_deref().unwrap_or(&g[0].id)));
         a.insert("row".into(), agreed(g, |d| d.row.as_deref()));
-        a.insert("model".into(), agreed(g, |d| d.model.as_deref()));
-        a.insert("effort".into(), agreed(g, |d| d.effort.as_deref()));
+        a.insert("model".into(), model);
+        a.insert("effort".into(), effort);
         a.insert("rootSid".into(), json!(root));
         a.insert("at".into(), json!(js::iso(at)));
         a.insert("quotaUnits".into(), quota.map_or(Value::Null, js::number_value));
@@ -123,7 +183,12 @@ fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots:
         a.insert("project".into(), agreed(g, |d| Some(d.project.as_str())));
         a.insert("kind".into(), agreed(g, |d| Some(d.kind.as_str())));
         a.insert("source".into(), json!("declared"));
+        // Whose quota units these are.
+        a.insert("rootProvider".into(), json!(root_provider));
         a.insert("declarations".into(), json!(g.len()));
+        // What the root ran: the declared model's share of its spend, and its efforts.
+        a.insert("declaredModelShare".into(), share);
+        a.insert("efforts".into(), json!(efforts));
         attempts.push(Value::Object(a));
     }
 }
@@ -293,10 +358,19 @@ mod tests {
             json!({ "at": "2026-12-06T11:00:00.000Z", "id": "late", "project": "corten", "kind": "review", "provider": "codex", "rootSid": "r9" }),
             // Declared without a root session.
             json!({ "at": "2026-12-06T11:00:00.000Z", "id": "rootless", "project": "corten", "kind": "review", "provider": "codex" }),
+            // Declared from a session that was already running an hour before: not its own.
+            json!({ "at": "2026-12-06T09:00:00.000Z", "id": "from-coordinator", "project": "corten", "kind": "audit", "provider": "claude", "rootSid": "c0" }),
+            // A Codex lane started from a Claude session: measured under that Claude root.
+            json!({ "at": "2026-12-06T10:00:00.000Z", "id": "cross", "project": "corten", "kind": "optimization", "provider": "codex", "rootSid": "c2" }),
         ];
+        let mut usage = usage;
+        usage["sessions"].as_array_mut().unwrap().push(session("c2", "claude", "c2", "2026-12-06T10:00:00.000Z", "2026-12-06T11:00:00.000Z", json!(2), 1.0));
+        usage["sessions"].as_array_mut().unwrap().push(session("c0", "claude", "c0", "2026-12-06T08:00:00.000Z", "2026-12-06T11:00:00.000Z", json!(9), 1.0));
         let out = build(&usage, None, &declared(&events)).unwrap();
         let a = out["attempts"].as_array().unwrap();
-        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!((&a[2]["label"], &a[2]["rootProvider"]), (&json!("cross"), &json!("claude")));
+        assert_eq!(a[2]["quotaUnits"].as_f64(), Some(2.0));
         assert_eq!(a[0]["label"], "review-1");
         assert_eq!(a[0]["row"], "11");
         assert_eq!(a[0]["model"], "gpt-6.2-sol");
@@ -309,8 +383,10 @@ mod tests {
         assert_eq!(a[0]["project"], "corten");
         assert_eq!(a[0]["kind"], "review");
         assert_eq!(a[0]["source"], "declared");
+        assert_eq!(a[0]["rootProvider"], "codex");
         // No label: the id names it; no row: it is measured but on no ladder.
         assert_eq!(a[1]["label"], "bench-7");
+        assert_eq!(a[1]["rootProvider"], "claude");
         assert_eq!(a[1]["row"], Value::Null);
         assert_eq!(a[1]["hours"].as_f64(), Some(0.5));
         assert_eq!(out["note"], "state/install.json has no orchestratorRoot; dispatch join is disabled.");
@@ -347,6 +423,37 @@ mod tests {
         assert_eq!(a[0]["quotaUnits"].as_f64(), Some(2.0));
         assert_eq!(a[1]["label"], "unknown-units");
         assert_eq!(a[1]["quotaUnits"], Value::Null);
+    }
+
+    /// A thread that switched models or efforts does not name one configuration: the ladder is
+    /// given no model when the declared one is under 90% of the spend, and no effort when the
+    /// root ran at more than one; a light model's side calls leave the model named.
+    #[test]
+    fn a_switched_model_or_effort_is_not_put_on_a_ladder() {
+        let s = |sid: &str, by: Value, efforts: Value| {
+            let mut v = session(sid, "claude", sid, "2026-12-06T09:00:00.000Z", "2026-12-06T10:00:00.000Z", json!(1), 10.0);
+            v["usdByModel"] = by;
+            v["efforts"] = efforts;
+            v
+        };
+        let usage = json!({
+            "generatedAt": "2026-12-06T12:00:00.000Z", "from": "2026-11-22T12:00:00.000Z",
+            "sessions": [
+                s("side-calls", json!({ "claude-opus-5-5": 9.6, "claude-haiku-5-5": 0.4 }), json!(["high"])),
+                s("handed-off", json!({ "claude-opus-5-5": 5.0, "gpt-6.2-sol": 5.0 }), json!(["high"])),
+                s("re-effort", json!({ "claude-opus-5-5": 10.0 }), json!(["high", "low"])),
+            ],
+        });
+        let lane = |id: &str| json!({ "at": "2026-12-06T09:00:00.000Z", "id": id, "project": "p", "kind": "k", "provider": "claude",
+            "model": "claude-opus-5-5", "effort": "high", "rootSid": id, "row": "3" });
+        let out = build(&usage, None, &declared(&[lane("side-calls"), lane("handed-off"), lane("re-effort")])).unwrap();
+        let a = out["attempts"].as_array().unwrap();
+        assert_eq!((&a[0]["model"], &a[0]["effort"]), (&json!("claude-opus-5-5"), &json!("high")));
+        assert_eq!(a[0]["declaredModelShare"].as_f64(), Some(0.96));
+        assert_eq!((&a[1]["model"], &a[1]["effort"]), (&Value::Null, &json!("high")));
+        assert_eq!(a[1]["declaredModelShare"].as_f64(), Some(0.5));
+        assert_eq!((&a[2]["model"], &a[2]["effort"]), (&json!("claude-opus-5-5"), &Value::Null));
+        assert_eq!(a[2]["efforts"], json!(["high", "low"]));
     }
 
     /// While an orchestrator's log is read, a root session one of its dispatches covers is not

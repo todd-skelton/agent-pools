@@ -29,6 +29,9 @@ const HOUR: f64 = 3_600_000.0;
 pub const ACTIVE_FOR_MS: f64 = 2.0 * HOUR;
 /// The shortest declared run used as a cost sample.
 const MIN_SAMPLE_HOURS: f64 = 0.05;
+/// How far a root's sessions may start before or end after a declared run and still be that
+/// run's own (a lane is declared a moment before or after its session starts).
+pub const ROOT_SLACK_MS: f64 = 15.0 * 60_000.0;
 /// A forecast `pace` older than this is not used as a target.
 const PACE_FRESH_MS: f64 = 15.0 * 60_000.0;
 const PROVIDERS: [&str; 2] = ["claude", "codex"];
@@ -203,11 +206,16 @@ struct Root {
 fn roots(sessions: Option<&Value>, provider: &str) -> HashMap<String, Root> {
     let mut out: HashMap<String, Root> = HashMap::new();
     for s in js::values(js::get(sessions, "sessions")) {
-        if s.get("provider").and_then(Value::as_str) != Some(provider) {
-            continue;
-        }
+        // A session handed between providers has each one's units in quotaUnitsByProvider.
+        let units = match s.get("quotaUnitsByProvider").and_then(Value::as_object) {
+            Some(by) => match by.get(provider) {
+                Some(u) => js::finite(Some(u)),
+                None => continue,
+            },
+            None if s.get("provider").and_then(Value::as_str) == Some(provider) => js::finite(s.get("quotaUnits")),
+            None => continue,
+        };
         let Some(root) = s.get("rootSid").or(s.get("sid")).and_then(Value::as_str) else { continue };
-        let units = js::finite(s.get("quotaUnits"));
         let (first, last) = (js::date_parse_value(s.get("firstAt")), js::date_parse_value(s.get("lastAt")));
         let r = out.entry(root.to_string()).or_insert(Root { units: Some(0.0), first_at: f64::INFINITY, last_at: f64::NEG_INFINITY });
         r.units = r.units.zip(units).map(|(a, b)| a + b);
@@ -337,19 +345,25 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
         let other_roots = roots(sessions, other);
         let roots = roots(sessions, provider);
         let mine: Vec<&Declaration> = declared.iter().filter(|d| d.provider == provider).collect();
+        // A lane may be started from either provider's client and run on either, so its root
+        // session can be under the other provider than the one it declares. Usage is measured
+        // where its root's sessions are: a cost sample belongs to the provider holding the root
+        // (quota units compare only within one provider), and running work is seen once its root
+        // has sessions under either.
         let root_of = |d: &Declaration| d.root_sid.as_ref().and_then(|r| roots.get(r)).copied();
-        // How many declarations name each root: a root several share (a thread reused for one
-        // task after another) holds all of their usage, which no one of them can be charged.
+        // How many declarations, of either provider, name each root: a root several share (a
+        // thread reused for one task after another) holds all of their usage, which no one of
+        // them can be charged.
         let mut sharing: HashMap<&str, usize> = HashMap::new();
-        for d in &mine {
+        for d in declared {
             if let Some(r) = &d.root_sid { *sharing.entry(r.as_str()).or_insert(0) += 1; }
         }
 
-        // Cost samples: ended work whose whole run is inside the usage window, under a root no
-        // other declaration names.
+        // Cost samples: ended work whose whole run is inside the usage window, under a root of
+        // this provider's that no other declaration names.
         let mut costs: BTreeMap<Key, Cost> = BTreeMap::new();
-        let mut shared_excluded = 0;
-        for d in &mine {
+        let (mut shared_excluded, mut outside_excluded) = (0, 0);
+        for d in declared {
             let (Some(end), Some(root)) = (d.ended_at, root_of(d)) else { continue };
             let Some(units) = root.units else { continue };
             if d.root_sid.as_deref().and_then(|r| sharing.get(r)).is_some_and(|n| *n > 1) {
@@ -360,6 +374,12 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             // Comparisons with an unknown (NaN) time are false, so unknown inputs give no sample.
             let whole_run_seen = usage_at >= end && d.started_at >= usage_from && hours >= MIN_SAMPLE_HOURS;
             if !whole_run_seen {
+                continue;
+            }
+            // A root active well before or after the declared run (the coordinating session a
+            // lane was started from) holds other work's usage too.
+            if !(root.first_at >= d.started_at - ROOT_SLACK_MS && root.last_at <= end + ROOT_SLACK_MS) {
+                outside_excluded += 1;
                 continue;
             }
             let c = costs.entry(key(d)).or_insert(Cost { rates: Vec::new(), units: 0.0, hours: 0.0 });
@@ -394,7 +414,13 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
         let (mut running, mut pending, mut pending_unknown) = (Vec::new(), 0.0, 0);
         let (mut pending_estimated, mut pending_unestimated) = (0.0, 0);
         for d in &mine {
-            let root = root_of(d);
+            let here = root_of(d);
+            let there = d.root_sid.as_ref().and_then(|r| other_roots.get(r)).copied();
+            let (root, root_provider) = match (here, there) {
+                (Some(r), _) => (Some(r), Some(provider)),
+                (None, Some(r)) => (Some(r), Some(other)),
+                (None, None) => (None, None),
+            };
             let last = [d.started_at, d.updated_at, root.map_or(f64::NEG_INFINITY, |r| r.last_at)].into_iter().fold(f64::NEG_INFINITY, f64::max);
             if d.ended_at.is_some() || now - last > ACTIVE_FOR_MS {
                 continue;
@@ -417,12 +443,12 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             }
             let mut v = view(d);
             v["usageSeen"] = json!(!unseen);
+            // In the units of the provider whose sessions hold the root.
             v["unitsSoFar"] = root.and_then(|r| r.units).map_or(Value::Null, number);
+            v["rootProvider"] = root_provider.map_or(Value::Null, |p| json!(p));
             v["expectedUnitsPerHour"] = expected.map_or(Value::Null, number);
             v["estimatedUnitsPerHour"] = estimate.map_or(Value::Null, |(r, _)| number(r));
             v["estimateBasis"] = estimate.map_or(Value::Null, |(_, b)| json!(b));
-            // Its root has sessions only under the other provider: it will never be seen here.
-            v["rootUnderOtherProvider"] = json!(root.is_none() && d.root_sid.as_ref().is_some_and(|r| other_roots.contains_key(r)));
             running.push(v);
         }
 
@@ -449,7 +475,7 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
 
         // Attribution over the usage window: declared projects and everything else.
         let mut by_root: HashMap<&str, &str> = HashMap::new();
-        for d in &mine {
+        for d in declared {
             if let Some(r) = &d.root_sid { by_root.insert(r.as_str(), d.project.as_str()); }
         }
         let (mut by_project, mut undeclared, mut unmeasured): (BTreeMap<&str, f64>, f64, usize) = (BTreeMap::new(), 0.0, 0);
@@ -478,6 +504,7 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             "running": running,
             "costs": cost_rows,
             "sharedRootSamplesExcluded": shared_excluded,
+            "rootOutsideRunSamplesExcluded": outside_excluded,
             "attribution": { "from": iso_or_null(usage_from), "until": iso_or_null(usage_at),
                 "byProject": by_project, "undeclaredUnits": number(undeclared), "unmeasuredRoots": unmeasured },
         }));
@@ -498,8 +525,8 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             "mode pace: spareUnitsPerHour = targetUnitsPerHour - observedUnitsPerHour (all traffic, every project) - pendingUnitsPerHour (running declared work the usage report has not seen yet, at its kind's measured cost). It can be negative.",
             "conservativeSpareUnitsPerHour = spareUnitsPerHour - pendingEstimatedUnitsPerHour: the unseen running work with no measured cost of its own (pendingUnknown) counted at the costliest measured kind with its model and effort, else the costliest measured kind on the provider (each running entry's estimateBasis). Null when spare is, or when nothing is measured to estimate from (pendingUnestimated).",
             "mode idle: the schedule expects no quota until `until`. unknown: see reason; missing or stale data is not spare capacity.",
-            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name holds all of their usage and gives no sample (sharedRootSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
-            "running[].rootUnderOtherProvider: the declared rootSid has sessions only under the other provider, so this work will not be seen until it ends or expires.",
+            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name holds all of their usage and gives no sample (sharedRootSamplesExcluded), nor does one active more than 15 minutes before or after the declared run, such as the session a lane was started from (rootOutsideRunSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
+            "A lane may run under either provider's client whatever it declares: its usage is measured where its rootSid's sessions are (running[].rootProvider, in whose units unitsSoFar is), and a cost sample is listed under that provider.",
             "Units are baseline weekly allowances within a provider, the forecast's units."
         ],
     })

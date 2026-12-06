@@ -326,9 +326,27 @@ of the spare it would take. `conservativeSpareUnitsPerHour` counts it: each such
 costliest measured kind with its model and effort, else the costliest measured kind on the
 provider (`pendingEstimatedUnitsPerHour`; each running entry's `estimatedUnitsPerHour` and
 `estimateBasis`), with `fitsInConservativeSpare` on each cost. It is null only when nothing on
-the provider is measured (`pendingUnestimated`). A running entry whose `rootSid` has sessions
-only under the other provider (`rootUnderOtherProvider`) will not be seen until it ends or
-expires: its declaration names the wrong root. `attribution` divides the usage window between
+the provider is measured (`pendingUnestimated`).
+
+A lane may be started from either provider's client and run on either, so its `rootSid` can be
+a session of the other provider than the one it declares (a Codex lane started from a Claude
+session). Its usage is measured where the root's sessions are: running work is seen once the
+root has sessions under either provider (`running[].rootProvider`, in whose units `unitsSoFar`
+is), a cost sample is listed under the provider holding the root (quota units compare only
+within one provider), and a routing attempt carries `rootProvider`. Until 0.2.47 such a lane
+was never seen, and its kind was counted as unpriced until it ended or expired. A root active
+more than 15 minutes before or after the declared run (the session a lane was started from)
+gives no cost sample (`rootOutsideRunSamplesExcluded`) and no routing attempt.
+
+Threads also change provider, model and effort as they run. `session-usage/v1` prices each
+provider's spend in that provider's units: `quotaUnits` is the session's own provider's, and a
+session served by both has `quotaUnitsByProvider` (until 0.2.47 every provider's spend was
+priced in the first provider's units, so a handed-off thread charged GPT spend as Claude
+quota). A declared routing attempt names its model only when that model is at least 90% of the
+root's spend (`declaredModelShare`; Claude Code's small side calls stay under the rest), and
+its effort only when the root ran at that one effort (`efforts`; spend is not recorded per
+effort). Otherwise the field is null and the ladders leave the attempt out. `/api/work` costs
+stay keyed by the declared configuration: what dispatching it cost, switches included. `attribution` divides the usage window between
 declared projects and undeclared use (interactive threads, orchestrators, projects that do
 not declare). Units are the forecast's baseline weekly allowances.
 ### The design system
