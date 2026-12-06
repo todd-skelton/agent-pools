@@ -1036,7 +1036,10 @@ completed tool calls/results in order, and renders deferred tool references insi
 results as names, not callable capabilities. On resumed Claude Code turns it applies
 system-message tool additions/removals to the request's client-tool definitions,
 without fetching missing definitions. Expired one-turn reminders are omitted; current
-reminders stay at their original position. Open, duplicate or unmatched calls and
+reminders stay at their original position. A declaration of Claude's optional hosted
+advisor is omitted on Sol when unused, and the routing note says it is unavailable.
+Required advisor calls and provider-owned advisor results are not transferable.
+Open, duplicate or unmatched calls and
 unknown provider-owned blocks still stop the handoff. The proxy never edits the original
 thread, repeats a tool execution, or uses a generated summary for this conversion. A Responses request
 can include the desktop's standard web-search declaration when the destination speaks

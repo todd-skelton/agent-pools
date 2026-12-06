@@ -12237,10 +12237,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e9872962b0d7
+index 0000000000000000000000000000000000000000..d9cc97393fb109b40437a17b05488a0dcba63c51
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,500 @@
 +package handlers
 +
 +import (
@@ -12254,6 +12254,57 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +
 +var handoffToolName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 +
++const advisorDeclaration = "advisor_20260301"
++
++// An optional provider-hosted capability is not conversation state. Only the
++// known, unused Claude Code declaration can be omitted, never an advisor call,
++// result, required selection, or a differently shaped provider declaration.
++func omitOptionalAdvisor(body []byte) ([]byte, bool, string) {
++	ts := gjson.GetBytes(body, "tools")
++	if !ts.Get(`#(type=="advisor_20260301")`).Exists() {
++		return body, false, ""
++	}
++	const bad = "The provider advisor declaration is ambiguous or contains unsupported state."
++	var kept []string
++	matches := 0
++	for _, t := range ts.Array() {
++		if t.Get("type").Str != advisorDeclaration {
++			if t.Get("name").Str == "advisor" {
++				return nil, false, bad
++			}
++			kept = append(kept, t.Raw)
++			continue
++		}
++		matches++
++		want := 3
++		if d := t.Get("defer_loading"); d.Exists() {
++			if d.Type != gjson.True && d.Type != gjson.False {
++				return nil, false, bad
++			}
++			want++
++		}
++		if matches != 1 || t.Get("name").Str != "advisor" || t.Get("model").Str == "" || handoffFieldCount(t) != want {
++			return nil, false, bad
++		}
++	}
++	if c := gjson.GetBytes(body, "tool_choice"); c.Exists() {
++		switch c.Get("type").Str {
++		case "auto", "none":
++		case "tool":
++			if c.Get("name").Str == "advisor" || c.Get("name").Str == "" {
++				return nil, false, "A required provider advisor cannot run on the fallback."
++			}
++		default:
++			return nil, false, "A required provider tool choice cannot be changed on handoff."
++		}
++	}
++	out, err := sjson.SetRawBytes(body, "tools", []byte("["+strings.Join(kept, ",")+"]"))
++	if err != nil {
++		return nil, false, bad
++	}
++	return out, true, ""
++}
++
 +// claudeHandoffHistory constructs an outbound-only projection, never a saved or model-generated
 +// summary. Do not reinterpret assistant reasoning as visible text, synthesize a tool result,
 +// or send a provider-owned reference to another provider. The ordinary portability check still
@@ -12263,6 +12314,10 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +	const unfinished = "The conversation has an unfinished or unmatched tool call."
 +	if !gjson.ValidBytes(body) {
 +		return nil, false, "The Messages request is not valid JSON."
++	}
++	body, omitAdvisor, why := omitOptionalAdvisor(body)
++	if why != "" {
++		return nil, false, why
 +	}
 +	messages := gjson.GetBytes(body, "messages")
 +	if !messages.IsArray() {
@@ -12287,7 +12342,7 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +			// Claude Code emits in-band system reminders and effort markers on resume.
 +			// Keep them at the original position: the Messages translator understands
 +			// these natively and does not treat them as a new developer prompt.
-+			raw, why := projectSystemControl(msg, i < lastUser, body, &catalog)
++			raw, why := projectSystemControl(msg, i < lastUser, body, &catalog, omitAdvisor)
 +			if why != "" {
 +				return nil, false, why
 +			}
@@ -12325,6 +12380,9 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +					modified = true
 +					continue
 +				case "tool_use":
++					if omitAdvisor && block.Get("name").Str == "advisor" {
++						return nil, false, "A historical provider advisor call cannot be handed off."
++					}
 +					id := block.Get("id")
 +					if role != "assistant" || id.Type != gjson.String || id.Str == "" || seen[id.Str] {
 +						return nil, false, unfinished
@@ -12427,10 +12485,10 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +			return nil, false, unsupported
 +		}
 +	}
-+	return out, changed, ""
++	return out, changed || omitAdvisor, ""
 +}
 +
-+func projectSystemControl(m gjson.Result, expired bool, body []byte, catalog **handoffCatalog) (string, string) {
++func projectSystemControl(m gjson.Result, expired bool, body []byte, catalog **handoffCatalog, omitAdvisor bool) (string, string) {
 +	const envelope = "An in-band system entry has unsupported metadata."
 +	const block = "An in-band system entry has an unsupported content block."
 +	want := 2
@@ -12482,6 +12540,19 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +			}
 +			keep = append(keep, b.Raw)
 +		case "tool_addition", "tool_removal":
++			if omitAdvisor {
++				t := b.Get("tool")
++				if t.Get("definition.name").Str == "advisor" {
++					return "", "The provider advisor was redefined in the conversation."
++				}
++				if t.Get("name").Str == "advisor" {
++					if handoffFieldCount(b) != 2 || len(t.Map()) != 2 || t.Get("type").Str != "tool_reference" {
++						return "", "An advisor catalog change has unsupported metadata."
++					}
++					modified = true
++					continue
++				}
++			}
 +			if *catalog == nil {
 +				var reason string
 +				*catalog, reason = newHandoffCatalog(gjson.GetBytes(body, "tools"))
@@ -12672,10 +12743,10 @@ index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e987
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2dec63bf616846b8c9c2d7c9ac08575d5d401151
+index 0000000000000000000000000000000000000000..fb83f0d80991d86735285fc1c0ab91325ebad9ae
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,180 @@
 +package handlers
 +
 +import (
@@ -12759,6 +12830,38 @@ index 0000000000000000000000000000000000000000..2dec63bf616846b8c9c2d7c9ac08575d
 +	}
 +}
 +
++func TestOptionalAdvisorOnClaudeHandoff(t *testing.T) {
++	const advisor = `{"name":"advisor","type":"advisor_20260301","model":"advisor-model","defer_loading":true,"cache_control":{"type":"ephemeral"}}`
++	const local = `{"name":"read","input_schema":{"type":"object"}}`
++	const toggle = `{"type":"tool_addition","tool":{"type":"tool_reference","name":"advisor"}}`
++	const base = `{"tools":[` + local + `,` + advisor + `],"messages":[{"role":"system","content":[` + toggle + `,{"type":"text","text":"reminder"}]},{"role":"user","content":"ping"}]}`
++	out, ch, why := claudeHandoffHistory([]byte(base))
++	if why != "" || !ch || !PortableFallbackBody(out, false) || bytes.Contains(out, []byte("advisor")) || gjson.GetBytes(out, "tools.0").Raw != local || gjson.GetBytes(out, "messages.0.content.0.text").Str != "reminder" {
++		t.Fatalf("optional advisor: %s", why)
++	}
++	if o, c, w := claudeHandoffHistory(out); c || w != "" || !bytes.Equal(o, out) {
++		t.Fatal("unstable projection")
++	}
++	for _, bad := range []string{
++		strings.Replace(base, `"tools":`, `"tool_choice":{"type":"tool","name":"advisor"},"tools":`, 1),
++		strings.Replace(base, `"tools":`, `"tool_choice":{"type":"any"},"tools":`, 1),
++		strings.Replace(base, advisor, advisor+","+advisor, 1),
++		strings.Replace(base, local, `{"name":"advisor","input_schema":{"type":"object"}}`, 1),
++		strings.Replace(base, `"model":"advisor-model"`, `"model":"advisor-model","container":"x"`, 1),
++		strings.Replace(base, `"role":"user","content":"ping"`, `"role":"assistant","content":[{"type":"tool_use","name":"advisor","id":"a","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]`, 1),
++		strings.Replace(base, `"content":"ping"`, `"content":[{"type":"advisor_tool_result","content":"opaque"}]`, 1),
++		strings.Replace(base, toggle, `{"type":"tool_addition","tool":{"type":"tool_reference","name":"advisor","signature":"x"}}`, 1),
++		strings.Replace(base, toggle, `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"advisor","input_schema":{"type":"object"}}}}`, 1),
++	} {
++		if !gjson.Valid(bad) {
++			t.Fatal("invalid negative fixture")
++		}
++		if o, _, w := claudeHandoffHistory([]byte(bad)); w == "" && PortableFallbackBody(o, false) {
++			t.Fatal("accepted nonportable advisor state")
++		}
++	}
++}
++
 +func TestClaudeHandoffRefusesUnsafeHistory(t *testing.T) {
 +	for _, tc := range []struct{ name, old, new string }{
 +		{"orphan", `"tool_use_id":"a"`, `"tool_use_id":"z"`},
@@ -12826,10 +12929,10 @@ index 0000000000000000000000000000000000000000..2dec63bf616846b8c9c2d7c9ac08575d
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e6efe3d7e
+index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4dc3a19d16
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,461 @@
 +package handlers
 +
 +import (
@@ -13172,6 +13275,10 @@ index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e
 +// AnnotateQuotaTurn is outbound-only: in particular, never cache it in the WebSocket
 +// replay baseline or insert it into user messages, tool results, or checkpoint history.
 +func AnnotateQuotaTurn(body []byte, requested, target, targetProvider string, messages bool) []byte {
++	return annotateQuotaTurn(body, requested, target, targetProvider, messages, false)
++}
++
++func annotateQuotaTurn(body []byte, requested, target, targetProvider string, messages, omitAdvisor bool) []byte {
 +	if !quotaNoticeID.MatchString(requested) || !quotaNoticeID.MatchString(target) || requested == target {
 +		return body
 +	}
@@ -13185,6 +13292,9 @@ index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e
 +		return body
 +	}
 +	note := "Agent Pools routing for this request only: You are running on " + target + ". The user selected " + requested + "; Agent Pools routed this turn to " + target + " because the " + exhausted + " pool was exhausted. Do not treat this route as the identity of later turns."
++	if omitAdvisor {
++		note += " Claude's provider-hosted advisor is unavailable on this turn."
++	}
 +	field := "instructions"
 +	var value any = note
 +	if messages {
@@ -13258,7 +13368,9 @@ index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e
 +		return body, true
 +	}
 +	projected := false
++	omitAdvisor := false
 +	if claude && provider == "codex" {
++		omitAdvisor = gjson.GetBytes(body, `tools.#(type=="advisor_20260301")`).Exists()
 +		var problem string
 +		originalEffort := gjson.GetBytes(body, "output_config.effort")
 +		body, projected, problem = claudeHandoffHistory(body)
@@ -13280,7 +13392,7 @@ index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e
 +		c.Header("X-Agent-Pools-Portable-Handoff", "visible-history")
 +	}
 +	c.Header("X-Agent-Pools-Effective-Model", target)
-+	return AnnotateQuotaTurn(ApplyQuotaTarget(body, target), requested, target, provider, claude), true
++	return annotateQuotaTurn(ApplyQuotaTarget(body, target), requested, target, provider, claude, omitAdvisor), true
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
