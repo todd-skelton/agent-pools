@@ -12743,10 +12743,10 @@ index 0000000000000000000000000000000000000000..d9cc97393fb109b40437a17b05488a0d
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb83f0d80991d86735285fc1c0ab91325ebad9ae
+index 0000000000000000000000000000000000000000..9e6a43b4a49ae36b517adf1b2444bc37be585f66
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,183 @@
 +package handlers
 +
 +import (
@@ -12818,6 +12818,9 @@ index 0000000000000000000000000000000000000000..fb83f0d80991d86735285fc1c0ab9132
 +}
 +
 +func TestRejectedCatalogDoesNotEchoClientData(t *testing.T) {
++	if why := portabilityProblem([]byte(`{"messages":[{"role":"assistant","content":[{"type":"unique-private-value"}]}]}`), false); why != "messages: unrecognized block type" {
++		t.Fatal("unsafe block diagnostic")
++	}
 +	for _, tc := range []struct{ tools, why string }{
 +		{`[{"type":"private-model-identifier","name":"private-tool-name"}]`, "other typed declaration"},
 +		{`[{"name":"private-tool-name","input_schema":{"type":"object"},"private-field":"private-value"}]`, "unknown declaration field"},
@@ -12929,10 +12932,10 @@ index 0000000000000000000000000000000000000000..fb83f0d80991d86735285fc1c0ab9132
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4dc3a19d16
+index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c22c1383d5
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,495 @@
 +package handlers
 +
 +import (
@@ -13132,13 +13135,26 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +// PortableFallbackBody accepts self-contained conversations. Do not silently drop provider-owned
 +// handles, remotely executed tools, or signed/private content during translation.
 +func PortableFallbackBody(body []byte, nativeResponses bool) bool {
++	return portabilityProblem(body, nativeResponses) == ""
++}
++
++func portabilityProblem(body []byte, nativeResponses bool) string {
 +	if !gjson.ValidBytes(body) {
-+		return false
++		return "invalid JSON"
 +	}
 +	v := gjson.ParseBytes(body)
 +	for _, key := range []string{"previous_response_id", "previous_message_id", "conversation", "container", "prompt", "mcp_servers", "thread.previous_message_id"} {
-+		if v.Get(key).Exists() {
-+			return false
++		if value := v.Get(key); value.Exists() {
++			kind := "value"
++			switch {
++			case value.Type == gjson.Null:
++				kind = "null"
++			case value.IsArray() && len(value.Array()) == 0:
++				kind = "empty list"
++			case value.IsObject() && len(value.Map()) == 0:
++				kind = "empty object"
++			}
++			return "provider field " + key + " (" + kind + ")"
 +		}
 +	}
 +	// Claude Code requests "keep all" even on a new conversation with no thinking
@@ -13146,17 +13162,25 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +	if cm := v.Get("context_management"); cm.Exists() {
 +		edits := cm.Get("edits")
 +		if !cm.IsObject() || len(cm.Map()) != 1 || !edits.IsArray() {
-+			return false
++			return "context management envelope"
 +		}
 +		for _, edit := range edits.Array() {
 +			if len(edit.Map()) != 2 || edit.Get("type").String() != "clear_thinking_20251015" || edit.Get("keep").String() != "all" {
-+				return false
++				switch edit.Get("type").Str {
++				case "clear_tool_uses_20250919":
++					return "tool clearing strategy"
++				case "compact_20260112":
++					return "compaction strategy"
++				default:
++					return "other context management strategy"
++				}
 +			}
 +		}
 +	}
 +	if t := v.Get("thread"); t.Exists() && t.Get("type").String() != "create" {
-+		return false
++		return "remote thread"
 +	}
++	problem := "unsupported block"
 +	var safe func(gjson.Result) bool
 +	safe = func(x gjson.Result) bool {
 +		if x.IsArray() {
@@ -13169,6 +13193,7 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +		}
 +		for _, k := range []string{"file_id", "container_id", "thread_id", "signature"} {
 +			if x.Get(k).Exists() {
++				problem = "provider field " + k
 +				return false
 +			}
 +		}
@@ -13178,9 +13203,16 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +		case "compaction", "compaction_summary":
 +			return x.Get("encrypted_content").Type == gjson.String && v.Get("input").IsArray() // resolved by the Responses checkpoint executor
 +		default:
++			switch x.Get("type").Str {
++			case "image", "document", "base64", "url", "tool_reference", "tool_search_tool_result", "server_tool_use", "advisor_tool_result", "thinking", "redacted_thinking", "advisor_redacted_result", "container_upload", "search_result", "citation", "tool_addition", "tool_removal", "tool_result_content", "tool_use_summary", "text_delta", "cache_reference", "tool_result_reference", "object", "array", "string", "tool_definition", "code_execution_tool_result", "web_search_tool_result", "tool_result_cleared", "tool_use_id", "tool_result_delta", "context_redaction", "text_editor_code_execution_tool_result", "data_flow", "tool_uses", "input_tokens":
++				problem = "block " + x.Get("type").Str
++			default:
++				problem = "unrecognized block type"
++			}
 +			return false
 +		}
 +		if x.Get("encrypted_content").Exists() {
++			problem = "encrypted content"
 +			return false
 +		}
 +		ok := true
@@ -13236,9 +13268,14 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +		return true
 +	}
 +	if !toolsOK(v.Get("tools")) {
-+		return false
++		return "unsupported tool declaration"
 +	}
-+	return safe(v.Get("input")) && safe(v.Get("messages")) && safe(v.Get("system"))
++	for _, field := range []string{"input", "messages", "system"} {
++		if !safe(v.Get(field)) {
++			return field + ": " + problem
++		}
++	}
++	return ""
 +}
 +
 +// ApplyQuotaTarget changes only the selection and the pool's own identity annotation;
@@ -13384,8 +13421,8 @@ index 0000000000000000000000000000000000000000..091ece7d53430d789196b2f9a2a99c4d
 +			return nil, false
 +		}
 +	}
-+	if !PortableFallbackBody(body, !claude && provider == "codex") {
-+		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": "The preferred provider is exhausted and this request uses nonportable context or tools. No handoff was attempted."}})
++	if why := portabilityProblem(body, !claude && provider == "codex"); why != "" {
++		c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": "The preferred provider is exhausted and this request uses nonportable context or tools (" + why + "). No handoff was attempted."}})
 +		return nil, false
 +	}
 +	if projected {
