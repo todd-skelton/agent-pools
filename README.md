@@ -1046,7 +1046,10 @@ can include the desktop's standard web-search declaration when the destination s
 native Codex Responses; prior provider-owned search calls still cannot be transferred. A checkpoint
 still requires the normal portable-compaction configuration and caller scope. Proxy logs
 record the requested and routed model; routed HTTP responses carry
-`X-Agent-Pools-Effective-Model` at the proxy. The model picker is not an execution receipt.
+`X-Agent-Pools-Effective-Model` at the proxy. On Claude-to-Codex handoff the Messages
+response retains the original selection in its `model` field (including streaming
+`message_start`), so Claude Desktop does not adopt an unsupported picker ID. The
+effective-model header and usage ledger, not the picker, identify the serving model.
 On a hard-quota handoff the outgoing system/developer instructions also name the selected
 model, the model serving this turn, and the pool whose quota was exhausted. The proxy
 generates this note per request, including resumed turns; it is not a persistent instruction

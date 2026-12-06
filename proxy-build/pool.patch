@@ -10057,6 +10057,72 @@ index 68977fa0b14886a2e47a7251883e8a1e5e2fb187..b82e962d35986954916439dfcd1aa5ef
  				if gjson.GetBytes(tool, path).Exists() {
  					tool, _ = sjson.DeleteBytes(tool, path)
  				}
+diff --git a/internal/translator/codex/claude/codex_claude_response.go b/internal/translator/codex/claude/codex_claude_response.go
+index 59d6f7482f8020309db85174d539d103ad17d6e0..57bf4e61fb51543471b218049e861d62f48ba990 100644
+--- a/internal/translator/codex/claude/codex_claude_response.go
++++ b/internal/translator/codex/claude/codex_claude_response.go
+@@ -73,7 +73,7 @@ type codexFunctionCallStream struct {
+ //
+ // Returns:
+ //   - [][]byte: A slice of Claude Code-compatible JSON responses
+-func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, param *any) [][]byte {
++func ConvertCodexResponseToClaude(ctx context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, param *any) [][]byte {
+ 	if *param == nil {
+ 		*param = &ConvertCodexResponseToClaudeParams{
+ 			BlockIndex: 0,
+@@ -103,7 +103,7 @@ func ConvertCodexResponseToClaude(_ context.Context, _ string, originalRequestRa
+ 		output = append(output, codexStreamErrorToClaudeError(rootResult)...)
+ 	case "response.created":
+ 		template = []byte(`{"type":"message_start","message":{"id":"","type":"message","role":"assistant","model":"claude-opus-4-1-20250805","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0},"content":[],"stop_reason":null}}`)
+-		template, _ = sjson.SetBytes(template, "message.model", rootResult.Get("response.model").String())
++		template, _ = sjson.SetBytes(template, "message.model", translatorcommon.ClaudeResponseModel(ctx, rootResult.Get("response.model").String()))
+ 		template, _ = sjson.SetBytes(template, "message.id", rootResult.Get("response.id").String())
+ 
+ 		output = translatorcommon.AppendSSEEventBytes(output, "message_start", template, 2)
+@@ -348,7 +348,7 @@ func codexStreamErrorToClaudeError(rootResult gjson.Result) []byte {
+ // This function processes the complete Codex response and transforms it into a single Claude Code-compatible
+ // JSON response. It handles message content, tool calls, reasoning content, and usage metadata, combining all
+ // the information into a single response that matches the Claude Code API format.
+-func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, _ *any) []byte {
++func ConvertCodexResponseToClaudeNonStream(ctx context.Context, _ string, originalRequestRawJSON, _ []byte, rawJSON []byte, _ *any) []byte {
+ 	revNames := buildReverseMapFromClaudeOriginalShortToOriginal(originalRequestRawJSON)
+ 
+ 	rootResult := gjson.ParseBytes(rawJSON)
+@@ -364,7 +364,7 @@ func ConvertCodexResponseToClaudeNonStream(_ context.Context, _ string, original
+ 
+ 	out := []byte(`{"id":"","type":"message","role":"assistant","model":"","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`)
+ 	out, _ = sjson.SetBytes(out, "id", responseData.Get("id").String())
+-	out, _ = sjson.SetBytes(out, "model", responseData.Get("model").String())
++	out, _ = sjson.SetBytes(out, "model", translatorcommon.ClaudeResponseModel(ctx, responseData.Get("model").String()))
+ 	inputTokens, outputTokens, cachedTokens, cacheWriteTokens := extractResponsesUsage(responseData.Get("usage"))
+ 	out, _ = sjson.SetBytes(out, "usage.input_tokens", inputTokens)
+ 	out, _ = sjson.SetBytes(out, "usage.output_tokens", outputTokens)
+diff --git a/internal/translator/common/claude_selection.go b/internal/translator/common/claude_selection.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4683b4f2a51a743bf0573a7fb321ea7619bf87ca
+--- /dev/null
++++ b/internal/translator/common/claude_selection.go
+@@ -0,0 +1,20 @@
++package common
++
++import "context"
++
++type claudePickerKey struct{}
++
++// WithClaudePickerModel carries the caller's selected ID only to the response
++// formatter. Never use it for provider selection, billing, or cache identity.
++func WithClaudePickerModel(ctx context.Context, selected string) context.Context {
++	return context.WithValue(ctx, claudePickerKey{}, selected)
++}
++
++func ClaudeResponseModel(ctx context.Context, served string) string {
++	if ctx != nil {
++		if selected, _ := ctx.Value(claudePickerKey{}).(string); selected != "" {
++			return selected
++		}
++	}
++	return served
++}
 diff --git a/internal/watcher/dispatcher.go b/internal/watcher/dispatcher.go
 index 89b4aae5d316f722fe786fdb296ac2da0b1be212..1aa1f0839f6603a1b1932fb0ca8eebe31c86f14b 100644
 --- a/internal/watcher/dispatcher.go
@@ -10080,21 +10146,45 @@ index 89b4aae5d316f722fe786fdb296ac2da0b1be212..1aa1f0839f6603a1b1932fb0ca8eebe3
  	if update.ID != "" {
  		return update.ID
 diff --git a/sdk/api/handlers/claude/code_handlers.go b/sdk/api/handlers/claude/code_handlers.go
-index c72263157048a8d5c5ee6443ab70385776d034c2..724ade36f4efc29994814e157c87516fdb3cf8aa 100644
+index c72263157048a8d5c5ee6443ab70385776d034c2..92cb764a319d95fb13322f056630fc550b5a9bca 100644
 --- a/sdk/api/handlers/claude/code_handlers.go
 +++ b/sdk/api/handlers/claude/code_handlers.go
-@@ -83,6 +83,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+@@ -22,6 +22,7 @@ import (
+ 	. "github.com/router-for-me/CLIProxyAPI/v7/internal/constant"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/interfaces"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
++	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
+ 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/api/handlers"
+ 	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
+ 	log "github.com/sirupsen/logrus"
+@@ -82,14 +83,24 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
+ 	}
  
  	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
++	wireSelection := gjson.GetBytes(rawJSON, "model").String()
  	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
++	requested := gjson.GetBytes(rawJSON, "model").String()
 +	rawJSON, ok := h.HTTPQuotaFallback(c, rawJSON, true)
 +	if !ok {
 +		return
 +	}
++	ctx := context.Background()
++	if requested != gjson.GetBytes(rawJSON, "model").String() {
++		ctx = translatorcommon.WithClaudePickerModel(ctx, wireSelection)
++	}
  
  	// Check if the client requested a streaming response.
  	streamResult := gjson.GetBytes(rawJSON, "stream")
-@@ -115,6 +119,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
+ 	if !streamResult.Exists() || streamResult.Type == gjson.False {
+-		h.handleNonStreamingResponse(c, rawJSON)
++		h.handleNonStreamingResponse(ctx, c, rawJSON)
+ 	} else {
+-		h.handleStreamingResponse(c, rawJSON)
++		h.handleStreamingResponse(ctx, c, rawJSON)
+ 	}
+ }
+ 
+@@ -115,6 +126,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
  
  	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
  	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
@@ -10105,6 +10195,37 @@ index c72263157048a8d5c5ee6443ab70385776d034c2..724ade36f4efc29994814e157c87516f
  
  	c.Header("Content-Type", "application/json")
  
+@@ -168,10 +183,10 @@ func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
+ //   - c: The Gin context for the request
+ //   - modelName: The name of the Gemini model to use for content generation
+ //   - rawJSON: The raw JSON request body containing generation parameters and content
+-func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON []byte) {
++func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(ctx context.Context, c *gin.Context, rawJSON []byte) {
+ 	c.Header("Content-Type", "application/json")
+ 	alt := h.GetAlt(c)
+-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
++	cliCtx, cliCancel := h.GetContextWithCancel(h, c, ctx)
+ 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
+ 
+ 	modelName := gjson.GetBytes(rawJSON, "model").String()
+@@ -217,7 +232,7 @@ func (h *ClaudeCodeAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSO
+ // Parameters:
+ //   - c: The Gin context for the request.
+ //   - rawJSON: The raw JSON request body.
+-func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byte) {
++func (h *ClaudeCodeAPIHandler) handleStreamingResponse(ctx context.Context, c *gin.Context, rawJSON []byte) {
+ 	// Get the http.Flusher interface to manually flush the response.
+ 	// This is crucial for streaming as it allows immediate sending of data chunks
+ 	flusher, ok := c.Writer.(http.Flusher)
+@@ -235,7 +250,7 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
+ 
+ 	// Create a cancellable context for the backend client request
+ 	// This allows proper cleanup and cancellation of ongoing requests
+-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
++	cliCtx, cliCancel := h.GetContextWithCancel(h, c, ctx)
+ 
+ 	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
+ 	setSSEHeaders := func() {
 diff --git a/sdk/api/handlers/handlers.go b/sdk/api/handlers/handlers.go
 index 32b21f8c0d2c13e46ad47b68c2e92e51498ed2ba..3927d6611372dd74216282eed7220433b8d47195 100644
 --- a/sdk/api/handlers/handlers.go
@@ -12756,18 +12877,20 @@ index 0000000000000000000000000000000000000000..c88b791c0c9dcc287b4ddd68050781cc
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e07ffefa5a77c037eb979d4855f0e79433547d38
+index 0000000000000000000000000000000000000000..dd0c133364c78131950078c78714365685d87c6a
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,222 @@
 +package handlers
 +
 +import (
 +	"bytes"
++	"context"
 +	"strings"
 +	"testing"
 +
 +	codexclaude "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/claude"
++	translatorcommon "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
 +	"github.com/tidwall/gjson"
 +)
 +
@@ -12887,6 +13010,30 @@ index 0000000000000000000000000000000000000000..e07ffefa5a77c037eb979d4855f0e794
 +	for _, bad := range []string{`{"type":"direct","tool_id":"foreign"}`, `{"type":"code_execution_20250825","tool_id":"foreign"}`, `null`, `{}`, `"direct"`} {
 +		if _, _, why := claudeHandoffHistory([]byte(strings.Replace(base, `{"type":"direct"}`, bad, 1))); why == "" {
 +			t.Fatal("accepted unknown caller")
++		}
++	}
++}
++
++func TestHandoffResponseKeepsSelectedIDOnlyOnHandoff(t *testing.T) {
++	const actual = "gpt-6.2-sol"
++	for _, selected := range []string{"", "claude-opus-5-5"} {
++		ctx := context.Background()
++		want := actual
++		if selected != "" {
++			ctx = translatorcommon.WithClaudePickerModel(ctx, selected)
++			want = selected
++		}
++		var state any
++		stream := bytes.Join(codexclaude.ConvertCodexResponseToClaude(ctx, actual, nil, nil, []byte(`data: {"type":"response.created","response":{"id":"r","model":"gpt-6.2-sol"}}`), &state), nil)
++		var startModel string
++		for _, line := range bytes.Split(stream, []byte("\n")) {
++			if payload, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
++				startModel = gjson.GetBytes(payload, "message.model").Str
++			}
++		}
++		nonstream := codexclaude.ConvertCodexResponseToClaudeNonStream(ctx, actual, nil, nil, []byte(`{"type":"response.completed","response":{"id":"r","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"gpt-6.2-sol"}]}]}}`), nil)
++		if startModel != want || gjson.GetBytes(nonstream, "model").Str != want || gjson.GetBytes(nonstream, "content.0.text").Str != actual {
++			t.Fatal("response metadata changed identity, reply text, or a non-handoff route")
 +		}
 +	}
 +}
