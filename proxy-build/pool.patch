@@ -12224,10 +12224,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bef2000d3344464b6c330254d65b1c6b7cb1e6e
+index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580fe9f1ea9e
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,218 @@
 +package handlers
 +
 +import (
@@ -12257,9 +12257,23 @@ index 0000000000000000000000000000000000000000..4bef2000d3344464b6c330254d65b1c6
 +	}
 +	seen, open := map[string]bool{}, map[string]bool{}
 +	var projected []string
++	var inlineEffort string
 +	lastRole := ""
 +	for _, msg := range messages.Array() {
 +		role := msg.Get("role").String()
++		if role == "system" {
++			// Claude Code emits in-band system reminders and effort markers on resume.
++			// Keep them at the original position: the Messages translator understands
++			// these natively and does not treat them as a new developer prompt.
++			if !handoffSystemMessage(msg) {
++				return nil, false, "An in-band system entry contains unsupported context."
++			}
++			if e := msg.Get("output_config.effort"); e.Exists() {
++				inlineEffort = e.Str
++			}
++			projected = append(projected, msg.Raw)
++			continue
++		}
 +		if role != "user" && role != "assistant" {
 +			return nil, false, "The history contains a nonstandard message role."
 +		}
@@ -12351,17 +12365,56 @@ index 0000000000000000000000000000000000000000..4bef2000d3344464b6c330254d65b1c6
 +	if len(open) != 0 {
 +		return nil, false, unfinished
 +	}
-+	if !changed {
-+		return body, false, ""
-+	}
-+	if lastRole != "user" {
++	if changed && lastRole != "user" {
 +		return nil, false, "A projected handoff must end with user input or completed tool results."
 +	}
-+	out, err := sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(projected, ",")+"]"))
-+	if err != nil {
-+		return nil, false, unsupported
++	out = body
++	var err error
++	if changed {
++		out, err = sjson.SetRawBytes(body, "messages", []byte("["+strings.Join(projected, ",")+"]"))
++		if err != nil {
++			return nil, false, unsupported
++		}
 +	}
-+	return out, true, ""
++	if inlineEffort != "" && !gjson.GetBytes(body, "output_config.effort").Exists() {
++		out, err = sjson.SetBytes(out, "output_config.effort", inlineEffort)
++		if err != nil {
++			return nil, false, unsupported
++		}
++		changed = true
++	}
++	return out, changed, ""
++}
++
++func handoffSystemMessage(m gjson.Result) bool {
++	want := 2
++	if oc := m.Get("output_config"); oc.Exists() {
++		want++
++		if !oc.IsObject() || len(oc.Map()) != 1 {
++			return false
++		}
++		switch oc.Get("effort").String() {
++		case "low", "medium", "high", "xhigh", "max":
++		default:
++			return false
++		}
++	}
++	if len(m.Map()) != want {
++		return false
++	}
++	c := m.Get("content")
++	if c.Type == gjson.String {
++		return true
++	}
++	if !c.IsArray() {
++		return false
++	}
++	for _, b := range c.Array() {
++		if b.Get("type").String() != "text" || b.Get("text").Type != gjson.String || handoffFieldCount(b) != 2 {
++			return false
++		}
++	}
++	return true
 +}
 +
 +func handoffPrivateBlock(b gjson.Result) bool {
@@ -12395,10 +12448,10 @@ index 0000000000000000000000000000000000000000..4bef2000d3344464b6c330254d65b1c6
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e3df21aae71d92d1e2b0c92254615904ff807c8
+index 0000000000000000000000000000000000000000..e958a0787cd3d874a7f5f9e3d5878ced67246ebf
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,97 @@
 +package handlers
 +
 +import (
@@ -12470,12 +12523,38 @@ index 0000000000000000000000000000000000000000..1e3df21aae71d92d1e2b0c9225461590
 +		}
 +	}
 +}
++
++func TestClaudeHandoffResumeControl(t *testing.T) {
++	insert := func(s string) []byte {
++		return []byte(strings.Replace(handoffHistoryFixture, `"messages":[`, `"messages":[`+s+",", 1))
++	}
++	const marker = `{"role":"system","content":[],"output_config":{"effort":"medium"}}`
++	const reminder = `{"role":"system","content":[{"type":"text","text":"fixture reminder"}]}`
++	b := insert(marker + "," + reminder)
++	for _, explicit := range []bool{false, true} {
++		x := b
++		want := "medium"
++		if explicit {
++			x = []byte(strings.Replace(string(b), `"model":`, `"output_config":{"effort":"high"},"model":`, 1))
++			want = "high"
++		}
++		o, _, why := claudeHandoffHistory(x)
++		if why != "" || !PortableFallbackBody(o, false) || gjson.GetBytes(o, "output_config.effort").String() != want || gjson.GetBytes(o, "messages.1").Raw != reminder || gjson.GetBytes(o, "messages.0").Raw != marker {
++			t.Fatal("resume control or current effort lost")
++		}
++	}
++	for _, bad := range []string{`{"role":"system","content":[],"container":"opaque"}`, `{"role":"system","content":[{"type":"thinking","thinking":"private"}]}`, `{"role":"system","content":[],"output_config":{"effort":"unadmitted"}}`} {
++		if _, _, why := claudeHandoffHistory(insert(bad)); why == "" {
++			t.Fatal("accepted unsupported control")
++		}
++	}
++}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d616eab0f6aca4a040f97d1775d9104cc8e1d47f
+index 0000000000000000000000000000000000000000..f30e320f7049096a24add72c92d7aa6e6efe3d7e
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,452 @@
 +package handlers
 +
 +import (
@@ -12906,7 +12985,13 @@ index 0000000000000000000000000000000000000000..d616eab0f6aca4a040f97d1775d9104c
 +	projected := false
 +	if claude && provider == "codex" {
 +		var problem string
++		originalEffort := gjson.GetBytes(body, "output_config.effort")
 +		body, projected, problem = claudeHandoffHistory(body)
++		if problem == "" && !originalEffort.Exists() && gjson.GetBytes(body, "output_config.effort").Exists() {
++			if model, p := h.QuotaRoute(c, requested, body); model != target || p != provider {
++				problem = "The destination is not available for the effort in this conversation."
++			}
++		}
 +		if problem != "" {
 +			c.JSON(409, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "quota_fallback_incompatible", "message": problem + " No handoff was attempted."}})
 +			return nil, false
