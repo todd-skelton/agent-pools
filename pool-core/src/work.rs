@@ -333,15 +333,29 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
     let iso_or_null = |t: f64| if t.is_finite() { json!(js::iso(t)) } else { Value::Null };
     let mut providers = Map::new();
     for provider in PROVIDERS {
+        let other = PROVIDERS.iter().find(|p| **p != provider).copied().unwrap_or(provider);
+        let other_roots = roots(sessions, other);
         let roots = roots(sessions, provider);
         let mine: Vec<&Declaration> = declared.iter().filter(|d| d.provider == provider).collect();
         let root_of = |d: &Declaration| d.root_sid.as_ref().and_then(|r| roots.get(r)).copied();
+        // How many declarations name each root: a root several share (a thread reused for one
+        // task after another) holds all of their usage, which no one of them can be charged.
+        let mut sharing: HashMap<&str, usize> = HashMap::new();
+        for d in &mine {
+            if let Some(r) = &d.root_sid { *sharing.entry(r.as_str()).or_insert(0) += 1; }
+        }
 
-        // Cost samples: ended work whose whole run is inside the usage window.
+        // Cost samples: ended work whose whole run is inside the usage window, under a root no
+        // other declaration names.
         let mut costs: BTreeMap<Key, Cost> = BTreeMap::new();
+        let mut shared_excluded = 0;
         for d in &mine {
             let (Some(end), Some(root)) = (d.ended_at, root_of(d)) else { continue };
             let Some(units) = root.units else { continue };
+            if d.root_sid.as_deref().and_then(|r| sharing.get(r)).is_some_and(|n| *n > 1) {
+                shared_excluded += 1;
+                continue;
+            }
             let hours = (end - d.started_at) / HOUR;
             // Comparisons with an unknown (NaN) time are false, so unknown inputs give no sample.
             let whole_run_seen = usage_at >= end && d.started_at >= usage_from && hours >= MIN_SAMPLE_HOURS;
@@ -354,9 +368,31 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             c.hours += hours;
         }
         let median_of = |k: &Key| costs.get(k).and_then(|c| crate::value::median(&c.rates));
+        // Conservative stand-ins for work with no measured cost of its own: the costliest
+        // measured kind with the same model and effort, else the costliest measured kind here.
+        let (mut model_effort_max, mut provider_max): (HashMap<(String, String), f64>, Option<f64>) = (HashMap::new(), None);
+        for (k, c) in &costs {
+            let Some(m) = crate::value::median(&c.rates).filter(|m| m.is_finite()) else { continue };
+            let e = model_effort_max.entry((k.2.clone(), k.3.clone())).or_insert(m);
+            *e = e.max(m);
+            provider_max = Some(provider_max.map_or(m, |p: f64| p.max(m)));
+        }
+        let estimate_of = |d: &Declaration| -> Option<(f64, &'static str)> {
+            if let Some(m) = median_of(&key(d)) {
+                return Some((m, "measured"));
+            }
+            let me = (d.model.clone().unwrap_or_default(), d.effort.clone().unwrap_or_default());
+            if !me.0.is_empty() && !me.1.is_empty() {
+                if let Some(m) = model_effort_max.get(&me) {
+                    return Some((*m, "model-effort-max"));
+                }
+            }
+            provider_max.map(|m| (m, "provider-max"))
+        };
 
         // Running work, and what the usage report has not seen of it yet.
         let (mut running, mut pending, mut pending_unknown) = (Vec::new(), 0.0, 0);
+        let (mut pending_estimated, mut pending_unestimated) = (0.0, 0);
         for d in &mine {
             let root = root_of(d);
             let last = [d.started_at, d.updated_at, root.map_or(f64::NEG_INFINITY, |r| r.last_at)].into_iter().fold(f64::NEG_INFINITY, f64::max);
@@ -366,16 +402,27 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             let seen = root.is_some() && usage_at >= d.started_at;
             let unseen = !seen;
             let expected = median_of(&key(d));
+            let estimate = estimate_of(d);
             if unseen {
                 match expected {
                     Some(r) => pending += r,
-                    None => pending_unknown += 1,
+                    None => {
+                        pending_unknown += 1;
+                        match estimate {
+                            Some((r, _)) => pending_estimated += r,
+                            None => pending_unestimated += 1,
+                        }
+                    }
                 }
             }
             let mut v = view(d);
             v["usageSeen"] = json!(!unseen);
             v["unitsSoFar"] = root.and_then(|r| r.units).map_or(Value::Null, number);
             v["expectedUnitsPerHour"] = expected.map_or(Value::Null, number);
+            v["estimatedUnitsPerHour"] = estimate.map_or(Value::Null, |(r, _)| number(r));
+            v["estimateBasis"] = estimate.map_or(Value::Null, |(_, b)| json!(b));
+            // Its root has sessions only under the other provider: it will never be seen here.
+            v["rootUnderOtherProvider"] = json!(root.is_none() && d.root_sid.as_ref().is_some_and(|r| other_roots.contains_key(r)));
             running.push(v);
         }
 
@@ -384,18 +431,20 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
             ("pace" | "idle", Some(t), Some(o)) => Some(t - o - pending),
             _ => None,
         };
+        let conservative = spare.filter(|_| pending_unestimated == 0).map(|s| s - pending_estimated);
+        let fits_in = |s: Option<f64>, median: f64| match (a.mode, s) {
+            ("burn", _) => Value::Null,
+            (_, Some(s)) if median > 0.0 => json!((s.max(0.0) / median).floor() as i64),
+            _ => Value::Null,
+        };
         let cost_rows: Vec<Value> = costs.iter().map(|((project, kind, model, effort), c)| {
             let median = crate::value::median(&c.rates).unwrap_or(f64::NAN);
-            let fits = match (a.mode, spare) {
-                ("burn", _) => Value::Null,
-                (_, Some(s)) if median > 0.0 => json!((s.max(0.0) / median).floor() as i64),
-                _ => Value::Null,
-            };
             let blank = |s: &String| if s.is_empty() { Value::Null } else { json!(s) };
             json!({ "project": project, "kind": kind, "model": blank(model), "effort": blank(effort),
                 "samples": c.rates.len(), "unitsPerHour": number(median),
                 "meanUnitsPerHour": number(c.units / c.hours), "totalUnits": number(c.units),
-                "totalHours": number(c.hours), "fitsInSpare": fits })
+                "totalHours": number(c.hours), "fitsInSpare": fits_in(spare, median),
+                "fitsInConservativeSpare": fits_in(conservative, median) })
         }).collect();
 
         // Attribution over the usage window: declared projects and everything else.
@@ -422,10 +471,13 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
                 "observedUnitsPerHour": a.observed.map_or(Value::Null, number),
                 "pendingUnitsPerHour": number(pending), "pendingUnknown": pending_unknown,
                 "spareUnitsPerHour": spare.map_or(Value::Null, number),
+                "pendingEstimatedUnitsPerHour": number(pending_estimated), "pendingUnestimated": pending_unestimated,
+                "conservativeSpareUnitsPerHour": conservative.map_or(Value::Null, number),
                 "next": a.next,
             },
             "running": running,
             "costs": cost_rows,
+            "sharedRootSamplesExcluded": shared_excluded,
             "attribution": { "from": iso_or_null(usage_from), "until": iso_or_null(usage_at),
                 "byProject": by_project, "undeclaredUnits": number(undeclared), "unmeasuredRoots": unmeasured },
         }));
@@ -443,9 +495,11 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
         "notes": [
             "Advisory only: Agent Pools never refuses, delays or reserves work. Each dispatcher decides.",
             "mode burn: the forecast recommends using quota as fast as useful work allows until `until` (a Codex reset restarts its window, so draining before a redemption is the modeled best); ceilingUnitsPerHour is the model's ceiling, not a target.",
-            "mode pace: spareUnitsPerHour = targetUnitsPerHour - observedUnitsPerHour (all traffic, every project) - pendingUnitsPerHour (running declared work the usage report has not seen yet). It can be negative.",
+            "mode pace: spareUnitsPerHour = targetUnitsPerHour - observedUnitsPerHour (all traffic, every project) - pendingUnitsPerHour (running declared work the usage report has not seen yet, at its kind's measured cost). It can be negative.",
+            "conservativeSpareUnitsPerHour = spareUnitsPerHour - pendingEstimatedUnitsPerHour: the unseen running work with no measured cost of its own (pendingUnknown) counted at the costliest measured kind with its model and effort, else the costliest measured kind on the provider (each running entry's estimateBasis). Null when spare is, or when nothing is measured to estimate from (pendingUnestimated).",
             "mode idle: the schedule expects no quota until `until`. unknown: see reason; missing or stale data is not spare capacity.",
-            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. fitsInSpare is spare divided by the median, for convenience.",
+            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name holds all of their usage and gives no sample (sharedRootSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
+            "running[].rootUnderOtherProvider: the declared rootSid has sessions only under the other provider, so this work will not be seen until it ends or expires.",
             "Units are baseline weekly allowances within a provider, the forecast's units."
         ],
     })

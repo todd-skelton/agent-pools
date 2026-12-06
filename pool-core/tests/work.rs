@@ -260,3 +260,59 @@ fn spare_subtracts_pending_work_and_fits_by_measured_cost() {
     assert_eq!(lane["unitsPerHour"].as_f64(), Some(0.5));
     assert_eq!(lane["fitsInSpare"], 0);
 }
+
+/// Unseen running work with no measured cost of its own is counted in the conservative spare
+/// at the costliest measured kind with its model and effort, else the costliest on the provider.
+/// A root several declarations share gives no cost sample, and a root that is the other
+/// provider's is flagged.
+#[test]
+fn conservative_spare_counts_unpriced_work_and_shared_roots_give_no_sample() {
+    let mut f = with_stale_after(&forecast(), "2026-12-12T00:00:00Z");
+    f["providers"]["codex"]["demand"]["unitsPerHour"] = json!(0.1);
+    let later = t("2026-12-11T16:00:00Z");
+    let mut log = Vec::new();
+    let ended = |log: &mut Vec<Value>, id: &str, kind: &str, root: &str, start: &str, end: &str| {
+        declare(log, json!({ "id": id, "project": "chase-sets", "kind": kind, "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "rootSid": root }), t(start)).unwrap();
+        declare(log, json!({ "id": id, "ended": true }), t(end)).unwrap();
+    };
+    ended(&mut log, "x", "implementation", "lane-a", "2026-12-04T09:00:00Z", "2026-12-04T10:00:00Z");
+    ended(&mut log, "z", "review", "lane-b", "2026-12-04T10:00:00Z", "2026-12-04T11:00:00Z");
+    // One thread reused for two tasks: its 6 units cannot be charged to either.
+    ended(&mut log, "s1", "benchmark", "bench", "2026-12-04T08:00:00Z", "2026-12-04T08:30:00Z");
+    ended(&mut log, "s2", "benchmark", "bench", "2026-12-04T09:00:00Z", "2026-12-04T10:00:00Z");
+    // Running and unseen, with no samples of their own kind.
+    declare(&mut log, json!({ "id": "y", "project": "corten", "kind": "optimization", "provider": "codex", "model": "gpt-6.2-sol", "effort": "high" }), later - 60_000.0).unwrap();
+    declare(&mut log, json!({ "id": "w", "project": "corten", "kind": "planning", "provider": "codex", "model": "gpt-6.2-astra", "effort": "low", "rootSid": "c-root" }), later - 60_000.0).unwrap();
+    let doc = work::build_advice(Some(&f), Some(&usage()), &work::declarations(&log), later);
+    let codex = &doc["providers"]["codex"];
+    let a = &codex["advice"];
+    assert_eq!(codex["sharedRootSamplesExcluded"], 2);
+    let kinds: Vec<&str> = codex["costs"].as_array().unwrap().iter().map(|c| c["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["implementation", "review"]);
+    // Spare as before: nothing unseen has a measured cost of its own.
+    assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(0.37619));
+    assert_eq!(a["pendingUnknown"], 2);
+    // y: the costliest sol/high kind (review, 1.5/h); w: no astra/low samples, so the costliest
+    // kind on the provider (1.5/h).
+    assert_eq!(a["pendingEstimatedUnitsPerHour"].as_f64(), Some(3.0));
+    assert_eq!(a["pendingUnestimated"], 0);
+    assert_eq!(a["conservativeSpareUnitsPerHour"].as_f64(), Some(-2.62381));
+    let running = codex["running"].as_array().unwrap();
+    let by_id = |id: &str| running.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(by_id("y")["estimateBasis"], "model-effort-max");
+    assert_eq!(by_id("y")["rootUnderOtherProvider"], false);
+    assert_eq!(by_id("w")["estimateBasis"], "provider-max");
+    assert_eq!(by_id("w")["estimatedUnitsPerHour"].as_f64(), Some(1.5));
+    assert_eq!(by_id("w")["rootUnderOtherProvider"], true);
+    assert_eq!(codex["costs"][0]["fitsInSpare"], 0);
+    assert_eq!(codex["costs"][0]["fitsInConservativeSpare"], 0);
+
+    // With nothing measured on the provider, unpriced work leaves the conservative spare unknown.
+    let mut log = Vec::new();
+    declare(&mut log, json!({ "id": "y", "project": "corten", "kind": "optimization", "provider": "codex" }), later - 60_000.0).unwrap();
+    let doc = work::build_advice(Some(&f), Some(&usage()), &work::declarations(&log), later);
+    let a = &doc["providers"]["codex"]["advice"];
+    assert_eq!(a["pendingUnestimated"], 1);
+    assert_eq!(a["spareUnitsPerHour"].as_f64(), Some(0.37619));
+    assert_eq!(a["conservativeSpareUnitsPerHour"], Value::Null);
+}

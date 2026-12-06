@@ -315,7 +315,20 @@ A body of work is its root session and everything under it: Codex subagents shar
 root's session id and Claude subagents name their parent, so a benchmark that fans out ten
 ways measures as one costlier kind of work. `costs` gives, per project, kind, model and
 effort, the median quota units per declared hour of ended work (with `fitsInSpare`, spare
-divided by that median, in `pace` mode). `attribution` divides the usage window between
+divided by that median, in `pace` mode). A root session several declarations name (a thread
+reused for one task after another) holds all of their usage, so it gives no cost sample
+(`sharedRootSamplesExcluded`); until 0.2.47 it did, and Corten's rates read 66-432 units an
+hour.
+
+Running work the usage report has not seen yet and whose kind has no measured cost
+(`pendingUnknown`) is left out of `spareUnitsPerHour`, so a dispatcher could not tell how much
+of the spare it would take. `conservativeSpareUnitsPerHour` counts it: each such entry at the
+costliest measured kind with its model and effort, else the costliest measured kind on the
+provider (`pendingEstimatedUnitsPerHour`; each running entry's `estimatedUnitsPerHour` and
+`estimateBasis`), with `fitsInConservativeSpare` on each cost. It is null only when nothing on
+the provider is measured (`pendingUnestimated`). A running entry whose `rootSid` has sessions
+only under the other provider (`rootUnderOtherProvider`) will not be seen until it ends or
+expires: its declaration names the wrong root. `attribution` divides the usage window between
 declared projects and undeclared use (interactive threads, orchestrators, projects that do
 not declare). Units are the forecast's baseline weekly allowances.
 ### The design system
