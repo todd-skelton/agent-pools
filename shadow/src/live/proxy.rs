@@ -201,6 +201,9 @@ impl Supervisor {
             }
             #[cfg(windows)]
             cmd.creation_flags(machine::DETACHED_PROCESS | machine::CREATE_NEW_PROCESS_GROUP);
+            // Its own process group, so a signal to the service's group (Ctrl+C) does not end it.
+            #[cfg(unix)]
+            cmd.process_group(0);
             cmd.spawn()
         });
         let mut child = match spawned {

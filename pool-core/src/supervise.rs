@@ -126,22 +126,33 @@ pub fn same_identity(record: &Value, actual: Option<&Value>) -> bool {
     number(record.get("pid")) == number(actual.get("ProcessId")) && created.is_finite() && created == js::date_parse_value(actual.get("CreationDate"))
 }
 
-fn normalize_path(v: Option<&Value>) -> String {
+/// A path in the install's own style: an absolute Unix path (`/srv/pool/...`) is compared exactly,
+/// as Linux names files; anything else as Windows names them, slashes as backslashes and without
+/// regard to case. The style comes from the install's own path, so the same answers hold on any
+/// machine that checks them.
+fn unix_style(path: &str) -> bool {
+    path.starts_with('/')
+}
+
+fn normalize_path_as(v: Option<&Value>, unix: bool) -> String {
     let s = match v {
         None | Some(Value::Null) => String::new(),
         Some(v) => js::to_string(Some(v)),
     };
-    s.replace('/', "\\").to_lowercase()
+    if unix { s } else { s.replace('/', "\\").to_lowercase() }
 }
 
 /// `ownedProxy(actual, poolRoot, configPath)`: one of the pool's own proxy builds
-/// (`<root>\proxy\<version>\cli-proxy-api.exe`) running the pool's config.
+/// (`<root>\proxy\<version>\cli-proxy-api.exe`, or `<root>/proxy/<version>/cli-proxy-api` for
+/// an install on Unix) running the pool's config.
 pub fn owned_proxy(actual: Option<&Value>, pool_root: &str, config_path: &str) -> bool {
     let Some(actual) = actual.filter(|a| js::truthy(Some(*a))) else { return false };
-    let exe = normalize_path(actual.get("ExecutablePath"));
-    let builds = normalize_path(Some(&json!(pool_root))).trim_end_matches('\\').to_string() + "\\proxy\\";
+    let unix = unix_style(pool_root);
+    let (sep, name) = if unix { ('/', "/cli-proxy-api") } else { ('\\', "\\cli-proxy-api.exe") };
+    let exe = normalize_path_as(actual.get("ExecutablePath"), unix);
+    let builds = format!("{}{sep}proxy{sep}", normalize_path_as(Some(&json!(pool_root)), unix).trim_end_matches(sep));
     exe.starts_with(&builds)
-        && exe.ends_with("\\cli-proxy-api.exe")
+        && exe.ends_with(name)
         && !exe[builds.len()..].contains("..")
         && uses_config(actual.get("CommandLine"), config_path)
 }
@@ -154,16 +165,20 @@ pub fn uses_config(command_line: Option<&Value>, config_path: &str) -> bool {
         None | Some(Value::Null) => String::new(),
         Some(v) => js::to_string(Some(v)),
     };
-    let want = normalize_path(Some(&json!(config_path)));
+    let unix = unix_style(config_path);
+    let want = normalize_path_as(Some(&json!(config_path)), unix);
     let values: Vec<String> = CONFIG.captures_iter(&text).map(|m| m.get(1).or(m.get(2)).map_or("", |v| v.as_str()).to_string()).collect();
-    !values.is_empty() && values.iter().all(|v| normalize_path(Some(&json!(v))) == want)
+    !values.is_empty() && values.iter().all(|v| normalize_path_as(Some(&json!(v)), unix) == want)
 }
 
 /// `sameProcess(record, actual, executable, configPath)`: the same identity, and running the
 /// executable and config the install selects now.
 pub fn same_process(record: &Value, actual: Option<&Value>, executable: &str, config_path: &str) -> bool {
+    let unix = unix_style(executable);
     same_identity(record, actual)
-        && actual.is_some_and(|a| normalize_path(a.get("ExecutablePath")) == normalize_path(Some(&json!(executable))) && uses_config(a.get("CommandLine"), config_path))
+        && actual.is_some_and(|a| {
+            normalize_path_as(a.get("ExecutablePath"), unix) == normalize_path_as(Some(&json!(executable)), unix) && uses_config(a.get("CommandLine"), config_path)
+        })
 }
 
 /// What the takeover may do on the machine. Lookups fail with a message; `timed_out` says

@@ -207,8 +207,7 @@ fn transport(e: reqwest::Error) -> Failure {
 }
 
 fn inside(path: &Path, dir: &Path) -> bool {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-    lower(path).starts_with(&(lower(dir) + "\\"))
+    super::copy::within(path, dir)
 }
 
 impl Io for FileIo {

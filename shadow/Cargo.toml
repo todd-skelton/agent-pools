@@ -62,6 +62,10 @@ flate2 = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_JobObjects", "Wdk_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 # Toasts (live::notify) through WinRT, as Agent Pools showed them through Windows PowerShell.
 windows = { version = "0.62", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_System_WinRT"] }
+# Live mode's process checks on Linux (kill, setpriority, the clock tick); already in the tree
+# through tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # The refresh loop's tests run on a paused clock.

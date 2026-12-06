@@ -26,8 +26,9 @@ use super::MARKER;
 /// The rehearsal's ports: proxy, service, inference relay, desktop relay, gateway. The live
 /// install's are 8317, 8318, 8319, 8000 and 8330 (the tailnet proxy 8327); the copy's 8320-8324.
 pub const PORTS: [u16; 5] = [8340, 8341, 8342, 8343, 8344];
-/// The stand-in's place, as `<root>\proxy\<version>\cli-proxy-api.exe` (`ownedProxy`).
-pub const STAND_IN: &str = "proxy/0.0.0-standin/cli-proxy-api.exe";
+/// The stand-in's place, as `<root>\proxy\<version>\cli-proxy-api.exe` (`ownedProxy`), without
+/// the `.exe` on Unix.
+pub const STAND_IN: &str = if cfg!(windows) { "proxy/0.0.0-standin/cli-proxy-api.exe" } else { "proxy/0.0.0-standin/cli-proxy-api" };
 pub const GATEWAY_HOST: &str = "pool.rehearsal.invalid";
 
 fn made_up(kind: &str) -> String {
@@ -103,6 +104,12 @@ pub fn make(live: &crate::sources::Install, dest: &Path, exe: &Path) -> std::io:
     put("state/certs/desktop-relay.crt", cert.as_bytes())?;
     put("state/certs/desktop-relay.key", key.as_bytes())?;
     put(STAND_IN, &std::fs::read(exe)?)?;
+    // A program on Unix only runs with its execute bits; Windows has none.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest.join(STAND_IN), std::fs::Permissions::from_mode(0o755))?;
+    }
     std::fs::create_dir_all(dest.join("logs"))?;
     // The marker last: a rehearsal half made does not open.
     put(MARKER, serde_json::to_string_pretty(&json!({ "createdAt": pool_core::js::iso(crate::watch::now_ms()), "from": live.root() })).unwrap_or_default().as_bytes())?;

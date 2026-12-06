@@ -9,13 +9,65 @@
 //!
 //! A backup is the same file Backup-Pool-Secrets.ps1 writes: a standard zip (deflate), protected
 //! with `CryptProtectData` in the current user's scope, so either side restores the other's.
+//!
+//! On Linux there is no DPAPI: a backup is the plain zip (`agentpools-<stamp>.zip`), readable
+//! by its owner only (0600, in a directory made 0700), which is what the user scope gave on
+//! Windows: any process of that account could open it there too. A copy taken off the machine
+//! is not protected.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Backup-Pool-Secrets.ps1's defaults.
+/// Backup-Pool-Secrets.ps1's defaults; on Unix `~/AgentPools-backups`.
+#[cfg(windows)]
 pub const BACKUPS: &str = r"D:\Users\ToddS\AgentPools-backups";
 pub const KEEP: usize = 14;
+/// A backup's file name ends with this.
+const EXT: &str = if cfg!(windows) { ".zip.dpapi" } else { ".zip" };
+
+/// The default backup directory.
+#[cfg(windows)]
+pub fn backups() -> PathBuf {
+    PathBuf::from(BACKUPS)
+}
+
+/// The default backup directory.
+#[cfg(not(windows))]
+pub fn backups() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("AgentPools-backups"), |h| PathBuf::from(h).join("AgentPools-backups"))
+}
+
+fn is_backup(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agentpools-") && n.ends_with(EXT))
+}
+
+/// A zip as a backup holds it: DPAPI on Windows, as it is elsewhere.
+fn seal(zipped: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if cfg!(windows) { dpapi::protect(&zipped) } else { Ok(zipped) }
+}
+
+fn unseal(sealed: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    if cfg!(windows) { dpapi::unprotect(&sealed) } else { Ok(sealed) }
+}
+
+/// `dir` and its missing parents, the new ones owner-only on Unix.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// A new file owner-only on Unix (the default elsewhere), failing if it exists.
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(data)
+}
 /// What a backup holds, under the install (each when it is there; `auth` and `proxy.yaml` must be).
 const BACKED_UP: [&str; 4] = ["state/secrets.json", "state/compaction-keys.json", "state/install.json", "state/pool-state.json"];
 
@@ -54,16 +106,25 @@ fn positional(args: &[String], flags: &[&str]) -> Vec<String> {
 pub async fn tunnel(args: &[String]) -> std::io::Result<i32> {
     let root = positional(args, &[]).into_iter().next().ok_or_else(|| other("usage: pools-rs tunnel <root>"))?;
     let root = PathBuf::from(root);
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(|| other("LOCALAPPDATA is not set"))?;
-    let exe = local.join(r"Programs\cloudflared\cloudflared.exe");
-    let config = root.join(r"state\cloudflared\config.yml");
+    // Windows: the per-user install; elsewhere the first `cloudflared` on PATH (the package's).
+    let exe = if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(|| other("LOCALAPPDATA is not set"))?;
+        local.join("Programs").join("cloudflared").join("cloudflared.exe")
+    } else {
+        match super::admission::resolve_exe("cloudflared") {
+            Ok(p) => p,
+            Err(_) => return Ok(2),
+        }
+    };
+    let config = root.join("state").join("cloudflared").join("config.yml");
     if !exe.is_file() || !config.is_file() {
         return Ok(2);
     }
-    let needle = config.to_string_lossy().to_lowercase();
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let needle = fold(&config.to_string_lossy());
     loop {
         let running = super::machine::processes_named("cloudflared.exe").into_iter().any(|pid| {
-            super::machine::win_process_info(pid).and_then(|i| i.get("CommandLine").and_then(|c| c.as_str()).map(|c| c.to_lowercase().contains(&needle))).unwrap_or(false)
+            super::machine::win_process_info(pid).and_then(|i| i.get("CommandLine").and_then(|c| c.as_str()).map(|c| fold(c).contains(&needle))).unwrap_or(false)
         });
         if !running {
             break;
@@ -85,7 +146,7 @@ pub async fn tunnel(args: &[String]) -> std::io::Result<i32> {
 /// into the destination and removes all but the newest `keep`. Prints the file and its size.
 pub fn backup(args: &[String]) -> std::io::Result<()> {
     let root = positional(args, &["--destination", "--keep"]).into_iter().next().ok_or_else(|| other("usage: pools-rs backup <root> [--destination <dir>] [--keep <n>]"))?;
-    let dest = PathBuf::from(flag(args, "--destination").unwrap_or(BACKUPS));
+    let dest = flag(args, "--destination").map_or_else(backups, PathBuf::from);
     let keep = flag(args, "--keep").map(str::parse).transpose().map_err(other)?.unwrap_or(KEEP);
     let out = write_backup(Path::new(&root), &dest, keep, std::time::SystemTime::now())?;
     println!("Backup written: {} ({} KB)", out.display(), (std::fs::metadata(&out)?.len() as f64 / 1024.0).round());
@@ -121,21 +182,19 @@ fn entries(root: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
 }
 
 pub fn write_backup(root: &Path, dest: &Path, keep: usize, now: std::time::SystemTime) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dest)?;
+    private_dir(dest)?;
     let ms = now.duration_since(std::time::UNIX_EPOCH).map_err(other)?.as_millis() as f64;
     let iso = pool_core::js::iso(ms);
     // yyyyMMddTHHmmssZ, as the script names them.
     let stamp: String = format!("{}Z", iso[..19].replace(['-', ':'], ""));
     let zipped = zip::write(&entries(root)?, &iso)?;
-    let sealed = dpapi::protect(&zipped)?;
-    let out = dest.join(format!("agentpools-{stamp}.zip.dpapi"));
+    let sealed = seal(zipped)?;
+    let out = dest.join(format!("agentpools-{stamp}{EXT}"));
     let part = dest.join(format!(".agentpools-{stamp}.partial"));
-    std::fs::write(&part, &sealed)?;
+    let _ = std::fs::remove_file(&part);
+    write_private(&part, &sealed)?;
     std::fs::rename(&part, &out)?;
-    let mut all: Vec<PathBuf> = std::fs::read_dir(dest)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agentpools-") && n.ends_with(".zip.dpapi")))
-        .collect();
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dest)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_backup(p)).collect();
     all.sort();
     all.reverse();
     for old in all.iter().skip(keep) {
@@ -153,15 +212,12 @@ pub fn restore(args: &[String]) -> std::io::Result<()> {
     let backup = match named {
         Some(b) => PathBuf::from(b),
         None => {
-            let mut all: Vec<PathBuf> = std::fs::read_dir(BACKUPS)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agentpools-") && n.ends_with(".zip.dpapi")))
-                .collect();
+            let mut all: Vec<PathBuf> = std::fs::read_dir(backups())?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_backup(p)).collect();
             all.sort();
             all.pop().ok_or_else(|| other("No backup archive found"))?
         }
     };
-    let files = zip::read(&dpapi::unprotect(&std::fs::read(&backup)?)?)?;
+    let files = zip::read(&unseal(std::fs::read(&backup)?)?)?;
     if args.iter().any(|a| a == "--list") {
         for (name, data) in &files {
             println!("{name}\t{}", data.len());
@@ -171,7 +227,7 @@ pub fn restore(args: &[String]) -> std::io::Result<()> {
     let file_name = backup.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let target = match flag(args, "--target") {
         Some(t) => PathBuf::from(t),
-        None => backup.with_file_name(format!("restored-{}", file_name.trim_start_matches("agentpools-").trim_end_matches(".zip.dpapi"))),
+        None => backup.with_file_name(format!("restored-{}", file_name.trim_start_matches("agentpools-").trim_end_matches(EXT))),
     };
     if target.exists() {
         return Err(other(format!("{} exists; restore into a new directory", target.display())));
@@ -181,8 +237,8 @@ pub fn restore(args: &[String]) -> std::io::Result<()> {
     }
     for (name, data) in &files {
         let p = target.join(name);
-        std::fs::create_dir_all(p.parent().unwrap_or(&target))?;
-        std::fs::write(p, data)?;
+        private_dir(p.parent().unwrap_or(&target))?;
+        write_private(&p, data)?;
     }
     println!("Restored {} to {}", backup.display(), target.display());
     println!("Review the contents, then restore auth/, state/secrets.json, state/compaction-keys.json (when present), state/install.json, state/pool-state.json and proxy.yaml into the pool root.");
@@ -371,7 +427,6 @@ mod tests {
         assert!(zip::read(&flipped).is_err(), "a changed byte fails its checksum");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_backup_holds_the_install_s_credentials_and_keeps_the_newest() {
         let root = scratch("root");
@@ -382,7 +437,8 @@ mod tests {
         std::fs::write(root.join("state/secrets.json"), "{\"managementKey\":\"made-up\"}").unwrap();
         std::fs::write(root.join("state/install.json"), "{}").unwrap();
         std::fs::write(root.join("proxy.yaml"), "port: 1\n").unwrap();
-        let dest = scratch("dest");
+        // Not there yet: the backup makes it.
+        let dest = scratch("dest").join("backups");
         let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
         let mut made = Vec::new();
         for i in 0..4 {
@@ -391,12 +447,26 @@ mod tests {
         assert!(!made[0].exists() && made[1..].iter().all(|p| p.exists()), "the newest three are kept");
         assert!(made[3].file_name().unwrap().to_str().unwrap().starts_with("agentpools-2026"), "{}", made[3].display());
         let sealed = std::fs::read(&made[3]).unwrap();
+        #[cfg(windows)]
         assert!(zip::read(&sealed).is_err(), "the file is protected, not a plain zip");
-        let names: Vec<String> = zip::read(&dpapi::unprotect(&sealed).unwrap()).unwrap().into_iter().map(|(n, _)| n).collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&made[3]), 0o600, "the backup is its owner's only");
+            assert_eq!(mode(&dest), 0o700, "as is the directory made for it");
+            assert!(made[3].to_string_lossy().ends_with(".zip"));
+        }
+        let names: Vec<String> = zip::read(&unseal(sealed).unwrap()).unwrap().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["auth/nested/two.json", "auth/one.json", "state/secrets.json", "state/install.json", "proxy.yaml"]);
         let target = dest.join("restored");
         restore(&[made[3].to_string_lossy().into(), "--target".into(), target.to_string_lossy().into()]).unwrap();
         assert_eq!(std::fs::read_to_string(target.join("auth/nested/two.json")).unwrap(), "made up 2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(target.join("state/secrets.json")).unwrap().permissions().mode() & 0o777, 0o600, "restored secrets are the owner's only");
+        }
         assert!(restore(&[made[3].to_string_lossy().into(), "--target".into(), target.to_string_lossy().into()]).is_err(), "never over an existing directory");
     }
 }

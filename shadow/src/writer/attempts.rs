@@ -188,12 +188,32 @@ mod tests {
         let session_usage: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session-usage.json")).unwrap()).unwrap();
         let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(golden.join("outputs/attempts/cases.json")).unwrap()).unwrap();
         assert_eq!(cases.len(), 4);
-        let shown = dir.to_string_lossy().replace('/', "\\");
+        // The golden report names paths as Windows does; elsewhere the fixture's own paths are
+        // compared with their slashes turned.
+        let sep = std::path::MAIN_SEPARATOR;
+        let shown = if cfg!(windows) { dir.to_string_lossy().replace('/', "\\") } else { dir.to_string_lossy().into_owned() };
+        fn windows_paths(v: &mut Value) {
+            match v {
+                Value::String(s) if s.starts_with("<dir>") => *s = s.replace('/', "\\"),
+                Value::Array(a) => a.iter_mut().for_each(windows_paths),
+                Value::Object(o) => o.values_mut().for_each(windows_paths),
+                _ => {}
+            }
+        }
         for c in &cases {
-            let root = c["root"].as_str().map(|r| if r.is_empty() { String::new() } else { format!("{shown}\\{r}") });
+            let root = c["root"].as_str().map(|r| if r.is_empty() { String::new() } else { format!("{shown}{sep}{r}") });
             let out = build(&session_usage, root.as_deref()).unwrap();
-            let out: Value = serde_json::from_str(&js::stringify(&out).replace(&js::stringify(&json!(shown)).trim_matches('"').to_string(), "<dir>")).unwrap();
-            assert_eq!(js::stringify(&out), js::stringify(&c["output"]), "{}", c["name"]);
+            let mut out: Value = serde_json::from_str(&js::stringify(&out).replace(&js::stringify(&json!(shown)).trim_matches('"').to_string(), "<dir>")).unwrap();
+            windows_paths(&mut out);
+            let mut want = c["output"].clone();
+            if !cfg!(windows) {
+                // The fixture's "absolute" dispatch names its transcript by a Windows drive path,
+                // which no Unix machine has.
+                if let Some(a) = want.get_mut("attempts").and_then(Value::as_array_mut) {
+                    a.retain(|e| e.get("label") != Some(&json!("absolute")));
+                }
+            }
+            assert_eq!(js::stringify(&out), js::stringify(&want), "{}", c["name"]);
         }
     }
 }

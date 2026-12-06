@@ -55,7 +55,7 @@ impl Install {
     /// `state/secrets.json`.
     pub fn open(root: &Path, live_root: &Path, live: bool) -> std::io::Result<Install> {
         let root = std::fs::canonicalize(root).map_err(|e| std::io::Error::other(format!("{}: {e}", root.display())))?;
-        let is_live = std::fs::canonicalize(live_root).is_ok_and(|l| l.to_string_lossy().eq_ignore_ascii_case(&root.to_string_lossy()));
+        let is_live = std::fs::canonicalize(live_root).is_ok_and(|l| crate::writer::copy::same_path(&l, &root));
         let rehearsal = root.join(MARKER).exists();
         if is_live && !live {
             return Err(std::io::Error::other(format!("{} is the live install: pass --live (cutover only)", root.display())));
@@ -120,9 +120,12 @@ impl Install {
         format!("http://127.0.0.1:{}", self.supervisor_port())
     }
 
-    /// `path.resolve(root, install.proxyBinary ?? "proxy/7.2.158/cli-proxy-api.exe")`.
+    /// `path.resolve(root, install.proxyBinary ?? "proxy/7.2.158/cli-proxy-api.exe")`; on Unix
+    /// the default build has no `.exe` and the name keeps its slashes.
     pub fn proxy_binary(&self) -> PathBuf {
-        let rel = self.settings().get("proxyBinary").and_then(Value::as_str).unwrap_or("proxy/7.2.158/cli-proxy-api.exe").replace('/', "\\");
+        let default = if cfg!(windows) { "proxy/7.2.158/cli-proxy-api.exe" } else { "proxy/7.2.158/cli-proxy-api" };
+        let rel = self.settings().get("proxyBinary").and_then(Value::as_str).unwrap_or(default).to_string();
+        let rel = if cfg!(windows) { rel.replace('/', "\\") } else { rel };
         let p = PathBuf::from(rel);
         if p.is_absolute() { p } else { self.root.join(p) }
     }
@@ -141,7 +144,8 @@ impl Install {
         if self.rehearsal {
             return Ok(self.root.join("stand-in").join("codex-auth.json"));
         }
-        let home = std::env::var_os("USERPROFILE").ok_or_else(|| std::io::Error::other("USERPROFILE is not set"))?;
+        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(var).ok_or_else(|| std::io::Error::other(format!("{var} is not set")))?;
         Ok(PathBuf::from(home).join(".codex").join("auth.json"))
     }
 

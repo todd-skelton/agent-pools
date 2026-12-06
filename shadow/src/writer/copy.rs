@@ -36,14 +36,28 @@ pub fn guard(root: &Path, live: &Path) -> Result<PathBuf, Refused> {
     Ok(root)
 }
 
+/// `p` as the file system compares names: without regard to case on Windows, exactly elsewhere.
+fn folded(p: &Path) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() }
+}
+
+/// `a` and `b` name the same path (both canonical).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    folded(a) == folded(b)
+}
+
+/// `path` is strictly inside `dir` (both canonical), compared by whole components.
+pub(crate) fn within(path: &Path, dir: &Path) -> bool {
+    let (p, d) = (folded(path), folded(dir));
+    p != d && p.starts_with(&d)
+}
+
 /// Refused when `root` (canonical) is the live install, inside it or holding it.
 pub(crate) fn apart(root: &Path, live: &Path) -> Result<(), Refused> {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-    if let Ok(live) = std::fs::canonicalize(live) {
-        let (r, l) = (lower(root), lower(&live));
-        if r == l || r.starts_with(&(l.clone() + "\\")) || l.starts_with(&(r.clone() + "\\")) {
-            return Err(Refused(format!("{} is the live install or overlaps it; the writer only runs on a copy", root.display())));
-        }
+    if let Ok(live) = std::fs::canonicalize(live)
+        && (same_path(root, &live) || within(root, &live) || within(&live, root))
+    {
+        return Err(Refused(format!("{} is the live install or overlaps it; the writer only runs on a copy", root.display())));
     }
     Ok(())
 }

@@ -34,13 +34,27 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(90);
 const FLUSH: Duration = Duration::from_millis(1500);
 
 /// `resolveExe(name)`: the first `<name>.exe` in a `PATH` directory, as `where.exe` lists it
-/// (the working directory is not searched).
+/// (the working directory is not searched); on Unix the first executable file `<name>`.
 pub fn resolve_exe(name: &str) -> Result<PathBuf, String> {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .map(|d| d.join(format!("{name}.exe")))
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("no native {name}.exe on PATH"))
+        // On Unix a relative PATH entry would search the probe's working directory.
+        .filter(|d| cfg!(windows) || d.is_absolute())
+        .map(|d| d.join(&file))
+        .find(|p| runnable(p))
+        .ok_or_else(|| format!("no native {file} on PATH"))
+}
+
+#[cfg(unix)]
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn runnable(p: &Path) -> bool {
+    p.is_file()
 }
 
 /// What a tool prints for `--version`, as its `x.y.z` (the whole trimmed text when it has none).
@@ -240,25 +254,41 @@ mod tests {
     /// code (Node's `exit null`); one that does not start is -1.
     #[tokio::test]
     async fn a_child_gets_stdin_and_one_running_too_long_is_ended() {
-        let cmd = PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()));
         let cwd = std::env::temp_dir();
         let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let echoed = run(&cmd, &s(&["/d", "/c", "sort"]), &cwd, "Reply with exactly: OK", Duration::from_secs(20)).await;
+        #[cfg(windows)]
+        let (cmd, echo, exit3, slow) = (
+            PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into())),
+            s(&["/d", "/c", "sort"]),
+            s(&["/d", "/c", "exit", "3"]),
+            s(&["/d", "/c", "ping", "-n", "30", "127.0.0.1"]),
+        );
+        #[cfg(not(windows))]
+        let (cmd, echo, exit3, slow) = (PathBuf::from("/bin/sh"), s(&["-c", "cat"]), s(&["-c", "exit 3"]), s(&["-c", "sleep 30"]));
+        let echoed = run(&cmd, &echo, &cwd, "Reply with exactly: OK", Duration::from_secs(20)).await;
         assert_eq!((echoed.code, echoed.stdout.trim()), (Some(0), "Reply with exactly: OK"));
-        let failed = run(&cmd, &s(&["/d", "/c", "exit", "3"]), &cwd, "", Duration::from_secs(20)).await;
+        let failed = run(&cmd, &exit3, &cwd, "", Duration::from_secs(20)).await;
         assert_eq!(failed.code, Some(3));
         let started = std::time::Instant::now();
-        let slow = run(&cmd, &s(&["/d", "/c", "ping", "-n", "30", "127.0.0.1"]), &cwd, "", Duration::from_millis(500)).await;
+        let slow = run(&cmd, &slow, &cwd, "", Duration::from_millis(500)).await;
         assert_eq!(slow.code, None);
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         let missing = run(&cwd.join("no-such-tool.exe"), &[], &cwd, "", Duration::from_secs(5)).await;
         assert_eq!(missing.code, Some(-1));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_tool_is_found_as_an_exe_on_path_only() {
         assert!(resolve_exe("cmd").is_ok_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe"))));
         assert_eq!(resolve_exe("no-such-tool-here").unwrap_err(), "no native no-such-tool-here.exe on PATH");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_is_found_as_an_executable_file_on_path_only() {
+        assert!(resolve_exe("sh").is_ok_and(|p| p.is_absolute() && p.file_name().is_some_and(|n| n == "sh")));
+        assert_eq!(resolve_exe("no-such-tool-here").unwrap_err(), "no native no-such-tool-here on PATH");
     }
 
     #[test]

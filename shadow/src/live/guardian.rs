@@ -99,6 +99,29 @@ impl Guardian {
     }
 }
 
+/// Ctrl-C, or on Unix also SIGTERM (what systemd sends to stop a unit).
+async fn told_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// `pools-shadow guardian <root> [--live]`.
 pub async fn run(install: Install) -> std::io::Result<()> {
     super::normal_priority();
@@ -112,7 +135,7 @@ pub async fn run(install: Install) -> std::io::Result<()> {
     };
     let stopping = g.stopping.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        told_to_stop().await;
         stopping.store(true, Ordering::SeqCst);
     });
     let mut last: Option<tokio::process::Child> = None;

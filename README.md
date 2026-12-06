@@ -699,6 +699,66 @@ Found and fixed while rehearsing: the scripts read the port's owner from `netsta
 `Get-NetTCPConnection` took 27 s per call here. They also match the service's command line with
 the install path unquoted, as the guardian starts it.
 
+### Moving the install to a Linux host
+
+`deploy/Move-Pool-Host.ps1` moves a Windows install to a Linux host prepared with
+`deploy/install-pool-rs.sh --units` (and `proxy-build/build-pool-proxy.sh` for the proxy), and
+back. Its Linux half, `deploy/pool-host-remote.sh`, is sent over ssh on each run. The two pools
+never run at once, since both would refresh the same tokens.
+
+1. `-Phase Presync`, while the pool runs here: every file of the install but its builds
+   (`build\`, `pool-rs\`, `proxy\`, `node_modules\`) and its credentials and secrets (`auth\`,
+   `state\secrets.json`, the certificates, the tunnel's, `proxy.yaml`, DPAPI blobs) goes over by
+   `tar | ssh -C | tar`. A file already on Linux with the same size and modification second is
+   skipped, so a presync repeated shortly before the switch sends only what changed, and a broken
+   stream is retried from what arrived. Files written in the last 15 minutes (the live logs) are
+   left for the switch, since one changing under Windows `tar` ends the stream. The SHA-256
+   of each file sent is compared on both sides, and a file that differs is sent again at the
+   switch. A top-level folder nothing has written to for a week is recorded as frozen and not
+   listed again.
+2. `-Phase Switch [-Detach]`, the outage: the moving tasks (`-Move`, default service, gateway,
+   tunnel, backup) are disabled and stopped, along with the proxy. The files changed since the
+   presync go over, with every credential and `state\install.json`, and are compared by SHA-256;
+   every file's size is compared. `-Overlay` (`{"install": {...}, "paths": {...}}`) replaces
+   install.json settings (`proxyBinary`, `claudeCode`, `orchestratorRoot`) and maps Windows
+   paths outside the install (the proxy's `installed-clients`) to Linux ones. The Windows root
+   becomes the Linux root in `proxy.yaml` (`auth-dir`, the live-model cache, the quota-fallback
+   inputs, the compaction key file) and the tunnel's `config.yml`, and a Windows path left in
+   either fails the switch. Then the Linux units start, and "<prefix> - forward" holds `ssh -L` for the proxy,
+   service, desktop relay and gateway ports, so this machine's clients keep their addresses. With
+   `-ClaudeProfile`, "<prefix> - claude split" runs the splitter here, where its DPAPI-sealed key
+   opens. The Linux units are enabled once the health API, `/v1/models`, the relay, the gateway,
+   the splitter's own check and Linux's listeners all answer through the forward within
+   `-HealthSeconds`. On any failure after the stop, it rolls back: Linux stops, every file
+   Linux wrote comes back (a refreshed token above all) and is compared, and this machine's
+   tasks start again. If the rollback itself fails, the tasks stay disabled and `last.json` says
+   so.
+3. `-Phase Back` is that return, for an install that moved. The inference relay stays on
+   Windows, since it checks this machine's Codex sign-in.
+
+`-Detach` runs the phase as a one-time task, so nothing that reaches the pool through this
+machine has to carry it through the outage. Logs and `last.json` are in
+`%LOCALAPPDATA%\agent-pools-move\<install>`.
+
+Rehearsed on 2026-12-05 from a Windows rehearsal (ports 8340-8345, with a splitter profile of its
+own) to a Linux rehearsal over Wi-Fi, the forward over the tailnet. Times are measured:
+
+1. A forced failure (`-RehearseFailure health`): Linux answered through the forward 4 s after
+   its units started, then the rollback brought back the 4 files Linux had written and the
+   Windows service answered again, 47 s after the stop began.
+2. The switch: 23-24 s of outage, of which the Windows stop took 11-12 s. Linux's ledger,
+   samples and event log each began with the whole Windows file. A killed forward was back in
+   3.2 s.
+3. Back: 25-35 s. The Windows files then began with Linux's whole files, and 10 of 10 copied
+   back were identical.
+
+Found and fixed while rehearsing: an `ssh` given the task's headless console for stdin outlived
+its finished remote command, so every `ssh` now has its stdin written and closed and a deadline.
+`state\install.json`, rewritten on Linux by the overlay, was not sent again when unchanged here.
+Windows `tar` writes file attributes GNU tar warns about once per file (`--no-fflags`).
+On a real install the bulk is about 155,000 files (4.4 GB), mostly Node-era archives; the first
+presync moves them outside the outage, at whatever the link allows.
+
 ### Operating the install
 
 `ops/` holds the scripts that change the install or this machine's clients, each with `-Root`

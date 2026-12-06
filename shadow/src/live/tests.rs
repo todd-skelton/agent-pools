@@ -35,8 +35,13 @@ fn the_live_install_opens_only_with_live_and_live_names_only_it() {
     let base = scratch("open");
     let live = live_install(&base);
     assert!(refused(Install::open(&live, &live, false)).contains("pass --live"));
+    // Windows names the same directory in other letters; Linux names another one, which is not there.
     let shouted = PathBuf::from(live.to_string_lossy().to_uppercase());
-    assert!(refused(Install::open(&shouted, &live, false)).contains("pass --live"), "the same directory in other letters");
+    if cfg!(windows) {
+        assert!(refused(Install::open(&shouted, &live, false)).contains("pass --live"), "the same directory in other letters");
+    } else {
+        assert!(Install::open(&shouted, &live, true).is_err(), "another directory is not the live install");
+    }
     let opened = Install::open(&live, &live, true).unwrap();
     assert!(!opened.rehearsal);
     assert_eq!(opened.args().last().map(String::as_str), Some("--live"));
@@ -111,6 +116,11 @@ fn a_rehearsal_holds_made_up_secrets_its_own_ports_and_the_stand_in() {
     // The stand-in is where an owned proxy is, running the rehearsal's config.
     let binary = install.proxy_binary();
     assert_eq!(std::fs::read_to_string(&binary).unwrap(), "not really a program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&binary).unwrap().permissions().mode() & 0o111, 0o111, "the stand-in can be run");
+    }
     let actual = json!({ "ExecutablePath": binary, "CommandLine": format!("\"{}\" -config {}", binary.display(), install.proxy_config().display()) });
     assert!(pool_core::supervise::owned_proxy(Some(&actual), &install.root.to_string_lossy(), &install.proxy_config().to_string_lossy()));
     assert!(std::fs::read_to_string(install.proxy_config()).unwrap().contains(&format!("port: {proxy}")));

@@ -213,7 +213,142 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
+/// The same record from `/proc` on Linux: `CreationDate` from the process's start tick and the
+/// boot time (read once per run, so a recorded process compares equal within it), in UTC;
+/// `ExecutablePath` from `/proc/<pid>/exe`; `CommandLine` from `/proc/<pid>/cmdline`, its
+/// arguments joined with spaces and quoted when they hold one. `alive` and `kill` are Node's
+/// `process.kill(pid, 0)` and `process.kill(pid)` (SIGTERM) on Unix. A zombie is not running.
+#[cfg(target_os = "linux")]
+mod win {
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    fn pid_t(pid: u32) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)
+    }
+
+    /// The fields of `/proc/<pid>/stat` after the command name, from the state on: the name may
+    /// hold spaces and parentheses, so it is skipped to its last `)`.
+    fn stat_fields(pid: u32) -> Option<Vec<String>> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = &stat[stat.rfind(')')? + 1..];
+        Some(after.split_whitespace().map(str::to_string).collect())
+    }
+
+    fn zombie(fields: &[String]) -> bool {
+        matches!(fields.first().map(String::as_str), Some("Z" | "X" | "x"))
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        let Some(p) = pid_t(pid) else { return false };
+        // SAFETY: signal 0 checks for the process and sends nothing.
+        let found = unsafe { libc::kill(p, 0) } == 0;
+        found && stat_fields(pid).is_some_and(|f| !zombie(&f))
+    }
+
+    pub fn kill(pid: u32) -> bool {
+        // SAFETY: a plain signal to a checked process id.
+        pid_t(pid).is_some_and(|p| unsafe { libc::kill(p, libc::SIGTERM) } == 0)
+    }
+
+    pub fn normal_priority(pid: u32) {
+        if let Some(p) = pid_t(pid) {
+            // SAFETY: sets the nice value of one process; a failure is harmless.
+            let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, p as libc::id_t, 0) };
+        }
+    }
+
+    /// Boot time in milliseconds since the epoch (`btime` in `/proc/stat`), read once.
+    fn boot_ms() -> Option<f64> {
+        static BOOT: OnceLock<Option<f64>> = OnceLock::new();
+        *BOOT.get_or_init(|| {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            let secs: f64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+            Some(secs * 1000.0)
+        })
+    }
+
+    fn ticks_per_second() -> f64 {
+        // SAFETY: a read-only configuration query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz > 0 { hz as f64 } else { 100.0 }
+    }
+
+    /// The command line as one string: each argument with whitespace or a quote in it quoted.
+    pub fn join_args(raw: &[u8]) -> String {
+        let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+        if raw.is_empty() {
+            return String::new();
+        }
+        raw.split(|b| *b == 0)
+            .map(|a| {
+                let a = String::from_utf8_lossy(a);
+                if a.is_empty() || a.contains(char::is_whitespace) || a.contains('"') { format!("\"{}\"", a.replace('"', "\\\"")) } else { a.into_owned() }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn process_info(pid: u32) -> Option<serde_json::Value> {
+        pid_t(pid)?;
+        let fields = stat_fields(pid)?;
+        if zombie(&fields) {
+            return None;
+        }
+        // starttime is field 22 of stat, the 20th after the name.
+        let created = fields.get(19).and_then(|t| t.parse::<f64>().ok()).zip(boot_ms()).map(|(ticks, boot)| {
+            let ms = (boot + ticks * 1000.0 / ticks_per_second()).floor();
+            pool_core::js::iso(ms)
+        });
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|raw| join_args(&raw));
+        Some(serde_json::json!({ "ProcessId": pid, "CreationDate": created, "ExecutablePath": path, "CommandLine": command }))
+    }
+
+    fn pids() -> impl Iterator<Item = u32> {
+        std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+    }
+
+    /// The image name a process runs: its executable's file name, else its first argument's.
+    fn image(pid: u32) -> Option<String> {
+        let from = |p: PathBuf| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(from).or_else(|| {
+            let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let first = raw.split(|b| *b == 0).next()?;
+            from(Path::new(&*String::from_utf8_lossy(first)).to_path_buf())
+        })
+    }
+
+    /// `name` as Windows calls it (`cloudflared.exe`) matches the Linux image without `.exe`.
+    pub fn processes_named(name: &str) -> Vec<u32> {
+        let lower = name.to_ascii_lowercase();
+        let want = lower.strip_suffix(".exe").unwrap_or(&lower);
+        pids().filter(|&pid| image(pid).is_some_and(|i| i.eq_ignore_ascii_case(want))).collect()
+    }
+
+    /// The listening socket's inode for `127.0.0.1:<port>` in a `/proc/net/tcp` table.
+    pub fn listening_inode(table: &str, port: u16) -> Option<u64> {
+        let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+        table.lines().skip(1).find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (addr, port_hex) = f.get(1)?.split_once(':')?;
+            let listening = f.get(3) == Some(&"0A");
+            (listening && u32::from_str_radix(addr, 16).ok()? == loopback && u16::from_str_radix(port_hex, 16).ok()? == port).then(|| f.get(9)?.parse().ok())?
+        })
+    }
+
+    /// The process listening on `127.0.0.1:<port>` (IPv4): the socket's inode from
+    /// `/proc/net/tcp`, then the process holding it among those this one may see.
+    pub fn listener_pid(port: u16) -> std::io::Result<Option<u32>> {
+        let Some(inode) = listening_inode(&std::fs::read_to_string("/proc/net/tcp")?, port) else { return Ok(None) };
+        let want = format!("socket:[{inode}]");
+        Ok(pids().find(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == want.as_str()))
+        }))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod win {
     pub fn alive(_: u32) -> bool {
         false
@@ -321,5 +456,103 @@ impl Machine for Host {
 
     fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_alive_with_its_executable_creation_time_and_command_line() {
+        let me = std::process::id();
+        assert!(alive(me));
+        let info = win_process_info(me).expect("own record");
+        assert_eq!(info["ProcessId"], me);
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(info["ExecutablePath"].as_str(), Some(&*exe.to_string_lossy()));
+        let created = pool_core::js::date_parse_value(Some(&info["CreationDate"]));
+        let now = crate::watch::now_ms();
+        assert!(created.is_finite() && created <= now && now - created < 3_600_000.0, "{info}");
+        // The same process reads the same identity again.
+        assert_eq!(win_process_info(me).unwrap()["CreationDate"], info["CreationDate"]);
+        assert!(info["CommandLine"].as_str().is_some_and(|c| !c.is_empty()));
+    }
+
+    #[test]
+    fn a_finished_child_is_neither_alive_nor_described() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!alive(pid));
+        assert!(win_process_info(pid).is_none());
+        assert!(!alive(0) && !alive(u32::MAX));
+    }
+
+    #[test]
+    fn a_zombie_is_not_running() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // Not yet reaped: the kernel keeps it as a zombie.
+        for _ in 0..100 {
+            if std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z ")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid));
+        assert!(win_process_info(pid).is_none());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn kill_ends_a_running_child() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(alive(pid));
+        assert!(kill(pid));
+        child.wait().unwrap();
+        assert!(!alive(pid));
+    }
+
+    #[test]
+    fn a_command_line_quotes_arguments_with_spaces() {
+        assert_eq!(win::join_args(b"/opt/p/cli-proxy-api\0-config\0/srv/pool/proxy.yaml\0"), "/opt/p/cli-proxy-api -config /srv/pool/proxy.yaml");
+        assert_eq!(win::join_args(b"a\0b c\0\0"), "a \"b c\" \"\"");
+        assert_eq!(win::join_args(b""), "");
+        assert!(pool_core::supervise::uses_config(Some(&serde_json::json!(win::join_args(b"x\0-config\0/a b/proxy.yaml\0"))), "/a b/proxy.yaml"));
+    }
+
+    #[test]
+    fn processes_are_found_by_their_windows_or_linux_name() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(processes_named("sleep").contains(&pid));
+        assert!(processes_named("SLEEP.exe").contains(&pid));
+        assert!(!processes_named("no-such-image-here").contains(&pid));
+        let mut child = child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn the_tcp_table_names_the_loopback_listener_only() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 00000000:206D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n\
+            1: 0100007F:206D 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0 100 0 0 10 0\n\
+            2: 0100007F:206D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 100 0 0 10 0\n";
+        assert_eq!(win::listening_inode(table, 8301), Some(333));
+        assert_eq!(win::listening_inode(table, 8302), None);
+    }
+
+    #[tokio::test]
+    async fn the_owner_of_a_loopback_port_is_this_process() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let owner = port_owner(port).await.unwrap().expect("an owner");
+        assert_eq!(owner["ProcessId"], std::process::id());
+        assert!(!port_free(port).await);
+        drop(listener);
+        assert!(port_owner(port).await.unwrap().is_none());
     }
 }
