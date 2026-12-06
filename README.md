@@ -305,6 +305,12 @@ follow once the worker's session id is known (the Codex thread id, or the id giv
 update or usage for two hours stops counting as running. Events are appended to
 `state/work.jsonl`.
 
+Two optional fields place the work on the routing ladders: `row`, the `calibration-rules.json`
+row the work was routed by (`"11"`), and `label`, a short name for it (the id otherwise). Each
+declared root session is a routing attempt in `state/routing-attempts.json` with its measured
+quota units, list-price dollars and hours, whatever project sent it; one with a `row` is a
+measured configuration on that row's ladder.
+
 A body of work is its root session and everything under it: Codex subagents share the
 root's session id and Claude subagents name their parent, so a benchmark that fans out ten
 ways measures as one costlier kind of work. `costs` gives, per project, kind, model and
@@ -436,14 +442,18 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
 - the value report (`writer::report`): `writeValueReport` two minutes after the start, then every
   `reportIntervalMinutes` (60), writing `state/usage-value.json` and `state/session-usage.json`
   from the copy's ledger, samples, state and forecast, and `state/routing-attempts.json`
-  (`writer::attempts`, `buildRoutingAttempts`: each dispatch in the orchestrator's
-  `dispatch-log.jsonl` joined to the session its transcript started). make-copy does not carry
-  install.json's `orchestratorRoot`, so the copy writes Agent Pools' "no orchestratorRoot" report
-  unless one is added to the copy's install.json. Held to Agent Pools' own function over a fixture
-  orchestrator (`node golden/routing-attempts.mjs`: 4 cases, 11 attempts), and to the live file:
-  `pools-shadow check-attempts` rebuilds the live `state/routing-attempts.json` from the live
-  `state/session-usage.json` and the orchestrator's log, reading only (measured 2026-10-27: 5,481
-  attempts, the same document). The [verified rate supplement](pool-core/src/model-prices-supplement.json)
+  (`writer::attempts`: each root session declared through `POST /api/work`, with its `row`,
+  `label`, project and kind, `source: "declared"`; several declarations under one root are one
+  attempt carrying only the fields they agree on). While install.json names an
+  `orchestratorRoot`, Agent Pools' `buildRoutingAttempts` join is kept as well: each dispatch in
+  that orchestrator's `dispatch-log.jsonl` joined to the session its transcript started, and a
+  root it covers is not counted again from a declaration. Without one the report says the
+  dispatch join is disabled and holds the declared attempts. make-copy does not carry
+  `orchestratorRoot`. The dispatch join is held to Agent Pools' own function over a fixture
+  orchestrator (`node golden/routing-attempts.mjs`: 4 cases, 11 attempts, with no declarations),
+  and `pools-shadow check-attempts` rebuilds the live `state/routing-attempts.json` from the live
+  `state/session-usage.json`, `state/work.jsonl` and the orchestrator's log, reading only
+  (measured 2026-10-27: 5,481 attempts, the same document). The [verified rate supplement](pool-core/src/model-prices-supplement.json)
   fills missing entries in new reports without replacing install prices. In `/api/value`, `unpricedRequests` counts
   requests outside the API subtotal, and `unallocatedUsd` is active plan spend that could not be
   split by model. Neither is a zero-cost request or idle spend. Value vs plans divides the priced
@@ -720,7 +730,8 @@ never run at once, since both would refresh the same tokens.
    tunnel, backup) are disabled and stopped, along with the proxy. The files changed since the
    presync go over, with every credential and `state\install.json`, and are compared by SHA-256;
    every file's size is compared. `-Overlay` (`{"install": {...}, "paths": {...}}`) replaces
-   install.json settings (`proxyBinary`, `claudeCode`, `orchestratorRoot`) and maps Windows
+   install.json settings (`proxyBinary`, `claudeCode`, `orchestratorRoot`, which a Linux host
+   cannot read when the orchestrator stays on Windows: declared work keeps measuring) and maps Windows
    paths outside the install (the proxy's `installed-clients`) to Linux ones. The Windows root
    becomes the Linux root in `proxy.yaml` (`auth-dir`, the live-model cache, the quota-fallback
    inputs, the compaction key file) and the tunnel's `config.yml`, and a Windows path left in

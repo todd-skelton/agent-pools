@@ -78,6 +78,21 @@ fn writes_are_checked_but_never_refused_for_capacity() {
     assert_eq!(work::declarations(&log).len(), 1);
 }
 
+/// A declaration may name the routing-table row it was routed by and a label for its routing
+/// attempt; both are kept and shown.
+#[test]
+fn a_declaration_carries_its_routing_row_and_label() {
+    assert!(work::event(&json!({ "id": "a", "row": "" }), now()).is_err());
+    assert!(work::event(&json!({ "id": "a", "row": "x".repeat(17) }), now()).is_err());
+    let mut log = Vec::new();
+    let d = declare(&mut log, json!({ "id": "lane-2", "project": "corten", "kind": "review", "provider": "codex", "row": "11", "label": "review-pr-9" }), now()).unwrap();
+    assert_eq!((d.row.as_deref(), d.label.as_deref()), (Some("11"), Some("review-pr-9")));
+    let d = declare(&mut log, json!({ "id": "lane-2", "row": "12" }), now() + 60_000.0).unwrap();
+    assert_eq!((d.row.as_deref(), d.label.as_deref()), (Some("12"), Some("review-pr-9")));
+    let v = work::view(&d);
+    assert_eq!((&v["row"], &v["label"]), (&json!("12"), &json!("review-pr-9")));
+}
+
 #[test]
 fn an_uncapped_segment_advises_burn_without_a_rate() {
     let doc = work::build_advice(Some(&forecast()), None, &[], now());

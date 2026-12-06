@@ -43,6 +43,11 @@ pub struct Declaration {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub root_sid: Option<String>,
+    /// The routing-table row (`calibration-rules.json` `rows`) the work was routed by; it puts the
+    /// work's measured cost on that row's routing ladder.
+    pub row: Option<String>,
+    /// A short name for the work in routing attempts; the id when absent.
+    pub label: Option<String>,
     pub started_at: f64,
     pub updated_at: f64,
     pub ended_at: Option<f64>,
@@ -74,7 +79,8 @@ pub fn event(input: &Value, now: f64) -> Result<Value, String> {
     for (k, v) in o {
         let value = match k.as_str() {
             "id" | "rootSid" => identifier(v, k)?,
-            "project" | "kind" | "model" | "effort" => text(v, k, 100)?,
+            "project" | "kind" | "model" | "effort" | "label" => text(v, k, 100)?,
+            "row" => text(v, k, 16)?,
             "provider" => {
                 let p = text(v, k, 16)?;
                 if !PROVIDERS.contains(&p) {
@@ -120,6 +126,8 @@ fn apply(list: &mut Vec<Declaration>, index: &mut HashMap<String, usize>, e: &Va
                 model: None,
                 effort: None,
                 root_sid: None,
+                row: None,
+                label: None,
                 started_at: at,
                 updated_at: at,
                 ended_at: None,
@@ -135,6 +143,8 @@ fn apply(list: &mut Vec<Declaration>, index: &mut HashMap<String, usize>, e: &Va
     if let Some(v) = s("model") { d.model = Some(v); }
     if let Some(v) = s("effort") { d.effort = Some(v); }
     if let Some(v) = s("rootSid") { d.root_sid = Some(v); }
+    if let Some(v) = s("row") { d.row = Some(v); }
+    if let Some(v) = s("label") { d.label = Some(v); }
     if e.get("ended") == Some(&Value::Bool(true)) && d.ended_at.is_none() {
         d.ended_at = Some(at);
     }
@@ -176,6 +186,7 @@ pub fn view(d: &Declaration) -> Value {
     json!({
         "id": d.id, "project": d.project, "kind": d.kind, "provider": d.provider,
         "model": opt_text(&d.model), "effort": opt_text(&d.effort), "rootSid": opt_text(&d.root_sid),
+        "row": opt_text(&d.row), "label": opt_text(&d.label),
         "startedAt": js::iso(d.started_at), "updatedAt": js::iso(d.updated_at),
         "endedAt": d.ended_at.map_or(Value::Null, |t| json!(js::iso(t))),
     })

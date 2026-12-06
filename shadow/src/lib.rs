@@ -286,8 +286,9 @@ fn check_value_once() -> std::io::Result<()> {
 }
 
 /// `pools-shadow check-attempts`: rebuilds the live `state/routing-attempts.json` from the live
-/// `state/session-usage.json` (written with it) and install.json's `orchestratorRoot`, and says
-/// whether it is the same document. Reads only; dispatches logged since are outside the window.
+/// `state/session-usage.json` (written with it), `state/work.jsonl` and install.json's
+/// `orchestratorRoot`, and says whether it is the same document. Reads only; work declared or
+/// dispatched since is outside the window.
 fn check_attempts_once() -> std::io::Result<()> {
     let install = sources::Install::new(env_or("AGENT_POOLS_ROOT", LIVE_ROOT));
     let read = |rel: &str| -> std::io::Result<serde_json::Value> {
@@ -296,7 +297,8 @@ fn check_attempts_once() -> std::io::Result<()> {
     };
     let (live, sessions, config) = (read("state/routing-attempts.json")?, read("state/session-usage.json")?, read("state/install.json")?);
     let root = config.get("orchestratorRoot").and_then(serde_json::Value::as_str);
-    let port = writer::attempts::build(&sessions, root).map_err(std::io::Error::other)?;
+    let declared = pool_core::work::declarations(&work_log::read(install.root()).map_err(std::io::Error::other)?);
+    let port = writer::attempts::build(&sessions, root, &declared).map_err(std::io::Error::other)?;
     let (a, b) = (pool_core::js::stringify(&port), pool_core::js::stringify(&live));
     let count = |v: &serde_json::Value| v.get("attempts").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
     println!("live {} attempts, port {} attempts, same document: {}", count(&live), count(&port), a == b);

@@ -1,20 +1,31 @@
-//! usage-value.mjs's `buildRoutingAttempts(sessionUsage, orchestratorRoot)`: each dispatch the
-//! orchestrator logged (`dispatch-log.jsonl` under `orchestratorRoot`, outside the install) joined
-//! to the session its transcript started, with that session's root totals: quota units, list-price
-//! dollars and hours. Reads only; `state/routing-attempts.json` is written by [`super::report`].
+//! Routing attempts: each body of work joined to the pool's own record of its root session, with
+//! that root's totals: quota units, list-price dollars and hours. The routing ladders take their
+//! measured costs from these.
+//!
+//! Work declared through `POST /api/work` ([`pool_core::work`]) with a `rootSid` is an attempt
+//! of any project; its `row` and `label` place it on a routing ladder. Without a declaration
+//! source outside the install, nothing here depends on how a project dispatches.
+//!
+//! usage-value.mjs's `buildRoutingAttempts(sessionUsage, orchestratorRoot)` is kept while an
+//! install names an `orchestratorRoot`: each dispatch that orchestrator logged
+//! (`dispatch-log.jsonl`, outside the install) joined to the session its transcript started. A
+//! root session it covers is not counted again from a declaration. Reads only;
+//! `state/routing-attempts.json` is written by [`super::report`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 
 use pool_core::js;
+use pool_core::work::Declaration;
 use serde_json::{Map, Value, json};
 
 const HOUR: f64 = 3_600_000.0;
 
-/// `buildRoutingAttempts`: the report, or why a file could not be read (anything but a missing
-/// one, which reads as empty, as `jsonLines` and `transcriptSession` treat it).
-pub fn build(session_usage: &Value, orchestrator_root: Option<&str>) -> Result<Value, String> {
+/// The report, or why a dispatch-log file could not be read (anything but a missing one, which
+/// reads as empty, as `jsonLines` and `transcriptSession` treat it). With no declarations it is
+/// `buildRoutingAttempts`'s.
+pub fn build(session_usage: &Value, orchestrator_root: Option<&str>, declared: &[Declaration]) -> Result<Value, String> {
     let generated = session_usage.get("generatedAt").cloned();
     let root = orchestrator_root.filter(|r| !r.is_empty());
     let mut report = Map::new();
@@ -24,10 +35,9 @@ pub fn build(session_usage: &Value, orchestrator_root: Option<&str>) -> Result<V
     }
     report.insert("orchestratorRoot".into(), root.map_or(Value::Null, |r| json!(r)));
     report.insert("attempts".into(), json!([]));
-    let Some(root) = root else {
+    if root.is_none() {
         report.insert("note".into(), json!("state/install.json has no orchestratorRoot; dispatch join is disabled."));
-        return Ok(Value::Object(report));
-    };
+    }
     let list = js::values(session_usage.get("sessions"));
     // new Map(sessions.map(s => [s.sid, s])): a later session with the same id wins.
     let mut sessions: HashMap<String, &Value> = HashMap::new();
@@ -52,9 +62,85 @@ pub fn build(session_usage: &Value, orchestrator_root: Option<&str>) -> Result<V
     }
     let from = js::date_parse_value(session_usage.get("from"));
     let until = js::date_parse_value(generated.as_ref());
+    let mut attempts = Vec::new();
+    if let Some(root) = root {
+        dispatched(&mut attempts, root, &sessions, &roots, key, from, until)?;
+    }
+    declared_attempts(&mut attempts, declared, &roots, from, until);
+    report.insert("attempts".into(), Value::Array(attempts));
+    Ok(Value::Object(report))
+}
+
+type Roots = HashMap<String, (f64, f64, Option<f64>, f64)>;
+
+/// One attempt per root session that declared work names, in the order first declared. Several
+/// declarations under one root (a thread reused for follow-up work) are one attempt: its row,
+/// model, effort, project and kind are those they agree on, else null, so a ladder never takes a
+/// shared root's cost for one configuration. A root with no recorded usage yet, or declared
+/// outside the report's window, is left out.
+fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots: &Roots, from: f64, until: f64) {
+    let covered: HashSet<String> = attempts.iter().filter_map(|a| a.get("rootSid").and_then(Value::as_str).map(str::to_string)).collect();
+    let mut order: Vec<(String, &str)> = Vec::new();
+    let mut groups: HashMap<String, Vec<&Declaration>> = HashMap::new();
+    for d in declared {
+        let Some(root) = d.root_sid.as_deref() else { continue };
+        if covered.contains(root) {
+            continue;
+        }
+        let k = format!("{}|{root}", d.provider);
+        groups
+            .entry(k.clone())
+            .or_insert_with(|| {
+                order.push((k, root));
+                Vec::new()
+            })
+            .push(d);
+    }
+    fn agreed<'a>(g: &[&'a Declaration], f: impl Fn(&'a Declaration) -> Option<&'a str>) -> Value {
+        let mut values = g.iter().filter_map(|d| f(d));
+        match values.next() {
+            Some(first) if values.all(|v| v == first) => json!(first),
+            _ => Value::Null,
+        }
+    }
+    for (k, root) in order {
+        let g = &groups[&k];
+        let Some(&(first, last, quota, usd)) = roots.get(&k) else { continue };
+        let at = g.iter().map(|d| d.started_at).fold(f64::INFINITY, f64::min);
+        if !at.is_finite() || at < from || at > until {
+            continue;
+        }
+        let mut a = Map::new();
+        a.insert("label".into(), json!(g[0].label.as_deref().unwrap_or(&g[0].id)));
+        a.insert("row".into(), agreed(g, |d| d.row.as_deref()));
+        a.insert("model".into(), agreed(g, |d| d.model.as_deref()));
+        a.insert("effort".into(), agreed(g, |d| d.effort.as_deref()));
+        a.insert("rootSid".into(), json!(root));
+        a.insert("at".into(), json!(js::iso(at)));
+        a.insert("quotaUnits".into(), quota.map_or(Value::Null, js::number_value));
+        a.insert("apiEquivalentUsd".into(), js::number_value(usd));
+        a.insert("hours".into(), js::number_value((last - first) / HOUR));
+        a.insert("project".into(), agreed(g, |d| Some(d.project.as_str())));
+        a.insert("kind".into(), agreed(g, |d| Some(d.kind.as_str())));
+        a.insert("source".into(), json!("declared"));
+        a.insert("declarations".into(), json!(g.len()));
+        attempts.push(Value::Object(a));
+    }
+}
+
+/// `buildRoutingAttempts`'s join: each dispatch in the orchestrator's log whose transcript names
+/// a session the report has.
+fn dispatched(
+    attempts: &mut Vec<Value>,
+    root: &str,
+    sessions: &HashMap<String, &Value>,
+    roots: &Roots,
+    key: impl Fn(&Value) -> String,
+    from: f64,
+    until: f64,
+) -> Result<(), String> {
     let base = absolute(Path::new(root));
     let mut transcripts: HashMap<PathBuf, Option<Value>> = HashMap::new();
-    let mut attempts = Vec::new();
     for row in json_lines(&base.join("dispatch-log.jsonl"))? {
         let when = row.get("ts").filter(|v| !v.is_null()).or(row.get("at"));
         let at = js::date_parse_value(when);
@@ -87,8 +173,7 @@ pub fn build(session_usage: &Value, orchestrator_root: Option<&str>) -> Result<V
         a.insert("hours".into(), js::number_value((last - first) / HOUR));
         attempts.push(Value::Object(a));
     }
-    report.insert("attempts".into(), Value::Array(attempts));
-    Ok(Value::Object(report))
+    Ok(())
 }
 
 /// `Math.min`: NaN when either is.
@@ -178,6 +263,117 @@ fn transcript_session(file: &Path) -> Result<Option<Value>, String> {
 mod tests {
     use super::*;
 
+    fn declared(events: &[Value]) -> Vec<Declaration> {
+        pool_core::work::declarations(events)
+    }
+
+    fn session(sid: &str, provider: &str, root: &str, first: &str, last: &str, units: Value, usd: f64) -> Value {
+        json!({ "sid": sid, "provider": provider, "rootSid": root, "firstAt": first, "lastAt": last, "quotaUnits": units, "apiEquivalentUsd": usd })
+    }
+
+    /// Declared work is an attempt of any project with no orchestrator: one per root session,
+    /// with the root's totals across its sessions, its row and label from the declaration.
+    #[test]
+    fn declared_work_is_an_attempt_without_an_orchestrator() {
+        let usage = json!({
+            "generatedAt": "2026-12-06T12:00:00.000Z", "from": "2026-11-22T12:00:00.000Z",
+            "sessions": [
+                session("r1", "codex", "r1", "2026-12-06T09:00:00.000Z", "2026-12-06T10:00:00.000Z", json!(0.5), 4.0),
+                session("r1-sub", "codex", "r1", "2026-12-06T09:30:00.000Z", "2026-12-06T10:30:00.000Z", json!(0.25), 1.0),
+                session("c1", "claude", "c1", "2026-12-06T08:00:00.000Z", "2026-12-06T08:30:00.000Z", json!(1), 2.0),
+            ],
+        });
+        let events = [
+            json!({ "at": "2026-12-06T09:00:00.000Z", "id": "corten-review-1", "project": "corten", "kind": "review", "provider": "codex",
+                    "model": "gpt-6.2-sol", "effort": "high", "rootSid": "r1", "row": "11", "label": "review-1" }),
+            json!({ "at": "2026-12-06T10:30:00.000Z", "id": "corten-review-1", "ended": true }),
+            json!({ "at": "2026-12-06T08:00:00.000Z", "id": "bench-7", "project": "agent-pools", "kind": "benchmark", "provider": "claude",
+                    "model": "claude-opus-5-5", "effort": "medium", "rootSid": "c1" }),
+            // Declared, but its root has no usage yet.
+            json!({ "at": "2026-12-06T11:00:00.000Z", "id": "late", "project": "corten", "kind": "review", "provider": "codex", "rootSid": "r9" }),
+            // Declared without a root session.
+            json!({ "at": "2026-12-06T11:00:00.000Z", "id": "rootless", "project": "corten", "kind": "review", "provider": "codex" }),
+        ];
+        let out = build(&usage, None, &declared(&events)).unwrap();
+        let a = out["attempts"].as_array().unwrap();
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a[0]["label"], "review-1");
+        assert_eq!(a[0]["row"], "11");
+        assert_eq!(a[0]["model"], "gpt-6.2-sol");
+        assert_eq!(a[0]["effort"], "high");
+        assert_eq!(a[0]["rootSid"], "r1");
+        assert_eq!(a[0]["at"], "2026-12-06T09:00:00.000Z");
+        assert_eq!(a[0]["quotaUnits"].as_f64(), Some(0.75));
+        assert_eq!(a[0]["apiEquivalentUsd"].as_f64(), Some(5.0));
+        assert_eq!(a[0]["hours"].as_f64(), Some(1.5));
+        assert_eq!(a[0]["project"], "corten");
+        assert_eq!(a[0]["kind"], "review");
+        assert_eq!(a[0]["source"], "declared");
+        // No label: the id names it; no row: it is measured but on no ladder.
+        assert_eq!(a[1]["label"], "bench-7");
+        assert_eq!(a[1]["row"], Value::Null);
+        assert_eq!(a[1]["hours"].as_f64(), Some(0.5));
+        assert_eq!(out["note"], "state/install.json has no orchestratorRoot; dispatch join is disabled.");
+    }
+
+    /// Several declarations under one reused root are one attempt, carrying only what they agree
+    /// on; work declared before the report's window is left out.
+    #[test]
+    fn a_shared_root_is_one_attempt_with_what_its_declarations_agree_on() {
+        let usage = json!({
+            "generatedAt": "2026-12-06T12:00:00.000Z", "from": "2026-11-22T12:00:00.000Z",
+            "sessions": [
+                session("t", "codex", "t", "2026-12-06T09:00:00.000Z", "2026-12-06T11:00:00.000Z", json!(2), 10.0),
+                session("old", "codex", "old", "2026-12-06T09:00:00.000Z", "2026-12-06T11:00:00.000Z", json!(1), 1.0),
+                session("u", "codex", "u", "2026-12-06T09:00:00.000Z", "2026-12-06T10:00:00.000Z", Value::Null, 3.0),
+            ],
+        });
+        let base = |id: &str, at: &str, root: &str, row: &str| json!({ "at": at, "id": id, "project": "chase-sets", "kind": "product-lane",
+            "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "rootSid": root, "row": row });
+        let events = [
+            base("market-read", "2026-12-06T09:30:00.000Z", "t", "7"),
+            base("final-price", "2026-12-06T09:00:00.000Z", "t", "9"),
+            base("before", "2026-11-01T00:00:00.000Z", "old", "7"),
+            base("unknown-units", "2026-12-06T09:00:00.000Z", "u", "7"),
+        ];
+        let out = build(&usage, None, &declared(&events)).unwrap();
+        let a = out["attempts"].as_array().unwrap();
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a[0]["label"], "market-read");
+        assert_eq!(a[0]["row"], Value::Null);
+        assert_eq!(a[0]["model"], "gpt-6.2-sol");
+        assert_eq!(a[0]["at"], "2026-12-06T09:00:00.000Z");
+        assert_eq!(a[0]["declarations"], json!(2));
+        assert_eq!(a[0]["quotaUnits"].as_f64(), Some(2.0));
+        assert_eq!(a[1]["label"], "unknown-units");
+        assert_eq!(a[1]["quotaUnits"], Value::Null);
+    }
+
+    /// While an orchestrator's log is read, a root session one of its dispatches covers is not
+    /// counted again from a declaration.
+    #[test]
+    fn a_root_the_dispatch_log_covers_is_not_counted_twice() {
+        let dir = std::env::temp_dir().join(format!("attempts-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"r1\"}\n").unwrap();
+        std::fs::write(dir.join("dispatch-log.jsonl"), "{\"kind\":\"dispatch\",\"ts\":\"2026-12-06T09:00:00.000Z\",\"transcript\":\"t.jsonl\",\"label\":\"lane\",\"row\":\"11\",\"model\":\"gpt-6.2-sol\",\"effort\":\"high\"}\n").unwrap();
+        let usage = json!({
+            "generatedAt": "2026-12-06T12:00:00.000Z", "from": "2026-11-22T12:00:00.000Z",
+            "sessions": [
+                session("r1", "codex", "r1", "2026-12-06T09:00:00.000Z", "2026-12-06T10:00:00.000Z", json!(0.5), 4.0),
+                session("r2", "codex", "r2", "2026-12-06T09:00:00.000Z", "2026-12-06T10:00:00.000Z", json!(0.5), 4.0),
+            ],
+        });
+        let lane = |id: &str, root: &str| json!({ "at": "2026-12-06T09:00:00.000Z", "id": id, "project": "chase-sets", "kind": "product-lane",
+            "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "rootSid": root });
+        let out = build(&usage, Some(dir.to_str().unwrap()), &declared(&[lane("a", "r1"), lane("b", "r2")])).unwrap();
+        let a = out["attempts"].as_array().unwrap();
+        let labels: Vec<&str> = a.iter().map(|x| x["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["lane", "b"]);
+        assert!(out.get("note").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Every case Agent Pools' own `buildRoutingAttempts` answered (golden/routing-attempts.mjs):
     /// no root, an empty one, a fixture orchestrator with dispatches in and out of the window,
     /// unreadable and unnamed transcripts, and a directory with no dispatch log.
@@ -202,7 +398,7 @@ mod tests {
         }
         for c in &cases {
             let root = c["root"].as_str().map(|r| if r.is_empty() { String::new() } else { format!("{shown}{sep}{r}") });
-            let out = build(&session_usage, root.as_deref()).unwrap();
+            let out = build(&session_usage, root.as_deref(), &[]).unwrap();
             let mut out: Value = serde_json::from_str(&js::stringify(&out).replace(&js::stringify(&json!(shown)).trim_matches('"').to_string(), "<dir>")).unwrap();
             windows_paths(&mut out);
             let mut want = c["output"].clone();

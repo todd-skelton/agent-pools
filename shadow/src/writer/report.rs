@@ -1,9 +1,10 @@
 //! pool-service.mjs's value report schedule on the copy: `writeValueReport` (usage-value.mjs) two
 //! minutes after the start, then every `reportIntervalMinutes` after the last one ends. Agent
 //! Pools runs it as a child process so parsing weeks of rows never blocks its event loop; here it
-//! is a blocking task. It writes `state/session-usage.json`, `state/routing-attempts.json` (the
-//! join with the orchestrator's dispatch log, [`super::attempts`], from install.json's
-//! `orchestratorRoot`) and `state/usage-value.json` atomically, in that order (one retry after
+//! is a blocking task. It writes `state/session-usage.json`, `state/routing-attempts.json` (declared
+//! work joined to its root sessions, and while install.json names an `orchestratorRoot` the
+//! join with that orchestrator's dispatch log, [`super::attempts`]) and `state/usage-value.json`
+//! atomically, in that order (one retry after
 //! 250 ms, for a reader holding the file on Windows), and logs `usage-value-problem` when the
 //! problem changes.
 
@@ -43,7 +44,8 @@ fn write_report(root: &Path, now: f64) -> Result<(f64, Value, String), String> {
     };
     let reports = reports_at(&inp, now);
     let orchestrator = install.json("state/install.json").and_then(|i| i.get("orchestratorRoot").and_then(Value::as_str).map(str::to_string));
-    let attempts = super::attempts::build(&reports.session_usage, orchestrator.as_deref())?;
+    let declared = pool_core::work::declarations(&crate::work_log::read(root)?);
+    let attempts = super::attempts::build(&reports.session_usage, orchestrator.as_deref(), &declared)?;
     write_atomic(&root.join("state/session-usage.json"), &reports.session_usage)?;
     write_atomic(&root.join("state/routing-attempts.json"), &attempts)?;
     let written = write_atomic(&root.join("state/usage-value.json"), &reports.value_report)?;
