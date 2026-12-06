@@ -12237,10 +12237,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf009a30ddf4
+index 0000000000000000000000000000000000000000..1a9ea03cbcc10efc20d56fca4053e9872962b0d7
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,429 @@
 +package handlers
 +
 +import (
@@ -12483,9 +12483,10 @@ index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf00
 +			keep = append(keep, b.Raw)
 +		case "tool_addition", "tool_removal":
 +			if *catalog == nil {
-+				*catalog = newHandoffCatalog(gjson.GetBytes(body, "tools"))
-+				if *catalog == nil {
-+					return "", "The base tool catalog is not portable."
++				var reason string
++				*catalog, reason = newHandoffCatalog(gjson.GetBytes(body, "tools"))
++				if reason != "" {
++					return "", "The base tool catalog is not portable (" + reason + ")."
 +				}
 +			}
 +			if !(*catalog).apply(b) {
@@ -12517,52 +12518,91 @@ index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf00
 +	active map[string]bool
 +}
 +
-+func handoffClientTool(t gjson.Result) bool {
-+	if !t.IsObject() || !handoffToolName.MatchString(t.Get("name").Str) ||
-+		!t.Get("input_schema").IsObject() || t.Get("input_schema.type").Str != "object" {
-+		return false
++// Return only fixed protocol categories, never caller-supplied names or values.
++func handoffToolProblem(t gjson.Result) string {
++	if !t.IsObject() {
++		return "non-object declaration"
++	}
++	switch v := t.Get("type").Str; v {
++	case "", "custom":
++	case "web_search_20250305", "web_search_20260209":
++		return "provider web search"
++	case "tool_reference":
++		return "tool reference"
++	case "tool_definition":
++		return "wrapped tool definition"
++	case "function":
++		return "function wrapper"
++	default:
++		if strings.HasPrefix(v, "advisor_") {
++			return "provider advisor"
++		}
++		if strings.HasPrefix(v, "tool_search_") {
++			return "provider tool search"
++		}
++		return "other typed declaration"
++	}
++	if !handoffToolName.MatchString(t.Get("name").Str) {
++		return "invalid client tool name"
++	}
++	if !t.Get("input_schema").Exists() {
++		return "missing input schema"
++	}
++	if !t.Get("input_schema").IsObject() {
++		return "non-object schema document"
++	}
++	if !t.Get("input_schema.type").Exists() {
++		return "schema without root type"
++	}
++	if t.Get("input_schema.type").Str != "object" {
++		return "non-object root type"
 +	}
 +	for k, v := range t.Map() {
 +		switch k {
 +		case "name", "input_schema":
 +		case "description":
 +			if v.Type != gjson.String {
-+				return false
++				return "description field"
 +			}
 +		case "type":
 +			if v.Str != "custom" {
-+				return false
++				return "declaration type"
 +			}
 +		case "defer_loading", "strict", "eager_input_streaming":
 +			if v.Type != gjson.True && v.Type != gjson.False {
-+				return false
++				return "boolean option"
 +			}
 +		case "cache_control":
 +			if handoffFieldCount(t) != len(t.Map())-1 {
-+				return false
++				return "cache breakpoint"
 +			}
++		case "citations", "input_examples", "allowed_callers", "custom_defer_loading", "mcp_server_name", "search_hint":
++			return "option " + k
 +		default:
-+			return false
++			return "unknown declaration field"
 +		}
 +	}
-+	return true
++	return ""
 +}
 +
-+func newHandoffCatalog(tools gjson.Result) *handoffCatalog {
++func newHandoffCatalog(tools gjson.Result) (*handoffCatalog, string) {
 +	c := &handoffCatalog{def: map[string]string{}, active: map[string]bool{}}
 +	if tools.Exists() && !tools.IsArray() {
-+		return nil
++		return nil, "non-array catalog"
 +	}
 +	for _, t := range tools.Array() {
 +		n := t.Get("name").Str
-+		if !handoffClientTool(t) || c.def[n] != "" {
-+			return nil
++		if why := handoffToolProblem(t); why != "" {
++			return nil, why
++		}
++		if c.def[n] != "" {
++			return nil, "duplicate name"
 +		}
 +		c.order = append(c.order, n)
 +		c.def[n] = t.Raw
 +		c.active[n] = !t.Get("defer_loading").Bool()
 +	}
-+	return c
++	return c, ""
 +}
 +
 +func (c *handoffCatalog) apply(b gjson.Result) bool {
@@ -12580,7 +12620,7 @@ index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf00
 +		}
 +	case "tool_definition":
 +		d := t.Get("definition")
-+		if !add || !handoffClientTool(d) {
++		if !add || handoffToolProblem(d) != "" {
 +			return false
 +		}
 +		name, definition = d.Get("name").Str, d.Raw
@@ -12632,10 +12672,10 @@ index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf00
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba1cff7d5216d22291d48e7c85ef3fc7ee6bd1a2
+index 0000000000000000000000000000000000000000..2dec63bf616846b8c9c2d7c9ac08575d5d401151
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,148 @@
 +package handlers
 +
 +import (
@@ -12702,6 +12742,19 @@ index 0000000000000000000000000000000000000000..ba1cff7d5216d22291d48e7c85ef3fc7
 +	} {
 +		if _, _, why := claudeHandoffHistory([]byte(bad)); why == "" {
 +			t.Fatal("unsafe or ambiguous catalog accepted")
++		}
++	}
++}
++
++func TestRejectedCatalogDoesNotEchoClientData(t *testing.T) {
++	for _, tc := range []struct{ tools, why string }{
++		{`[{"type":"private-model-identifier","name":"private-tool-name"}]`, "other typed declaration"},
++		{`[{"name":"private-tool-name","input_schema":{"type":"object"},"private-field":"private-value"}]`, "unknown declaration field"},
++		{`[{"name":"private-tool-name","input_schema":{"type":"object"}},{"name":"private-tool-name","input_schema":{"type":"object"}}]`, "duplicate name"},
++	} {
++		c, why := newHandoffCatalog(gjson.Parse(tc.tools))
++		if c != nil || why != tc.why {
++			t.Fatal("unclassified or identifying catalog error")
 +		}
 +	}
 +}
