@@ -1033,7 +1033,10 @@ provider-owned resources) or unsupported tools cannot be handed off unchanged. F
 existing Claude Messages conversation falling back to Codex, the proxy builds a temporary
 visible-history copy. It omits assistant thinking and signatures, keeps visible text and
 completed tool calls/results in order, and renders deferred tool references inside those
-results as names, not callable capabilities. Open, duplicate or unmatched calls and
+results as names, not callable capabilities. On resumed Claude Code turns it applies
+system-message tool additions/removals to the request's client-tool definitions,
+without fetching missing definitions. Expired one-turn reminders are omitted; current
+reminders stay at their original position. Open, duplicate or unmatched calls and
 unknown provider-owned blocks still stop the handoff. The proxy never edits the original
 thread, repeats a tool execution, or uses a generated summary for this conversion. A Responses request
 can include the desktop's standard web-search declaration when the destination speaks

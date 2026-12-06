@@ -10044,6 +10044,19 @@ index 5e0b36d7fa064f4a0e5128034b6e49b24148bc8c..f6a8d30491eedc88bf52413819e92034
  func TestConvertClaudeResponseToOpenAIResponses_RestoresAdditionalNamespaceCustomToolCall(t *testing.T) {
  	originalRequest := []byte(`{
  		"model":"gpt-test",
+diff --git a/internal/translator/codex/claude/codex_claude_request.go b/internal/translator/codex/claude/codex_claude_request.go
+index 68977fa0b14886a2e47a7251883e8a1e5e2fb187..b82e962d35986954916439dfcd1aa5ef9e039174 100644
+--- a/internal/translator/codex/claude/codex_claude_request.go
++++ b/internal/translator/codex/claude/codex_claude_request.go
+@@ -370,7 +370,7 @@ func convertClaudeRequestToCodex(modelName string, inputRawJSON []byte, _ bool,
+ 				}
+ 			}
+ 			tool, _ = sjson.SetRawBytes(tool, "parameters", []byte(normalizeToolParameters(toolResult.Get("input_schema").Raw)))
+-			for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading"} {
++			for _, path := range []string{"input_schema", "parameters.$schema", "cache_control", "defer_loading", "eager_input_streaming"} {
+ 				if gjson.GetBytes(tool, path).Exists() {
+ 					tool, _ = sjson.DeleteBytes(tool, path)
+ 				}
 diff --git a/internal/watcher/dispatcher.go b/internal/watcher/dispatcher.go
 index 89b4aae5d316f722fe786fdb296ac2da0b1be212..1aa1f0839f6603a1b1932fb0ca8eebe31c86f14b 100644
 --- a/internal/watcher/dispatcher.go
@@ -12224,10 +12237,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580fe9f1ea9e
+index 0000000000000000000000000000000000000000..049971b22d2cb762871589df1e3daf009a30ddf4
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,389 @@
 +package handlers
 +
 +import (
@@ -12258,20 +12271,33 @@ index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580f
 +	seen, open := map[string]bool{}, map[string]bool{}
 +	var projected []string
 +	var inlineEffort string
++	var catalog *handoffCatalog
++	history := messages.Array()
++	lastUser := -1
++	for i := len(history) - 1; i >= 0; i-- {
++		if history[i].Get("role").String() == "user" {
++			lastUser = i
++			break
++		}
++	}
 +	lastRole := ""
-+	for _, msg := range messages.Array() {
++	for i, msg := range history {
 +		role := msg.Get("role").String()
 +		if role == "system" {
 +			// Claude Code emits in-band system reminders and effort markers on resume.
 +			// Keep them at the original position: the Messages translator understands
 +			// these natively and does not treat them as a new developer prompt.
-+			if !handoffSystemMessage(msg) {
-+				return nil, false, "An in-band system entry contains unsupported context."
++			raw, why := projectSystemControl(msg, i < lastUser, body, &catalog)
++			if why != "" {
++				return nil, false, why
 +			}
++			changed = changed || raw != msg.Raw
 +			if e := msg.Get("output_config.effort"); e.Exists() {
 +				inlineEffort = e.Str
 +			}
-+			projected = append(projected, msg.Raw)
++			if raw != "" {
++				projected = append(projected, raw)
++			}
 +			continue
 +		}
 +		if role != "user" && role != "assistant" {
@@ -12383,37 +12409,191 @@ index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580f
 +		}
 +		changed = true
 +	}
++	if catalog != nil {
++		if choice := gjson.GetBytes(body, "tool_choice"); choice.Get("type").Str == "tool" && !catalog.active[choice.Get("name").Str] {
++			return nil, false, "The required tool is not active in this conversation."
++		}
++		var defs []string
++		for _, n := range catalog.order {
++			if catalog.active[n] {
++				if catalog.def[n] == "" {
++					return nil, false, "A current tool reference has no client-provided definition."
++				}
++				defs = append(defs, catalog.def[n])
++			}
++		}
++		out, err = sjson.SetRawBytes(out, "tools", []byte("["+strings.Join(defs, ",")+"]"))
++		if err != nil {
++			return nil, false, unsupported
++		}
++	}
 +	return out, changed, ""
 +}
 +
-+func handoffSystemMessage(m gjson.Result) bool {
++func projectSystemControl(m gjson.Result, expired bool, body []byte, catalog **handoffCatalog) (string, string) {
++	const envelope = "An in-band system entry has unsupported metadata."
++	const block = "An in-band system entry has an unsupported content block."
 +	want := 2
++	transient := m.Get("clear_at")
++	if transient.Exists() {
++		if transient.Str != "next_user_message" || m.Get("content").Type != gjson.String {
++			return "", envelope
++		}
++		want++
++	}
 +	if oc := m.Get("output_config"); oc.Exists() {
 +		want++
-+		if !oc.IsObject() || len(oc.Map()) != 1 {
-+			return false
++		if transient.Exists() || !oc.IsObject() || len(oc.Map()) != 1 {
++			return "", envelope
 +		}
 +		switch oc.Get("effort").String() {
 +		case "low", "medium", "high", "xhigh", "max":
 +		default:
-+			return false
++			return "", "An in-band effort setting is not supported."
 +		}
 +	}
 +	if len(m.Map()) != want {
-+		return false
++		return "", envelope
 +	}
 +	c := m.Get("content")
 +	if c.Type == gjson.String {
-+		return true
++		if transient.Exists() {
++			if expired {
++				return "", ""
++			}
++			raw, err := sjson.Delete(m.Raw, "clear_at")
++			if err != nil {
++				return "", envelope
++			}
++			return raw, ""
++		}
++		return m.Raw, ""
 +	}
 +	if !c.IsArray() {
++		return "", block
++	}
++	var keep []string
++	var modified bool
++	for _, b := range c.Array() {
++		switch b.Get("type").String() {
++		case "text":
++			if b.Get("text").Type != gjson.String || handoffFieldCount(b) != 2 {
++				return "", block
++			}
++			keep = append(keep, b.Raw)
++		case "tool_addition", "tool_removal":
++			if *catalog == nil {
++				*catalog = newHandoffCatalog(gjson.GetBytes(body, "tools"))
++				if *catalog == nil {
++					return "", "The base tool catalog is not portable."
++				}
++			}
++			if !(*catalog).apply(b) {
++				return "", "An in-band tool change is not a portable client tool."
++			}
++			modified = true
++		default:
++			return "", block
++		}
++	}
++	if !modified {
++		return m.Raw, ""
++	}
++	if len(keep) == 0 && !m.Get("output_config").Exists() {
++		return "", ""
++	}
++	raw, err := sjson.SetRaw(m.Raw, "content", "["+strings.Join(keep, ",")+"]")
++	if err != nil {
++		return "", block
++	}
++	return raw, ""
++}
++
++// Client tool catalog operations are accepted only from protocol system entries.
++// Never look up definitions outside this request or infer one from a tool result.
++type handoffCatalog struct {
++	order  []string
++	def    map[string]string
++	active map[string]bool
++}
++
++func handoffClientTool(t gjson.Result) bool {
++	if !t.IsObject() || !handoffToolName.MatchString(t.Get("name").Str) ||
++		!t.Get("input_schema").IsObject() || t.Get("input_schema.type").Str != "object" {
 +		return false
 +	}
-+	for _, b := range c.Array() {
-+		if b.Get("type").String() != "text" || b.Get("text").Type != gjson.String || handoffFieldCount(b) != 2 {
++	for k, v := range t.Map() {
++		switch k {
++		case "name", "input_schema":
++		case "description":
++			if v.Type != gjson.String {
++				return false
++			}
++		case "type":
++			if v.Str != "custom" {
++				return false
++			}
++		case "defer_loading", "strict", "eager_input_streaming":
++			if v.Type != gjson.True && v.Type != gjson.False {
++				return false
++			}
++		case "cache_control":
++			if handoffFieldCount(t) != len(t.Map())-1 {
++				return false
++			}
++		default:
 +			return false
 +		}
 +	}
++	return true
++}
++
++func newHandoffCatalog(tools gjson.Result) *handoffCatalog {
++	c := &handoffCatalog{def: map[string]string{}, active: map[string]bool{}}
++	if tools.Exists() && !tools.IsArray() {
++		return nil
++	}
++	for _, t := range tools.Array() {
++		n := t.Get("name").Str
++		if !handoffClientTool(t) || c.def[n] != "" {
++			return nil
++		}
++		c.order = append(c.order, n)
++		c.def[n] = t.Raw
++		c.active[n] = !t.Get("defer_loading").Bool()
++	}
++	return c
++}
++
++func (c *handoffCatalog) apply(b gjson.Result) bool {
++	t := b.Get("tool")
++	if handoffFieldCount(b) != 2 || !t.IsObject() || len(t.Map()) != 2 {
++		return false
++	}
++	var name, definition string
++	add := b.Get("type").Str == "tool_addition"
++	switch t.Get("type").Str {
++	case "tool_reference":
++		name = t.Get("name").Str
++		if !handoffToolName.MatchString(name) {
++			return false
++		}
++	case "tool_definition":
++		d := t.Get("definition")
++		if !add || !handoffClientTool(d) {
++			return false
++		}
++		name, definition = d.Get("name").Str, d.Raw
++	default:
++		return false
++	}
++	if _, seen := c.active[name]; !seen {
++		c.order = append(c.order, name)
++	}
++	if definition != "" {
++		c.def[name] = definition
++	}
++	c.active[name] = add
 +	return true
 +}
 +
@@ -12436,6 +12616,10 @@ index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580f
 +	for k, v := range c.Map() {
 +		switch k {
 +		case "type":
++		case "scope":
++			if v.Str != "global" {
++				return n
++			}
 +		case "ttl":
 +			if v.String() != "5m" && v.String() != "1h" {
 +				return n
@@ -12448,10 +12632,10 @@ index 0000000000000000000000000000000000000000..47f3ecbb6178d3f1735dffbd12c4580f
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e958a0787cd3d874a7f5f9e3d5878ced67246ebf
+index 0000000000000000000000000000000000000000..ba1cff7d5216d22291d48e7c85ef3fc7ee6bd1a2
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,135 @@
 +package handlers
 +
 +import (
@@ -12459,6 +12643,7 @@ index 0000000000000000000000000000000000000000..e958a0787cd3d874a7f5f9e3d5878ced
 +	"strings"
 +	"testing"
 +
++	codexclaude "github.com/router-for-me/CLIProxyAPI/v7/internal/translator/codex/claude"
 +	"github.com/tidwall/gjson"
 +)
 +
@@ -12481,6 +12666,43 @@ index 0000000000000000000000000000000000000000..e958a0787cd3d874a7f5f9e3d5878ced
 +	again, changed, why := claudeHandoffHistory(o)
 +	if why != "" || changed || !bytes.Equal(again, o) {
 +		t.Fatal("projection was not stable")
++	}
++}
++
++func TestHandoffSystemToolCatalog(t *testing.T) {
++	const ref = `{"type":"tool_reference","name":"old"}`
++	const remove = `{"type":"tool_removal","tool":` + ref + `}`
++	const add = `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"new","description":"new schema","eager_input_streaming":true,"input_schema":{"type":"object","properties":{}}}},"cache_control":{"type":"ephemeral","ttl":"1h"}}`
++	const reminder = `{"type":"text","text":"keep in place"}`
++	const input = `{"tools":[{"name":"old","input_schema":{"type":"object"}},{"name":"lazy","defer_loading":true,"input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"first"},{"role":"system","content":"EXPIRED","clear_at":"next_user_message"},{"role":"system","content":[` + remove + `,` + reminder + `,` + add + `]},{"role":"user","content":"follow-up"},{"role":"system","content":"still active","clear_at":"next_user_message"}]}`
++	o, changed, why := claudeHandoffHistory([]byte(input))
++	if !changed || why != "" || !PortableFallbackBody(o, false) || bytes.Contains(o, []byte("EXPIRED")) || bytes.Contains(o, []byte("clear_at")) || gjson.GetBytes(o, "tools.#").Int() != 1 || gjson.GetBytes(o, "tools.0.name").Str != "new" {
++		t.Fatalf("incorrect catalog or expiry: %s", why)
++	}
++	c := codexclaude.ConvertClaudeRequestToCodex("backup", o, false)
++	if gjson.GetBytes(c, "tools.0.parameters.type").Str != "object" || gjson.GetBytes(c, "tools.0.eager_input_streaming").Exists() || !strings.Contains(gjson.GetBytes(c, "input.1.content.0.text").Str, "keep in place") || !strings.Contains(gjson.GetBytes(c, "input.3.content.0.text").Str, "still active") {
++		t.Fatal("translated schema or reminders not preserved")
++	}
++	again, ch, why := claudeHandoffHistory(o)
++	if ch || why != "" || !bytes.Equal(o, again) {
++		t.Fatal("projection unstable")
++	}
++	reactivate := strings.Replace(input, add, add+`,{"type":"tool_addition","tool":`+ref+`}`, 1)
++	o, _, why = claudeHandoffHistory([]byte(reactivate))
++	if why != "" || gjson.GetBytes(o, "tools.#").Int() != 2 || gjson.GetBytes(o, "tools.0.name").Str != "old" {
++		t.Fatal("known tool definition was not reused in stable order")
++	}
++	for _, bad := range []string{
++		strings.Replace(input, remove, `{"type":"tool_addition","tool":{"type":"tool_reference","name":"unknown"}}`, 1),
++		strings.Replace(input, `"eager_input_streaming":true`, `"container_id":"private"`, 1),
++		strings.Replace(input, `"eager_input_streaming":true`, `"type":"server_tool"`, 1),
++		strings.Replace(input, `"clear_at":"next_user_message"`, `"clear_at":"other"`, 1),
++		strings.Replace(input, `"tools":`, `"tool_choice":{"type":"tool","name":"old"},"tools":`, 1),
++		strings.Replace(input, `"ttl":"1h"`, `"file_id":"x"`, 1),
++	} {
++		if _, _, why := claudeHandoffHistory([]byte(bad)); why == "" {
++			t.Fatal("unsafe or ambiguous catalog accepted")
++		}
 +	}
 +}
 +
