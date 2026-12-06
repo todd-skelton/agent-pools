@@ -12237,10 +12237,10 @@ index 0000000000000000000000000000000000000000..d25e4222d7108282c9486cf24efde767
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff.go b/sdk/api/handlers/quota_claude_handoff.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d9cc97393fb109b40437a17b05488a0dcba63c51
+index 0000000000000000000000000000000000000000..c88b791c0c9dcc287b4ddd68050781ccbf3bff3c
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff.go
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,513 @@
 +package handlers
 +
 +import (
@@ -12388,6 +12388,19 @@ index 0000000000000000000000000000000000000000..d9cc97393fb109b40437a17b05488a0d
 +						return nil, false, unfinished
 +					}
 +					seen[id.Str], open[id.Str] = true, true
++					// Claude marks direct client calls on the wire. Other caller types
++					// can refer to provider execution state and must not be replayed.
++					if caller := block.Get("caller"); caller.Exists() {
++						if !caller.IsObject() || len(caller.Map()) != 1 || caller.Get("type").Str != "direct" {
++							return nil, false, "A historical tool call has a provider-owned or unknown caller."
++						}
++						var err error
++						raw, err = sjson.Delete(raw, "caller")
++						if err != nil {
++							return nil, false, unsupported
++						}
++						modified = true
++					}
 +				case "tool_result":
 +					id := block.Get("tool_use_id")
 +					if role != "user" || id.Type != gjson.String || !open[id.Str] {
@@ -12743,10 +12756,10 @@ index 0000000000000000000000000000000000000000..d9cc97393fb109b40437a17b05488a0d
 +}
 diff --git a/sdk/api/handlers/quota_claude_handoff_test.go b/sdk/api/handlers/quota_claude_handoff_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9e6a43b4a49ae36b517adf1b2444bc37be585f66
+index 0000000000000000000000000000000000000000..e07ffefa5a77c037eb979d4855f0e79433547d38
 --- /dev/null
 +++ b/sdk/api/handlers/quota_claude_handoff_test.go
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,196 @@
 +package handlers
 +
 +import (
@@ -12861,6 +12874,19 @@ index 0000000000000000000000000000000000000000..9e6a43b4a49ae36b517adf1b2444bc37
 +		}
 +		if o, _, w := claudeHandoffHistory([]byte(bad)); w == "" && PortableFallbackBody(o, false) {
 +			t.Fatal("accepted nonportable advisor state")
++		}
++	}
++}
++
++func TestClaudeHandoffCompletedDirectCall(t *testing.T) {
++	const base = `{"tools":[{"name":"advisor","type":"advisor_20260301","model":"advisor-model"}],"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","caller":{"type":"direct"},"input":{"caller":{"type":"keep"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"retained"}]}]}`
++	o, changed, why := claudeHandoffHistory([]byte(base))
++	if why != "" || !changed || !PortableFallbackBody(o, false) || gjson.GetBytes(o, "messages.0.content.0.caller").Exists() || gjson.GetBytes(o, "messages.0.content.0.input.caller.type").Str != "keep" || gjson.GetBytes(o, "messages.1.content.0.content").Str != "retained" {
++		t.Fatal("direct call history was not preserved")
++	}
++	for _, bad := range []string{`{"type":"direct","tool_id":"foreign"}`, `{"type":"code_execution_20250825","tool_id":"foreign"}`, `null`, `{}`, `"direct"`} {
++		if _, _, why := claudeHandoffHistory([]byte(strings.Replace(base, `{"type":"direct"}`, bad, 1))); why == "" {
++			t.Fatal("accepted unknown caller")
 +		}
 +	}
 +}

@@ -1032,7 +1032,7 @@ after recovery; a live WebSocket can keep its own provider affinity. Nonportable
 provider-owned resources) or unsupported tools cannot be handed off unchanged. For an
 existing Claude Messages conversation falling back to Codex, the proxy builds a temporary
 visible-history copy. It omits assistant thinking and signatures, keeps visible text and
-completed tool calls/results in order, and renders deferred tool references inside those
+completed direct client tool calls/results in order, and renders deferred tool references inside those
 results as names, not callable capabilities. On resumed Claude Code turns it applies
 system-message tool additions/removals to the request's client-tool definitions,
 without fetching missing definitions. Expired one-turn reminders are omitted; current
