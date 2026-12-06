@@ -260,15 +260,17 @@ fn data_root(shadow: &Shared) -> std::path::PathBuf {
 }
 
 /// `GET /api/work`: `work-advice/v1` (`pool_core::work`), built per request from the forecast,
-/// `state/session-usage.json` and the declarations. Advice only: nothing here admits or refuses.
+/// `state/session-usage.json`, `state/model-registry.json` (which provider serves a declared
+/// model) and the declarations. Advice only: nothing here admits or refuses.
 async fn work_json(State(shadow): State<Shared>) -> JsonStatus {
     let forecast = current_forecast(&shadow).await;
     let root = data_root(&shadow);
     let built = tokio::task::spawn_blocking(move || {
-        let sessions = std::fs::read(root.join("state/session-usage.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let doc = |rel: &str| std::fs::read(root.join(rel)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let (sessions, registry) = (doc("state/session-usage.json"), doc("state/model-registry.json"));
         let events = crate::work_log::read(&root)?;
         let declared = pool_core::work::declarations(&events);
-        Ok::<Value, String>(pool_core::work::build_advice(forecast.as_deref(), sessions.as_ref(), &declared, now_ms()))
+        Ok::<Value, String>(pool_core::work::build_advice_with(forecast.as_deref(), sessions.as_ref(), registry.as_ref(), &declared, now_ms()))
     })
     .await;
     match built {

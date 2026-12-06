@@ -336,6 +336,24 @@ fn advise(forecast: Option<&Value>, provider: &str, now: f64) -> Advice {
 /// each kind of declared work, and how the usage window divides between declared projects and
 /// everything else. `forecast` is `capacity-forecast/v1`, `sessions` `session-usage/v1`.
 pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared: &[Declaration], now: f64) -> Value {
+    build_advice_with(forecast, sessions, None, declared, now)
+}
+
+/// [`build_advice`] with the model registry (`state/model-registry.json`). Quota is spent by the
+/// provider that serves a request, whichever client sent it, so running work is charged to the
+/// provider the registry gives its declared `model`; the declared `provider` is used only when
+/// the model is not given or not in the registry. Measured usage never depends on either: it is
+/// read from the pool's own session records under whichever provider served it.
+pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, registry: Option<&Value>, declared: &[Declaration], now: f64) -> Value {
+    let charged_to = |d: &Declaration| -> String {
+        d.model
+            .as_deref()
+            .and_then(|m| js::get(js::get(js::get(registry, "models"), m), "provider"))
+            .and_then(Value::as_str)
+            .filter(|p| PROVIDERS.contains(p))
+            .unwrap_or(&d.provider)
+            .to_string()
+    };
     let usage_at = js::date_parse_value(js::get(sessions, "generatedAt"));
     let usage_from = js::date_parse_value(js::get(sessions, "from"));
     let iso_or_null = |t: f64| if t.is_finite() { json!(js::iso(t)) } else { Value::Null };
@@ -344,7 +362,7 @@ pub fn build_advice(forecast: Option<&Value>, sessions: Option<&Value>, declared
         let other = PROVIDERS.iter().find(|p| **p != provider).copied().unwrap_or(provider);
         let other_roots = roots(sessions, other);
         let roots = roots(sessions, provider);
-        let mine: Vec<&Declaration> = declared.iter().filter(|d| d.provider == provider).collect();
+        let mine: Vec<&Declaration> = declared.iter().filter(|d| charged_to(d) == provider).collect();
         // A lane may be started from either provider's client and run on either, so its root
         // session can be under the other provider than the one it declares. Usage is measured
         // where its root's sessions are: a cost sample belongs to the provider holding the root

@@ -319,6 +319,24 @@ fn conservative_spare_counts_unpriced_work_and_shared_roots_give_no_sample() {
     assert_eq!(a["conservativeSpareUnitsPerHour"], Value::Null);
 }
 
+/// Running work is charged to the provider serving its model, as the registry says, whatever
+/// provider it declares; an unknown model stays with the declared provider.
+#[test]
+fn running_work_is_charged_to_its_models_provider() {
+    let mut log = Vec::new();
+    declare(&mut log, json!({ "id": "codex-on-opus", "project": "corten", "kind": "review", "provider": "codex", "model": "claude-opus-5-5", "effort": "high" }), now() - 60_000.0).unwrap();
+    declare(&mut log, json!({ "id": "unknown-model", "project": "corten", "kind": "review", "provider": "codex", "model": "someone-else-1" }), now() - 60_000.0).unwrap();
+    let registry = json!({ "models": { "claude-opus-5-5": { "provider": "claude" }, "gpt-6.2-sol": { "provider": "codex" } } });
+    let doc = work::build_advice_with(Some(&forecast()), Some(&usage()), Some(&registry), &work::declarations(&log), now());
+    let ids = |p: &str| doc["providers"][p]["running"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids("claude"), ["codex-on-opus"]);
+    assert_eq!(ids("codex"), ["unknown-model"]);
+    assert_eq!(doc["providers"]["claude"]["advice"]["pendingUnknown"], 1);
+    // Without the registry, the declared provider is all there is to go on.
+    let doc = work::build_advice(Some(&forecast()), Some(&usage()), &work::declarations(&log), now());
+    assert_eq!(doc["providers"]["codex"]["running"].as_array().unwrap().len(), 2);
+}
+
 /// Lanes start from either provider's client: a Codex lane whose root is a Claude session is
 /// measured under Claude, and is seen once the report has run since it started.
 #[test]

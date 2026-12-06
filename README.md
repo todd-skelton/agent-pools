@@ -338,6 +338,30 @@ was never seen, and its kind was counted as unpriced until it ended or expired. 
 more than 15 minutes before or after the declared run (the session a lane was started from)
 gives no cost sample (`rootOutsideRunSamplesExcluded`) and no routing attempt.
 
+Quota is spent by the provider that serves a request, whichever client sent it, so running
+work is listed and counted under the provider `state/model-registry.json` gives its declared
+`model`; the declared `provider` is used only when the model is not given or not in the
+registry. Work declared as `codex` on `claude-opus-5-5` takes Claude's spare. Measured usage
+never depends on the declared fields: it comes from the pool's own session records under
+whichever provider served each request.
+
+What a declaration should say, for any project:
+
+| field | meaning |
+|---|---|
+| `id` | one body of work; reuse it only to update or end that work |
+| `rootSid` | the root session the work itself runs in (its Codex thread id, or the id given to `claude --session-id`), not the session that started it: a root active long before or after the run gives no measurement |
+| `model`, `effort` | what the work is started on; the pool measures switches itself |
+| `provider` | the provider expected to serve it, used only when `model` is not in the registry |
+| `project`, `kind` | how the work is grouped for its costs |
+| `row`, `label` | optional: the routing-table row it was routed by, and a short name |
+| `ended: true` | as soon as it ends; work quiet for two hours stops counting as running |
+
+A root several declarations name gives no cost sample, so one body of work per root session
+measures best. A dispatcher deciding whether new work fits reads
+`conservativeSpareUnitsPerHour` and `fitsInConservativeSpare`, which already count unpriced
+running work; it is null only when nothing on that provider has been measured yet.
+
 Threads also change provider, model and effort as they run. `session-usage/v1` prices each
 provider's spend in that provider's units: `quotaUnits` is the session's own provider's, and a
 session served by both has `quotaUnitsByProvider` (until 0.2.47 every provider's spend was
