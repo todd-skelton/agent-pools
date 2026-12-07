@@ -127,7 +127,14 @@ pub async fn serve_inference(install: Install) -> std::io::Result<()> {
     let port = install.port("inferenceRelayPort", 8319);
     let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| in_use(port, e))?;
     let authorize = pools_gateway::inference::file_credentials(install.codex_auth()?, install.root.join("state").join("secrets.json"));
-    let mut config = pools_gateway::inference::Config::new(&format!("{}/v1", install.proxy_url()), authorize);
+    // `inferenceUpstream`: the pool's HTTPS tailnet origin when it runs on another machine and
+    // this relay stays with Codex's sign-in; otherwise this install's own proxy.
+    let pool = match install.settings().get("inferenceUpstream") {
+        None | Some(Value::Null) => install.proxy_url(),
+        Some(Value::String(origin)) => origin.trim_end_matches('/').to_string(),
+        Some(_) => return Err(std::io::Error::other("install.json inferenceUpstream must be an origin string")),
+    };
+    let mut config = pools_gateway::inference::Config::new(&format!("{pool}/v1"), authorize);
     config.tls = true;
     let log = install.clone();
     config.observe = Arc::new(move |kind: &str, details: Value| log.event("inference-events.jsonl", kind, details));

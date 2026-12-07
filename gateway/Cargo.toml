@@ -26,6 +26,8 @@ form_urlencoded = "1"
 # The inference relay: WebSocket frames both ways (Corten hands over the connection), and zstd
 # request bodies as Codex sends them.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+# A pool on another machine of the tailnet: its HTTPS name, verified against the web roots.
+webpki-roots = "1"
 zstd = "0.13"
 # Claude's authenticated CONNECT proxy: Corten runs both HTTP surfaces; hyper hands the
 # CONNECT connection to rustls, then back to the decrypted Corten router.

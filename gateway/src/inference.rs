@@ -54,7 +54,9 @@ pub type Observe = Arc<dyn Fn(&str, Value) + Send + Sync>;
 /// startInferenceRelay's options.
 #[derive(Clone)]
 pub struct Config {
-    /// The pool's `/v1`: `http://127.0.0.1:<port>/v1`, nothing else.
+    /// The pool's `/v1`: `http://127.0.0.1:<port>/v1` on this machine, or
+    /// `https://<name>.ts.net[:<port>]/v1` when the pool runs on another machine of the owner's
+    /// tailnet (its certificate verified); nothing else ([`Upstream::parse`]).
     pub pool_base_url: String,
     pub authorize: Authorize,
     /// Served over TLS, so `localhost` is a host it answers to too.
@@ -102,8 +104,8 @@ pub struct Inf(Arc<Inner>);
 
 struct Inner {
     config: Config,
-    /// `127.0.0.1:<port>`, the pool's origin.
-    pool: String,
+    /// The pool's origin.
+    pool: Upstream,
     hosts: Vec<String>,
     http: reqwest::Client,
     active: AtomicI64,
@@ -122,19 +124,14 @@ impl Drop for Slot {
 
 /// The relay's app on `port` (the listener's, bound first: the hosts it answers to name it).
 pub fn app(config: Config, port: u16) -> Result<(App, Inf), String> {
-    let rest = config.pool_base_url.strip_prefix("http://").ok_or("Only a loopback pool /v1 endpoint is allowed")?;
-    let (authority, path) = rest.split_once('/').ok_or("Only a loopback pool /v1 endpoint is allowed")?;
-    let (host, pool_port) = authority.split_once(':').ok_or("Only a loopback pool /v1 endpoint is allowed")?;
-    if host != "127.0.0.1" || path != "v1" || pool_port.is_empty() || !pool_port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("Only a loopback pool /v1 endpoint is allowed".into());
-    }
+    let pool = Upstream::parse(&config.pool_base_url)?;
     let mut hosts = vec![format!("127.0.0.1:{port}")];
     if config.tls {
         hosts.push(format!("localhost:{port}"));
     }
     let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
     let inf = Inf(Arc::new(Inner {
-        pool: authority.to_string(),
+        pool,
         hosts,
         http,
         active: AtomicI64::new(0),
@@ -180,6 +177,99 @@ fn valid_body(data: &[u8]) -> bool {
 }
 
 /// Whether an error is a refused connect anywhere in its chain: the pool never got the request.
+/// Where the relay sends requests: the pool on this machine over plain HTTP on loopback, or,
+/// when the pool runs on another machine of the owner's tailnet, its HTTPS name there
+/// (`<name>.ts.net`, which only the tailnet reaches), the certificate verified against the web
+/// roots. The pool key never goes out in plain text off this machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upstream {
+    tls: bool,
+    /// `host:port`.
+    authority: String,
+    host: String,
+}
+
+impl Upstream {
+    const REFUSED: &str = "Only a loopback pool /v1 endpoint or an HTTPS tailnet (*.ts.net) one is allowed";
+
+    /// `http://127.0.0.1:<port>/v1` or `https://<name>.ts.net[:<port>]/v1`, nothing else: no
+    /// credentials, query, other path or other host.
+    pub fn parse(base: &str) -> Result<Upstream, String> {
+        let (tls, rest) = match (base.strip_prefix("http://"), base.strip_prefix("https://")) {
+            (Some(r), _) => (false, r),
+            (_, Some(r)) => (true, r),
+            _ => return Err(Self::REFUSED.into()),
+        };
+        let (authority, path) = rest.split_once('/').ok_or(Self::REFUSED)?;
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let port = match port {
+            Some(p) if !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse::<u16>().ok().filter(|&n| n > 0).ok_or(Self::REFUSED)?),
+            Some(_) => return Err(Self::REFUSED.into()),
+            None => None,
+        };
+        let allowed = if tls { tailnet_name(host) } else { host == "127.0.0.1" && port.is_some() };
+        if path != "v1" || !allowed {
+            return Err(Self::REFUSED.into());
+        }
+        let port = port.unwrap_or(443);
+        Ok(Upstream { tls, authority: format!("{host}:{port}"), host: host.to_string() })
+    }
+
+    fn http(&self, route: &str) -> String {
+        format!("{}://{}{route}", if self.tls { "https" } else { "http" }, self.authority)
+    }
+
+    fn socket(&self) -> String {
+        format!("{}://{}/v1/responses", if self.tls { "wss" } else { "ws" }, self.authority)
+    }
+
+    /// The pool's socket: TCP without Nagle, TLS over it for a tailnet pool, then the handshake.
+    async fn open_socket(&self, req: tungstenite::handshake::client::Request, cfg: WebSocketConfig) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>, tungstenite::Error> {
+        let tcp = tokio::net::TcpStream::connect(&self.authority).await?;
+        tcp.set_nodelay(true)?;
+        let io: Box<dyn Io> = if self.tls {
+            let name = tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.clone()).map_err(|e| std::io::Error::other(e.to_string()))?;
+            Box::new(tokio_rustls::TlsConnector::from(tls_client()).connect(name, tcp).await?)
+        } else {
+            Box::new(tcp)
+        };
+        Ok(tokio_tungstenite::client_async_with_config(req, io, Some(cfg)).await?.0)
+    }
+}
+
+/// A stream the pool's socket runs over, plain or TLS.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+/// `<label>(.<label>)*.ts.net`, lower case: a machine's MagicDNS name on a tailnet.
+fn tailnet_name(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".ts.net") else { return false };
+    !name.is_empty()
+        && name.split('.').all(|l| {
+            (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// The web roots, HTTP/1.1 only (the WebSocket handshake), ring as everywhere in this crate.
+fn tls_client() -> Arc<tokio_rustls::rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = tokio_rustls::rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let mut c = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            c.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(c)
+        })
+        .clone()
+}
+
 fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut e: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(err) = e {
@@ -375,7 +465,7 @@ async fn http(State(inf): State<Inf>, peer: Option<ClientIp>, req: Request) -> O
     let route = parts.uri.path().to_string();
     inf.0.counters.http_requests.fetch_add(1, Ordering::SeqCst);
     inf.emit("inference-request", json!({ "transport": "http", "route": route }));
-    let url = format!("http://{}{route}", inf.0.pool);
+    let url = inf.0.pool.http(&route);
     let headers = inf.upstream_headers(&parts.headers, &key);
     let send = inf.when_listening(|| inf.0.http.post(&url).headers(headers.clone()).body(body.clone()).send(), "http");
     let upstream = match tokio::time::timeout_at(deadline, send).await {
@@ -466,16 +556,16 @@ async fn relay_socket(inf: Inf, stream: corten::upgrade::Stream, headers: Header
 
     // `opened`: the pool's socket, waiting for it to listen while it restarts.
     let connect = async {
-        let url = format!("ws://{}/v1/responses", inf.0.pool);
+        let url = inf.0.pool.socket();
         let upstream_headers = inf.upstream_headers(&headers, &key);
         let attempt = || {
-            let (url, h, cfg) = (url.clone(), upstream_headers.clone(), ws_config(c.max_body_bytes));
+            let (url, h, cfg, pool) = (url.clone(), upstream_headers.clone(), ws_config(c.max_body_bytes), inf.0.pool.clone());
             async move {
                 let mut req = url.into_client_request()?;
                 req.headers_mut().extend(h);
-                let open = tokio_tungstenite::connect_async_with_config(req, Some(cfg), true);
+                let open = pool.open_socket(req, cfg);
                 match tokio::time::timeout(c.header_timeout, open).await {
-                    Ok(r) => r.map(|(ws, _)| ws),
+                    Ok(r) => r,
                     Err(_) => Err(tungstenite::Error::Io(std::io::Error::other("handshake timed out"))),
                 }
             }

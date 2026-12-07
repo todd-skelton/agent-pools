@@ -370,9 +370,31 @@ async fn malformed_binary_and_oversized_inference_is_rejected_before_forwarding(
 
 #[tokio::test]
 async fn arbitrary_upstreams_and_redirect_escape_are_rejected() {
-    for url in ["https://example.com/v1", "http://127.0.0.1/v1?x=1", "http://x:y@127.0.0.1/v1", "http://localhost/v1", "http://127.0.0.1:1/v2"] {
+    for url in [
+        "https://example.com/v1",
+        "http://127.0.0.1/v1?x=1",
+        "http://x:y@127.0.0.1/v1",
+        "http://localhost/v1",
+        "http://127.0.0.1:1/v2",
+        // A tailnet pool only over HTTPS, by a well-formed lower-case MagicDNS name.
+        "http://pool.tail1.ts.net:8317/v1",
+        "https://x:y@pool.tail1.ts.net/v1",
+        "https://pool.tail1.ts.net.example.com/v1",
+        "https://pool.tail1.ts.net:8317/v1?x=1",
+        "https://pool.tail1.ts.net:8317/v1/",
+        "https://pool.tail1.ts.net:0/v1",
+        "https://pool.tail1.ts.net:99999/v1",
+        "https://Pool.tail1.ts.net/v1",
+        "https://-pool.tail1.ts.net/v1",
+        "https://.ts.net/v1",
+        "https://ts.net/v1",
+        "https://127.0.0.1:8317/v1",
+    ] {
         let err = inference::app(Config::new(url, fixed_auth()), 1).err().expect(url);
         assert!(err.contains("loopback"), "{url}: {err}");
+    }
+    for url in ["https://pool.tail1.ts.net:8317/v1", "https://pool.tail1.ts.net/v1", "http://127.0.0.1:8317/v1"] {
+        assert!(inference::app(Config::new(url, fixed_auth()), 1).is_ok(), "{url}");
     }
     let redirect = handler(|_| async {
         Some(corten::axum::response::Response::builder().status(307).header("location", "http://example.invalid/").body(Full::empty()).unwrap())

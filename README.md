@@ -802,6 +802,16 @@ never run at once, since both would refresh the same tokens.
 3. `-Phase Back` is that return, for an install that moved. The inference relay stays on
    Windows, since it checks this machine's Codex sign-in.
 
+After a move, this machine's clients can reach the Linux host directly instead of through the
+forward. The Linux host serves its proxy on the owner's tailnet over HTTPS
+(`tailscale serve --bg --https=8317 http://127.0.0.1:8317`; its dashboard and `/api/work` are
+already on `https://<host>.<tailnet>.ts.net:8443`). The Claude splitter's `splitter.json`
+`poolOrigin` becomes `https://<host>.<tailnet>.ts.net:8317`. The inference relay, which stays
+here, takes `"inferenceUpstream": "https://<host>.<tailnet>.ts.net:8317"` in this machine's
+`state/install.json`. It accepts only loopback HTTP or HTTPS to a `*.ts.net` name, with the
+certificate verified, so the pool key never leaves this machine in plain text. Remove the
+setting before `-Phase Back`.
+
 `-Detach` runs the phase as a one-time task, so nothing that reaches the pool through this
 machine has to carry it through the outage. Logs and `last.json` are in
 `%LOCALAPPDATA%\agent-pools-move\<install>`.
