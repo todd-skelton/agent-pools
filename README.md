@@ -934,6 +934,12 @@ llvm-mingw (`<install>\build`).
    the fixed monitor rules after the transcript, so no prefix repeated: measured on 2026-12-07,
    one desktop session's classifier calls since 2026-12-04 numbered 23,029, wrote 1.93B cache
    tokens (84k each) and read none, against 49M written by its main loop.
+   7.2.158-pool.55 (2026-12-07) accepts any patch release of the baseline's minor line as
+   native Claude Code; upstream required the exact installed version. The desktop app ships
+   its own build, and clients update on their own schedule, so on the day pool.54 shipped the
+   desktop sessions ran 2.1.335 and the CLI 2.1.339 against the pool host's 2.1.337, and all of
+   them stayed cloaked. Another minor (2.2.x) is still unmeasured and stays cloaked. Forwarding
+   a confirmed client's own User-Agent still needs the exact version.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
