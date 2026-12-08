@@ -15,6 +15,7 @@ const name = (v) =>
 function period(seconds, fallback = "Usage window") {
   if (seconds === 604800) return "Weekly";
   if (seconds === 86400) return "Daily";
+  if (seconds > 604800 && seconds % 86400 === 0) return `${seconds / 86400}-day`;
   if (seconds >= 3600 && seconds % 3600 === 0) return `${seconds / 3600}-hour`;
   if (seconds > 0 && seconds % 60 === 0) return `${seconds / 60}-minute`;
   return fallback;

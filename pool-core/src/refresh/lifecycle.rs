@@ -32,16 +32,14 @@ pub fn active_refusals(slot: Option<&Value>, now: f64) -> Map<String, Value> {
         .collect()
 }
 
-const WEEK_SECONDS: f64 = 604_800.0;
 const OWN_CLAIM_MS: f64 = 6.0 * 3_600_000.0;
 
 /// `externalRedemptions(...)`: credits redeemed outside Agent Pools between two verified reads
-/// of an account (a smaller known bank and a weekly window that fell 20 points before its reset).
+/// of an account (a smaller known bank and a main window, weekly or 30-day, that fell 20 points
+/// before its reset). A window whose length changed between the reads is a plan change instead.
 pub fn external_redemptions(previous: &[Value], accounts: &[Value], resets: Option<&Value>, since: f64, now: f64) -> Vec<Value> {
     fn weekly(a: &Value) -> Option<&Value> {
-        js::values(at(a, "windows")).into_iter().find(|w| {
-            js::truthy(at(w, "common")) && js::number(at(w, "durationSeconds")) == Some(WEEK_SECONDS)
-        })
+        js::values(at(a, "windows")).into_iter().find(|w| crate::quota::is_main_window(w))
     }
     let verified = |a: &Value| {
         !js::truthy(at(a, "disabled"))
@@ -61,6 +59,9 @@ pub fn external_redemptions(previous: &[Value], accounts: &[Value], resets: Opti
             continue;
         }
         let (Some(w0), Some(w1)) = (weekly(p), weekly(a)) else { continue };
+        if js::number(at(w0, "durationSeconds")) != js::number(at(w1, "durationSeconds")) {
+            continue;
+        }
         let (Some(u0), Some(u1)) = (js::finite(at(w0, "used")), js::finite(at(w1, "used"))) else { continue };
         if u0 - u1 < 20.0 || !js::finite(at(w0, "resetAt")).is_some_and(|r| r > now) {
             continue;

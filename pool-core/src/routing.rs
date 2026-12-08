@@ -115,16 +115,17 @@ impl Account {
         js::finite(self.rank_remaining.as_ref())
     }
 
-    fn weekly(&self) -> impl Iterator<Item = &Window> {
+    /// The main windows: all-models and a week or longer (weekly, or 30-day on such a plan).
+    fn main(&self) -> impl Iterator<Item = &Window> {
         self.windows
             .iter()
-            .filter(|w| w.common && w.duration_seconds == Some(WEEK_SECONDS))
+            .filter(|w| w.common && w.duration_seconds.is_some_and(|d| d >= WEEK_SECONDS))
     }
 
-    /// The most used common weekly window, when every one reads.
+    /// The most used main window, when every one reads.
     fn all_model_used(&self) -> Option<f64> {
-        let weekly: Vec<f64> = self.weekly().map(|w| w.used.filter(|u| u.is_finite())).collect::<Option<_>>()?;
-        weekly.into_iter().reduce(f64::max)
+        let main: Vec<f64> = self.main().map(|w| w.used.filter(|u| u.is_finite())).collect::<Option<_>>()?;
+        main.into_iter().reduce(f64::max)
     }
 
     /// Out of some model's cap (and so unable to serve that model) though perhaps not out of
@@ -234,16 +235,17 @@ impl Policy {
     }
 }
 
-/// `accountOut(a, { trigger, headroomPercent })`.
+/// `accountOut(a, { trigger, headroomPercent })`. The `"weekly"` trigger reads the account's
+/// main window, whatever its length.
 pub fn account_out(a: &Account, trigger: &str, headroom_percent: f64) -> bool {
     if trigger == "weekly" {
         if !a.status_is(&["available", "exhausted"]) {
             return false;
         }
-        let weekly: Vec<&Window> = a.weekly().collect();
-        return !weekly.is_empty()
-            && weekly.iter().all(|w| w.used.is_some_and(f64::is_finite))
-            && weekly
+        let main: Vec<&Window> = a.main().collect();
+        return !main.is_empty()
+            && main.iter().all(|w| w.used.is_some_and(f64::is_finite))
+            && main
                 .iter()
                 .any(|w| w.used.is_some_and(|u| u >= 100.0 - headroom_percent));
     }
@@ -373,7 +375,7 @@ fn refill_runway_ok(
         return true;
     }
     let period_ms = a
-        .weekly()
+        .main()
         .next()
         .and_then(|w| w.duration_seconds)
         .unwrap_or(WEEK_SECONDS)
@@ -698,5 +700,20 @@ mod model_credit_tests {
         let pool = [account("a", 12.0, 100.0, Some(FAR)), account("b", 100.0, 0.0, None)];
         let skip: HashSet<String> = [credit_key("a", Some(&json!("launch-2610-fable")))].into();
         assert_eq!(choose_reset(&pool, &policy(2), NOW, &skip, None), None);
+    }
+
+    #[test]
+    fn a_thirty_day_main_window_is_read_like_a_weekly_one() {
+        let codex = |used: f64| Account::from_value(&json!({
+            "id": "month", "provider": "codex", "status": "available",
+            "windows": [{ "common": true, "durationSeconds": 2_592_000, "used": used }],
+        }));
+        assert!(account_out(&codex(100.0), "weekly", 0.0), "a full 30-day window is out");
+        assert!(!account_out(&codex(40.0), "weekly", 0.0));
+        assert_eq!(codex(40.0).all_model_used(), Some(40.0));
+        // A five-hour window is a gate on the main window, not one itself.
+        let session = Account::from_value(&json!({ "id": "s", "provider": "claude", "status": "available",
+            "windows": [{ "common": true, "durationSeconds": 18_000, "used": 100 }] }));
+        assert!(!account_out(&session, "weekly", 0.0));
     }
 }
