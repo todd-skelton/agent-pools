@@ -285,7 +285,8 @@ impl<'a> Ctx<'a> {
         PlanCost { usd: priced.iter().map(|x| x.usd).sum(), count: priced.len(), missing: list.len() - priced.len(), sources }
     }
 
-    /// `nextUp(p)`: the router's own order (priority, highest first), then the soonest weekly reset.
+    /// `nextUp(p)`: the router's own order (priority, highest first), then the soonest reset of
+    /// the main window (weekly, or 30-day on such a plan).
     pub fn next_up(&self, p: &str) -> Option<&'a Value> {
         let mut list: Vec<&Value> = self
             .accounts(p)
@@ -315,9 +316,9 @@ impl<'a> Ctx<'a> {
             if reset < at {
                 let duration = n(w.get("durationSeconds"));
                 let tail = if duration > 0.0 && reset + duration * 1000.0 < at {
-                    format!("its own weekly resets (next {}) keep refilling it", self.day(w.get("resetAt")))
+                    format!("its own {} resets (next {}) keep refilling it", period_word(w), self.day(w.get("resetAt")))
                 } else {
-                    format!("its own weekly reset on {} refills it first", self.day(w.get("resetAt")))
+                    format!("its own {} reset on {} refills it first", period_word(w), self.day(w.get("resetAt")))
                 };
                 return format!("{who} expires {}{before}, and at this pace that account will not be empty while it is valid: {tail}", self.day(l.get("at")));
             }
@@ -679,7 +680,7 @@ impl<'a> Ctx<'a> {
                 let why = if t == "refill" {
                     format!("A refill clears its own account's usage and keeps that account's reset date, so it only helps once that account is empty. Redeem-before-lapse is {redeem_before}: automation uses it early whenever the account is out before it expires.")
                 } else {
-                    "A reset restarts its own account's weekly window, and automation uses it once every account is near its limit, or earlier when it would otherwise lapse.".into()
+                    "A reset restarts its own account's quota window, and automation uses it once every account is near its limit, or earlier when it would otherwise lapse.".into()
                 };
                 items.push(
                     Item::new(
@@ -707,7 +708,7 @@ impl<'a> Ctx<'a> {
                 let why = if t == "refill" {
                     format!("A refill clears usage but keeps the reset date, so automation only uses one where there is time to burn it before that date. Redeem-before-lapse is {redeem_before}.")
                 } else {
-                    "A reset restarts the weekly window from now. Automation fires once every account is near its limit, or earlier when a credit would lapse.".into()
+                    "A reset restarts the quota window from now. Automation fires once every account is near its limit, or earlier when a credit would lapse.".into()
                 };
                 items.push(
                     Item::new(
@@ -732,9 +733,10 @@ impl<'a> Ctx<'a> {
                     items.push(Item::new(
                         Tone::Info,
                         Some(&p),
-                        format!("{} at {}% of its weekly limit", label(a), js::round(used)),
+                        format!("{} at {}% of its {} limit", label(a), js::round(used), period_word(w)),
                         format!(
-                            "Expected: it resets soonest, so it drains first. Weekly limit: {} ({}); new sessions spill to the next account at the limit.",
+                            "Expected: it resets soonest, so it drains first. {} limit: {} ({}); new sessions spill to the next account at the limit.",
+                            period(w),
                             self.reset_when(w.get("resetAt")),
                             self.dt(w.get("resetAt"))
                         ),
@@ -1155,7 +1157,6 @@ pub struct AcctLine {
     pub reset_title: String,
     pub resets: String,
     pub credits: Option<(String, String)>,
-    pub no_credits: String,
 }
 
 pub struct ProviderCard {
@@ -1288,10 +1289,9 @@ impl<'a> Ctx<'a> {
                     email: text(a.get("email")),
                     next: up.is_some_and(|u| u.get("id") == a.get("id")),
                     used: w.and_then(|w| fmt::number(w.get("used"))),
-                    reset_title: format!("Weekly reset {}", w.map_or_else(String::new, |w| self.dt(w.get("resetAt")))),
+                    reset_title: w.map_or_else(String::new, |w| format!("{} reset {}", period(w), self.dt(w.get("resetAt")))),
                     resets: w.map_or_else(String::new, |w| self.reset_when(w.get("resetAt"))),
                     credits: (count != 0.0 && !count.is_nan()).then(|| (cat(a.get("creditCount")), format!("{t}{}", if count == 1.0 { "" } else { "s" }))),
-                    no_credits: format!("no {t}s"),
                 }
             })
             .collect();
@@ -1384,14 +1384,16 @@ impl<'a> Ctx<'a> {
             for a in self.accounts(&p).into_iter().filter(|a| !truthy(a.get("disabled"))) {
                 let mut marks = Vec::new();
                 if let Some(w) = weekly(a).filter(|w| ok_time(w.get("resetAt"))) {
+                    // Each later reset one window length on: a week, or 30 days for a 720-hour window.
+                    let every = Some(n(w.get("durationSeconds")) * 1000.0).filter(|d| *d >= H).unwrap_or(7.0 * D);
                     let mut r = ts(w.get("resetAt"));
                     let mut k = 0;
                     while r <= end && k < 4 {
                         if r >= start {
-                            let title = format!("{}{}", if k > 0 { "Following weekly reset " } else { "Weekly reset " }, fmt::dt_ms(self.z, r));
-                            marks.push((if k > 0 { Mark::ResetNext } else { Mark::Reset }, x(r), title));
+                            let title = if k > 0 { format!("Following {} reset ", period_word(w)) } else { format!("{} reset ", period(w)) };
+                            marks.push((if k > 0 { Mark::ResetNext } else { Mark::Reset }, x(r), title + &fmt::dt_ms(self.z, r)));
                         }
-                        r += 7.0 * D;
+                        r += every;
                         k += 1;
                     }
                 }
@@ -1470,15 +1472,33 @@ pub struct Col {
 pub enum Cell {
     Who { tone: Tone, status: &'static str, name: String, email: String, next: bool, notes: Vec<(Tone, String)>, reauth: Option<Act> },
     Plan { name: String, weight: Option<String>, sub: Option<String>, tip: String },
-    Meter { used: f64, tick: Option<f64>, sub: Option<String> },
-    Text { text: String, title: Option<String>, sub: Option<String>, tone: Option<Tone>, dim: bool, mono: bool },
-    Credits { pips: usize, count: String, title: String, next: Option<(String, String, bool)> },
+    /// A quiet word in place of a value: "read failed".
+    Dim(&'static str),
+    /// Every quota window the account reports, one labelled meter each; `empty` when none is.
+    Usage { lines: Vec<UsageLine>, empty: Option<&'static str> },
+    /// When the account's main window renews (`text`, `sub` names the window and its time),
+    /// then the banked resets it holds.
+    Reset { text: String, sub: Option<String>, dim: bool, banked: Vec<Banked> },
 }
 
-impl Cell {
-    fn dim(text: impl Into<String>) -> Cell {
-        Cell::Text { text: text.into(), title: None, sub: None, tone: None, dim: true, mono: false }
-    }
+/// One quota window in an account's usage cell: "Weekly", "30-day", "5-hour", "Fable cap".
+pub struct UsageLine {
+    pub label: String,
+    pub title: String,
+    pub used: f64,
+    pub tick: Option<f64>,
+    /// Pace for the main window, or when a shorter window or model cap resets.
+    pub hint: Option<String>,
+    pub warn: bool,
+}
+
+/// Banked resets an account holds: `pips` diamonds (none for model-only), what they are, and
+/// when the next one expires (soon when under 8 days).
+pub struct Banked {
+    pub pips: usize,
+    pub text: String,
+    pub title: String,
+    pub expiry: Option<(String, String, bool)>,
 }
 
 pub struct KV {
@@ -1529,12 +1549,20 @@ fn elapsed_pct(w: &Value, now: f64) -> Option<f64> {
     (d != 0.0 && !d.is_nan() && ok_time(w.get("resetAt"))).then(|| (100.0 - (ts(w.get("resetAt")) - now) / (d * 1000.0) * 100.0).clamp(0.0, 100.0))
 }
 
-fn find_window<'b>(a: &'b Value, k: &str) -> Option<&'b Value> {
-    windows(a).iter().find(|x| window_key(x) == k)
+/// A window's length as people say it: "Weekly", "5-hour", and "30-day" for a 720-hour window.
+fn period(w: &Value) -> String {
+    let label = text(w.get("label"));
+    let secs = n(w.get("durationSeconds"));
+    if label != "Weekly" && secs >= 2.0 * 86400.0 && secs % 86400.0 == 0.0 {
+        format!("{}-day", js::number_to_string(secs / 86400.0))
+    } else {
+        label
+    }
 }
 
-fn window_key(w: &Value) -> String {
-    format!("{}|{}", text(w.get("scope")), cat(w.get("label")))
+/// `period(w)` in a sentence: "weekly", "30-day".
+fn period_word(w: &Value) -> String {
+    period(w).to_lowercase()
 }
 
 impl<'a> Ctx<'a> {
@@ -1636,54 +1664,49 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// `wmeter(w, opts)`
-    fn wmeter(&self, w: Option<&Value>, tick: bool, sub: Option<String>) -> Cell {
-        match w.filter(|w| !js::nullish(w.get("used"))) {
-            None => Cell::dim("not reported"),
-            Some(w) => Cell::Meter { used: n(w.get("used")), tick: if tick { elapsed_pct(w, self.now) } else { None }, sub: sub.filter(|s| !s.is_empty()) },
-        }
-    }
-
-    /// `creditCell(a)`
-    fn credit_cell(&self, a: &Value) -> Cell {
+    /// The banked resets an account holds, all-model ones first; none when unknown (the open
+    /// row's details say so) or when it holds none.
+    fn banked(&self, a: &Value) -> Vec<Banked> {
         if !truthy(a.get("creditsKnown")) {
-            return Cell::Text { text: "unknown".into(), title: Some(text(a.get("creditNote"))), sub: None, tone: None, dim: true, mono: false };
-        }
-        let count = n(a.get("creditCount"));
-        let model = model_only(a);
-        if count == 0.0 || count.is_nan() {
-            return match model {
-                Some((m, label)) => Cell::Text { text: format!("{} model-only", cat(Some(&m))), title: Some(label), sub: None, tone: None, dim: false, mono: false },
-                None => Cell::dim("none"),
-            };
+            return Vec::new();
         }
         let t = self.term(&text(a.get("provider")));
-        let days = if truthy(a.get("nextCreditExpiry")) { (ts(a.get("nextCreditExpiry")) - self.now) / D } else { f64::INFINITY };
-        let all: Vec<String> = arr(a.get("creditExpiries")).iter().map(|e| self.dt(Some(e))).collect();
-        let title = format!(
-            "{}{}{}",
-            plural(count, &format!("banked {t}")),
-            if all.is_empty() { String::new() } else { format!(": expires {}", all.join(", ")) },
-            model.map_or(String::new(), |(m, _)| format!("; plus {} model-only", cat(Some(&m))))
-        );
-        let next = truthy(a.get("nextCreditExpiry")).then(|| {
-            let expiry = match self.in_t(a.get("nextCreditExpiry")).as_str() {
-                "" => "expiry time unknown".into(), "due" => "expiry due".into(), left => format!("next expires in {left}"),
-            };
-            (expiry, self.dt(a.get("nextCreditExpiry")), days < 8.0)
-        });
-        Cell::Credits { pips: count.clamp(0.0, 6.0) as usize, count: cat(a.get("creditCount")), title, next }
+        let mut out = Vec::new();
+        let count = n(a.get("creditCount"));
+        if count > 0.0 {
+            let days = if truthy(a.get("nextCreditExpiry")) { (ts(a.get("nextCreditExpiry")) - self.now) / D } else { f64::INFINITY };
+            let all: Vec<String> = arr(a.get("creditExpiries")).iter().map(|e| self.dt(Some(e))).collect();
+            let expiry = truthy(a.get("nextCreditExpiry")).then(|| {
+                let when = match self.in_t(a.get("nextCreditExpiry")).as_str() {
+                    "" => "expiry time unknown".into(),
+                    "due" => "expiry due".into(),
+                    left => format!("{} in {left}", if count > 1.0 { "next expires" } else { "expires" }),
+                };
+                (when, self.dt(a.get("nextCreditExpiry")), days < 8.0)
+            });
+            out.push(Banked {
+                pips: count.clamp(0.0, 6.0) as usize,
+                text: plural(count, &format!("banked {t}")),
+                title: format!("{}{}", plural(count, &format!("banked {t}")), if all.is_empty() { String::new() } else { format!(": expires {}", all.join(", ")) }),
+                expiry,
+            });
+        }
+        if let Some((m, label)) = model_only(a) {
+            out.push(Banked { pips: 0, text: format!("{} model-only {t}", cat(Some(&m))), title: label, expiry: None });
+        }
+        out
     }
 
-    /// `paceCell(a)`
-    fn pace_cell(&self, a: &Value) -> Cell {
-        let Some(w) = weekly(a) else { return Cell::dim("") };
+    /// How the main window's use compares with the time elapsed in it.
+    fn window_pace(&self, a: &Value, w: &Value) -> Option<(String, bool)> {
         if self.not_started(a, w) {
-            return Cell::Text { text: "not started".into(), title: Some("Codex starts the weekly window on first use".into()), sub: None, tone: None, dim: true, mono: false };
+            return Some(("not started".into(), false));
         }
-        let Some(e) = elapsed_pct(w, self.now) else { return Cell::dim("") };
         let used = n(w.get("used"));
-        let diff = js::round(used - e);
+        if used >= 100.0 {
+            return None;
+        }
+        let diff = js::round(used - elapsed_pct(w, self.now)?);
         let text = if diff.abs() < 5.0 {
             "on pace".to_string()
         } else if diff > 0.0 {
@@ -1691,14 +1714,69 @@ impl<'a> Ctx<'a> {
         } else {
             format!("{} pts under", js::number_to_string(-diff))
         };
-        Cell::Text {
-            text,
-            title: Some(format!("{}% used, {}% of the week elapsed", js::round(used), js::round(e))),
-            sub: None,
-            tone: (diff >= 15.0).then_some(Tone::Warn),
-            dim: false,
-            mono: false,
-        }
+        Some((text, diff >= 15.0))
+    }
+
+    /// Every window the account reports: the main one first (with its pace), then shorter
+    /// all-model windows, then model caps, each with when it resets unless that is the main
+    /// window's reset.
+    fn usage_cell(&self, p: &str, a: &Value) -> Cell {
+        let main = weekly(a);
+        let is_main = |w: &Value| main.is_some_and(|m| std::ptr::eq(m, w));
+        let mut list: Vec<&Value> = windows(a).iter().filter(|w| !js::nullish(w.get("used"))).collect();
+        let rank = |w: &Value| if is_main(w) { 0 } else if truthy(w.get("common")) { 1 } else { 2 };
+        list.sort_by(|x, y| rank(x).cmp(&rank(y)).then(n(y.get("durationSeconds")).total_cmp(&n(x.get("durationSeconds")))));
+        let lines = list
+            .into_iter()
+            .map(|w| {
+                let used = n(w.get("used"));
+                let resets = if ok_time(w.get("resetAt")) { format!(", resets {}", self.dt(w.get("resetAt"))) } else { String::new() };
+                let pct = format!("{}% used{resets}", js::round(used));
+                if is_main(w) {
+                    let elapsed = elapsed_pct(w, self.now);
+                    let pace = self.window_pace(a, w);
+                    let label = period(w);
+                    let scope = text(w.get("scope"));
+                    UsageLine {
+                        title: format!(
+                            "{scope} · {label}: {pct}{}. Tick: share of the window elapsed.",
+                            elapsed.map_or_else(String::new, |e| format!("; {}% of the window elapsed", js::round(e)))
+                        ),
+                        label,
+                        used,
+                        tick: elapsed,
+                        warn: pace.as_ref().is_some_and(|p| p.1),
+                        hint: pace.map(|p| p.0),
+                    }
+                } else if truthy(w.get("common")) {
+                    let label = period(w);
+                    UsageLine {
+                        title: format!("{} · {label} rolling window: {pct}", text(w.get("scope"))),
+                        label,
+                        used,
+                        tick: None,
+                        hint: ok_time(w.get("resetAt")).then(|| self.reset_when(w.get("resetAt"))),
+                        warn: false,
+                    }
+                } else {
+                    let (name, detail) = self.model_limit(p, w);
+                    let with_main = main.is_some_and(|m| (ts(w.get("resetAt")) - ts(m.get("resetAt"))).abs() < H);
+                    UsageLine {
+                        label: name.split(" (").next().unwrap_or(&name).to_string(),
+                        title: format!(
+                            "{name}: {pct}{}. {detail} At the limit those requests spill to the next account.",
+                            if with_main { " (with the main window)" } else { "" }
+                        ),
+                        used,
+                        tick: None,
+                        hint: (!with_main && ok_time(w.get("resetAt"))).then(|| self.reset_when(w.get("resetAt"))),
+                        warn: false,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        let empty = lines.is_empty().then_some(if truthy(a.get("usageUpdatedAt")) { "No windows reported" } else { "Usage not read yet" });
+        Cell::Usage { lines, empty }
     }
 
     /// `planCell(a)`
@@ -1706,7 +1784,7 @@ impl<'a> Ctx<'a> {
         let pr = self.price_of(a);
         let name = plan_name(a);
         if name.is_empty() && pr.is_none() {
-            return Cell::dim(if truthy(a.get("planError")) { "read failed" } else { "not read yet" });
+            return Cell::Dim(if truthy(a.get("planError")) { "read failed" } else { "not read yet" });
         }
         let plan = a.get("plan");
         let mut subs = Vec::new();
@@ -1736,19 +1814,19 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// When the main window renews, which window that is, and the banked resets held.
     fn reset_cell(&self, a: &Value) -> Cell {
+        let banked = self.banked(a);
         match weekly(a).filter(|w| ok_time(w.get("resetAt"))) {
-            None => Cell::dim("not reported"),
+            None => Cell::Reset { text: "Not reported".into(), sub: None, dim: true, banked },
             Some(w) if ts(w.get("resetAt")) <= self.now => {
-                Cell::Text { text: "Past estimate".into(), title: None, sub: Some("latest usage applies".into()), tone: None, dim: true, mono: false }
+                Cell::Reset { text: "Past estimate".into(), sub: Some(format!("{} · latest usage applies", period(w))), dim: true, banked }
             }
-            Some(w) => Cell::Text {
+            Some(w) => Cell::Reset {
                 text: self.in_t(w.get("resetAt")),
-                title: None,
-                sub: Some(format!("{} {}", self.day(w.get("resetAt")), self.clock(w.get("resetAt")))),
-                tone: None,
+                sub: Some(format!("{} · {} {}", period(w), self.day(w.get("resetAt")), self.clock(w.get("resetAt")))),
                 dim: false,
-                mono: true,
+                banked,
             },
         }
     }
@@ -1941,7 +2019,7 @@ impl<'a> Ctx<'a> {
     /// `columnsFor(p, list)`: columns from what the provider reports, and how each fills a cell.
     #[allow(clippy::type_complexity)]
     fn columns(&self, p: &str, list: &[&Value]) -> (Vec<Col>, Vec<Box<dyn Fn(&Value, Option<&Value>) -> Cell + '_>>) {
-        let mut cols = vec![Col { head: "Account".into(), w: 24, tip: None, sm: false }];
+        let mut cols = vec![Col { head: "Account".into(), w: 23, tip: None, sm: false }];
         let mut cells: Vec<Box<dyn Fn(&Value, Option<&Value>) -> Cell + '_>> = vec![Box::new(move |a: &Value, up: Option<&Value>| {
             let (tone, status) = self.status_of(a);
             let who = js::coalesce([a.get("email"), a.get("id")]).filter(|v| truthy(Some(v))).map_or_else(String::new, |v| text(Some(v)));
@@ -1958,80 +2036,25 @@ impl<'a> Ctx<'a> {
             }
         })];
         if list.iter().any(|a| !plan_name(a).is_empty() || self.price_of(a).is_some()) {
-            cols.push(Col { head: "Plan".into(), w: 13, tip: None, sm: false });
+            cols.push(Col { head: "Plan".into(), w: 16, tip: None, sm: false });
             cells.push(Box::new(move |a: &Value, _| self.plan_cell(a)));
         }
-        let mut seen: Vec<(String, &Value)> = Vec::new();
-        for a in list {
-            for w in windows(a) {
-                if !js::nullish(w.get("used")) {
-                    let k = window_key(w);
-                    match seen.iter_mut().find(|(key, _)| *key == k) {
-                        Some(slot) => slot.1 = w,
-                        None => seen.push((k, w)),
-                    }
-                }
-            }
-        }
-        let mut wins: Vec<&Value> = seen.into_iter().map(|(_, w)| w).collect();
-        js::sort_by(&mut wins, |x, y| {
-            let (cx, cy) = (truthy(x.get("common")), truthy(y.get("common")));
-            if cx == cy {
-                n(x.get("durationSeconds")) - n(y.get("durationSeconds"))
-            } else if cx {
-                -1.0
-            } else {
-                1.0
-            }
+        let reset_tip = format!("When the account's main all-models window renews, and the banked {}s it holds", self.term(p));
+        let p = p.to_string();
+        cols.push(Col {
+            head: "Usage".into(),
+            w: 37,
+            tip: Some("Each quota window the account reports. Bar: share used. Tick: share of the main window elapsed.".into()),
+            sm: false,
         });
-        let count = wins.len();
-        for w in wins {
-            let k = window_key(w);
-            let common = truthy(w.get("common"));
-            let is_weekly = common && s_eq(w.get("label"), "Weekly");
-            if !common {
-                let (name, detail) = self.model_limit(p, w);
-                cols.push(Col { head: name, w: 14, tip: Some(format!("{detail} At the limit those requests spill to the next account.")), sm: true });
-                cells.push(Box::new(move |a: &Value, _| {
-                    let m = find_window(a, &k);
-                    let wk = weekly(a);
-                    let sub = match (m, wk) {
-                        (Some(m), Some(wk)) if (ts(m.get("resetAt")) - ts(wk.get("resetAt"))).abs() < H => "resets with weekly".to_string(),
-                        (Some(m), _) => self.reset_when(m.get("resetAt")),
-                        _ => String::new(),
-                    };
-                    self.wmeter(m, false, Some(sub))
-                }));
-            } else if is_weekly {
-                cols.push(Col {
-                    head: if count > 1 { "Weekly, all models".into() } else { "Weekly".into() },
-                    w: if count > 1 { 16 } else { 20 },
-                    tip: Some("Bar: share used. Tick: share of the week elapsed.".into()),
-                    sm: false,
-                });
-                cells.push(Box::new(move |a: &Value, _| {
-                    self.wmeter(find_window(a, &k), true, None)
-                }));
-            } else {
-                let label = text(w.get("label"));
-                cols.push(Col { head: label.clone(), w: 13, tip: Some(format!("{label} rolling window")), sm: true });
-                cells.push(Box::new(move |a: &Value, _| {
-                    let m = find_window(a, &k);
-                    let sub = m.map(|m| self.reset_when(m.get("resetAt")));
-                    self.wmeter(m, false, sub)
-                }));
-            }
-        }
-        if count == 1 {
-            cols.push(Col { head: "Pace".into(), w: 11, tip: Some("Weekly usage against time elapsed in the window".into()), sm: true });
-            cells.push(Box::new(move |a: &Value, _| self.pace_cell(a)));
-        }
-        cols.push(Col { head: "Weekly reset".into(), w: 12, tip: None, sm: false });
+        cells.push(Box::new(move |a: &Value, _| self.usage_cell(&p, a)));
+        cols.push(Col {
+            head: "Next reset".into(),
+            w: 24,
+            tip: Some(reset_tip),
+            sm: false,
+        });
         cells.push(Box::new(move |a: &Value, _| self.reset_cell(a)));
-        if list.iter().any(|a| truthy(a.get("creditsKnown"))) {
-            cols.push(Col { head: format!("Banked {}s", self.term(p)), w: 14, tip: None, sm: false });
-            cells.push(Box::new(move |a: &Value, _| self.credit_cell(a)));
-        }
         (cols, cells)
     }
 }
@@ -2450,7 +2473,7 @@ impl<'a> Ctx<'a> {
                 }
                 settings.push(set(
                     "What it does",
-                    if t == "refill" { "Clears usage but keeps the account's weekly reset date." } else { "Restarts the account's weekly window from now." }.into(),
+                    if t == "refill" { "Clears usage but keeps the account's reset date." } else { "Restarts the account's quota window from now." }.into(),
                 ));
                 settings.push(set(
                     "Fires when",
