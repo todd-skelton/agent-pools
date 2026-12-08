@@ -174,11 +174,44 @@ impl Install {
 /// tailnet-dashboard-proxy.mjs serves today. Agent Pools' own files are not changed for the port.
 pub const PORT_SETTINGS: &str = "pool-rs/pool-rs.json";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelJobs {
+    Off,
+    PublishOnly,
+    Maintenance,
+}
+
+impl ModelJobs {
+    fn from_settings(models: Option<&Value>, maintenance_flag: bool) -> Self {
+        match models {
+            _ if maintenance_flag => Self::Maintenance,
+            Some(Value::Bool(true)) => Self::Maintenance,
+            Some(Value::String(mode)) if mode == "publish-only" => Self::PublishOnly,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn registry_publication_does_not_enable_maintenance() {
+    use serde_json::json;
+
+    assert_eq!(ModelJobs::from_settings(None, false), ModelJobs::Off);
+    assert_eq!(ModelJobs::from_settings(Some(&json!(false)), false), ModelJobs::Off);
+    assert_eq!(ModelJobs::from_settings(Some(&json!("true")), false), ModelJobs::Off);
+    assert_eq!(ModelJobs::from_settings(Some(&json!("publish-only")), false), ModelJobs::PublishOnly);
+    assert_eq!(ModelJobs::from_settings(Some(&json!(true)), false), ModelJobs::Maintenance);
+    assert_eq!(ModelJobs::from_settings(None, true), ModelJobs::Maintenance);
+}
+
 impl Install {
-    /// Whether this service runs the model refresh: `--models` on its command line, or
-    /// `pool-rs/pool-rs.json`'s `models: true` (so the cutover is a settings change and a restart).
-    pub fn models(&self) -> bool {
-        std::env::args().any(|a| a == "--models") || read_json(&self.root.join(PORT_SETTINGS)).is_ok_and(|d| d.get("models") == Some(&Value::Bool(true)))
+    fn model_jobs(&self) -> ModelJobs {
+        if self.rehearsal {
+            return ModelJobs::Off;
+        }
+        let settings = read_json(&self.root.join(PORT_SETTINGS)).ok();
+        ModelJobs::from_settings(settings.as_ref().and_then(|d| d.get("models")), std::env::args().any(|a| a == "--models"))
     }
 
     /// The tailnet view from `pool-rs/pool-rs.json`, when it names one.
@@ -211,6 +244,8 @@ pub fn open_from_args(command: &str) -> std::io::Result<Install> {
 
 /// `model-refresh <root> --live [--no-probe] [--recheck]`: one run of model-refresh.mjs by hand
 /// (the pool's status from the running service's `/api/status`, as it read it), its lines printed.
+/// `model-refresh <root> --live --registry-only`: publish the registry from current local evidence
+/// without probes or benchmark requests.
 /// `model-refresh <root> --live --probe <provider> <id> <effort>`: one probe with the real tool, its
 /// verdict printed and not recorded.
 /// `fetch-benchmarks <root> --live --out <dir>`: both benchmark snapshots taken now with the
@@ -222,6 +257,9 @@ pub async fn models_once(install: Install, command: &str) -> std::io::Result<()>
     let has = |f: &str| args.iter().any(|a| a == f);
     let log = |l: &str| println!("{l}");
     let fail = |e: String| std::io::Error::other(e);
+    if has("--registry-only") && (command != "model-refresh" || has("--probe") || has("--recheck")) {
+        return Err(fail("--registry-only is a standalone model-refresh mode".into()));
+    }
     if command == "fetch-benchmarks" {
         let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).ok_or_else(|| fail("usage: pools-shadow fetch-benchmarks <root> --live --out <dir>".into()))?;
         let out = PathBuf::from(out);
@@ -246,6 +284,10 @@ pub async fn models_once(install: Install, command: &str) -> std::io::Result<()>
     }
     .await;
     let prober = admission::Native::new(install.root.clone());
+    if has("--registry-only") {
+        models::publish_registry(&install.root, &prober, || status, &log).await.map_err(fail)?;
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--probe") {
         use crate::writer::models::Prober;
         let [provider, id, effort] = [1, 2, 3].map(|k| args.get(i + k).cloned().unwrap_or_default());

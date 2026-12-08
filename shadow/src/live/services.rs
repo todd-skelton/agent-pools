@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use super::{Install, tls};
+use super::{Install, ModelJobs, tls};
 use crate::writer;
 
 /// `127.0.0.1:<port>`, and `[::1]:<port>` when the system has IPv6 loopback, so `localhost`
@@ -34,7 +34,8 @@ fn in_use(port: u16, e: std::io::Error) -> std::io::Error {
 /// from `state/certs` when the pair is there), and the proxy child. With `--models` (or
 /// `pool-rs.json`'s `models: true`) also model-refresh.mjs's two scheduled tasks: the refresh
 /// hourly at :15 (admission probes with the real tools, the benchmark snapshots) and the recheck
-/// every five minutes ([`writer::models::run`]). A rehearsal never probes: its proxy is the stand-in.
+/// every five minutes ([`writer::models::run`]). With `models: "publish-only"` only the source
+/// registry publisher runs. A rehearsal never runs either live job.
 pub async fn serve_service(install: Install) -> std::io::Result<()> {
     super::normal_priority();
     let root = install.root.clone();
@@ -67,32 +68,42 @@ pub async fn serve_service(install: Install) -> std::io::Result<()> {
     tokio::spawn(supervisor.start());
     // Back off an account's usage reads after a 429 (Agent Pools re-read it every cycle).
     let options = pool_core::refresh::Options { read_plans: true, usage_backoff: Some(Default::default()), ..Default::default() };
-    let models = install.models() && !install.rehearsal;
+    let models = install.model_jobs();
     // Optional host-side Claude routing lives in the service, not a Node/helper process.
     // Remote workstations use the same binary's standalone client command instead.
     let claude_profile = claude_profile(&install.root, &install.settings());
     let claude_log = install.clone();
-    let s = shadow.clone();
+    let (status, changed) = (shadow.clone(), shadow.clone());
+    let status = move || {
+        let now = crate::watch::now_ms();
+        status.built(now).map(|b| (*b.status(now)).clone())
+    };
+    let changed = move || changed.changed_inputs();
     let app = crate::app::app_copy(shadow, copy, writer::Delays::default(), options);
-    let app = if models {
-        println!("models: refresh hourly at :15, recheck every {} s", writer::models::RECHECK_EVERY.as_secs());
-        app.task("model-refresh", move |signal| {
-            let (status, changed) = (s.clone(), s);
-            writer::models::run(
-                root,
-                Arc::new(super::admission::Native::new(install.root.clone())),
-                Some(Arc::new(writer::benchmarks::Fetcher::default())),
-                move || {
-                    let now = crate::watch::now_ms();
-                    status.built(now).map(|b| (*b.status(now)).clone())
-                },
-                move || changed.changed_inputs(),
-                (writer::models::until_minute(15), writer::models::EVERY, writer::models::RECHECK_EVERY),
-                signal,
-            )
-        })
-    } else {
-        app
+    let app = match models {
+        ModelJobs::Off => app,
+        ModelJobs::PublishOnly => {
+            println!("models: publish registry on startup and every {} s; no probes or benchmark fetches", writer::models::RECHECK_EVERY.as_secs());
+            app.task("model-registry-publisher", move |signal| {
+                let prober = super::admission::Native::new(root.clone());
+                writer::models::run_publisher(root, prober, status, changed, signal)
+            })
+        }
+        ModelJobs::Maintenance => {
+            println!("models: refresh hourly at :15, recheck every {} s", writer::models::RECHECK_EVERY.as_secs());
+            app.task("model-refresh", move |signal| {
+                let prober = Arc::new(super::admission::Native::new(root.clone()));
+                writer::models::run(
+                    root,
+                    prober,
+                    Some(Arc::new(writer::benchmarks::Fetcher::default())),
+                    status,
+                    changed,
+                    (writer::models::until_minute(15), writer::models::EVERY, writer::models::RECHECK_EVERY),
+                    signal,
+                )
+            })
+        }
     };
     let app = if let Some(profile) = claude_profile {
         app.task("claude-code", move |signal| async move {
