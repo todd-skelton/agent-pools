@@ -926,6 +926,14 @@ llvm-mingw (`<install>\build`).
    by 40 ms no longer expires the entry it checks.
    7.2.158-pool.40 adds the short-lived, model-specific refill routing preference described
    under Reset and refill guidance. The proxy applies it only to eligible Claude accounts.
+   7.2.158-pool.54 (2026-12-07) treats Claude Code started by the Claude desktop app
+   (`claude-cli/<version> (external, claude-desktop, ...)`) as native Claude Code, like `cli`,
+   `sdk-cli` and `claude-vscode`; every other native signal is still required. Upstream counted
+   it as a foreign client and cloaked it, replacing its system prompt. For a side query whose
+   only message is a growing transcript, such as the auto-mode permission classifier, that put
+   the fixed monitor rules after the transcript, so no prefix repeated: measured on 2026-12-07,
+   one desktop session's classifier calls since 2026-12-04 numbered 23,029, wrote 1.93B cache
+   tokens (84k each) and read none, against 49M written by its main loop.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
