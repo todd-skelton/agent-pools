@@ -44,11 +44,26 @@ fn only_an_account_on_a_window_that_is_not_weekly_carries_a_window_check() {
         "quotaWindows": [{ "id": "codex:primary_window", "common": true, "used": 0, "durationSeconds": seconds }],
     });
     let accounts = [account("codex-week", 604_800.0), account("codex-month", 2_592_000.0)];
+    // The account used its weekly window, then moved to a 30-day one and used 5% of that.
+    let hour = 3_600_000.0;
+    let sample = |hours_ago: f64, used: i32, seconds: f64| json!({
+        "at": pool_core::js::iso(NOW - hours_ago * hour), "provider": "codex", "accountId": "codex-month",
+        "window": "codex:primary_window", "used": used, "common": true, "durationSeconds": seconds,
+        "resetAt": NOW + 3.0 * 86_400_000.0 + if seconds > 604_800.0 { 27.0 * 86_400_000.0 } else { 0.0 },
+        "weeklyPlanWeight": { "plan": "pro", "weight": 20, "source": "tier-estimate" },
+    });
+    // Use and spend count from the first whole fit bucket (at most 48 hours) after the switch.
+    let samples = [
+        sample(72.0, 30, 604_800.0),
+        sample(71.0, 40, 604_800.0),
+        sample(60.0, 0, 2_592_000.0),
+        sample(3.0, 5, 2_592_000.0),
+    ];
     let (config, _) = value::value_config(None);
     let report = value::build_usage_reports(
         [],
         &ReportInput {
-            samples: &[],
+            samples: &samples,
             accounts: &accounts,
             prices: &Value::Null,
             config: &config,
@@ -63,5 +78,8 @@ fn only_an_account_on_a_window_that_is_not_weekly_carries_a_window_check() {
     assert!(row("codex-week").get("windowCheck").is_none());
     let check = row("codex-month")["windowCheck"].clone();
     assert_eq!(check["durationSeconds"], 2_592_000.0, "{check}");
-    assert!(check["ratio"].is_null(), "no traffic, nothing to check yet: {check}");
+    assert_eq!(check["since"], pool_core::js::iso(NOW - 60.0 * hour), "{check}");
+    // Only the 30-day window's 5% (of 20 x 30/7 units) counts, not the weekly 10% before it.
+    assert_eq!(check["measuredUnits"], 4.2857, "{check}");
+    assert!(check["ratio"].is_null(), "no spend to compare yet: {check}");
 }

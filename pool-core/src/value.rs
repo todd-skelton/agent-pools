@@ -2160,20 +2160,43 @@ pub fn build_usage_reports(
             );
             // A main window that is not weekly is sized on the assumption that it holds its plan
             // weight per week of its length. Quota used against what the spend predicts tests
-            // that: a ratio near 1 bears it out.
+            // that: a ratio near 1 bears it out. Only use and spend since the account's first
+            // reading of a window this long count; its earlier windows say nothing about this one.
             let main_seconds = js::values(js::get(Some(a), "quotaWindows"))
                 .into_iter()
                 .find(|w| crate::quota::is_main_window(w))
                 .and_then(|w| js::finite(js::get(Some(w), "durationSeconds")));
             if let Some(seconds) = main_seconds.filter(|s| *s != crate::quota::WEEK_SECONDS) {
-                let ratio = match predicted {
-                    Some(p) if enough && p > 0.0 && used_units.is_finite() && used_units > 0.0 => round(used_units / p, 2),
+                let since = sample_streams
+                    .get(&id)
+                    .and_then(|s| s.iter().find(|r| r.seconds == seconds))
+                    .map(|r| r.at);
+                // Whole buckets after the first such reading, for use and spend alike.
+                let from = since.map(|t| (t / bucket_ms).ceil() * bucket_ms);
+                let measured = from.and_then(|from| {
+                    usage.into_iter().flat_map(|u| &u.increments)
+                        .filter(|i| i.at >= from && i.seconds == seconds)
+                        .try_fold(0.0, |s, i| Some(s + window_units(weight_at(&id, &provider, i.at)?, i.percent, i.seconds)))
+                });
+                let spent = from.and_then(|from| {
+                    cells.values()
+                        .filter(|c| c.acct == id && c.provider == provider && c.bucket * bucket_ms >= from)
+                        .try_fold(0.0, |s, c| {
+                            if c.has_unpriced {
+                                return None;
+                            }
+                            c.usd.entries().into_iter().try_fold(s, |s, (m, usd)| Some(s + rate_for(&provider, m)? * usd))
+                        })
+                });
+                let ratio = match (measured, spent) {
+                    (Some(m), Some(p)) if m > 0.0 && p > 0.0 => round(m / p, 2),
                     _ => Value::Null,
                 };
                 row.insert("windowCheck".into(), json!({
                     "durationSeconds": js::number_value(seconds),
-                    "measuredUnits": if used_units.is_finite() { round(used_units, 4) } else { Value::Null },
-                    "predictedUnits": round_opt(predicted.filter(|_| enough), 4),
+                    "since": since.map(js::iso),
+                    "measuredUnits": round_opt(measured, 4),
+                    "predictedUnits": round_opt(spent, 4),
                     "ratio": ratio,
                 }));
             }

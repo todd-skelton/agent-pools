@@ -160,7 +160,7 @@ fn quota_left_on_the_table_never_reports_an_unmeasured_amount_as_none() {
     partial["waste"]["measured"][1]["unmeasuredWindows"] = serde_json::json!(2);
     partial["waste"]["measured"][0]["ends"][0]["durationSeconds"] = serde_json::json!(2_592_000);
     // An account on a 30-day window says how its quota use compares with its spend.
-    partial["accounts"][0]["windowCheck"] = serde_json::json!({ "durationSeconds": 2_592_000, "ratio": 1.04 });
+    partial["accounts"][0]["windowCheck"] = serde_json::json!({ "durationSeconds": 2_592_000, "ratio": 1.04, "since": "2026-12-08T02:08:00.000Z" });
     partial["accounts"][1]["windowCheck"] = serde_json::json!({ "durationSeconds": 2_592_000, "ratio": null });
     let page = render(partial);
     assert!(page.contains(">30-day window: 1.04x the quota its spend predicts<"), "{page}");
