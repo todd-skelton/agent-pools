@@ -556,7 +556,7 @@ impl Refresh {
                 .filter(|&i| str_at(&accounts[i], "provider") == Some(p.id) && !js::truthy(at(&accounts[i], "disabled")))
                 .collect();
             let routing: Vec<Account> = idx.iter().map(|&i| Account::from_value(&accounts[i])).collect();
-            let order: Vec<usize> = rank_new_sessions(&routing, boosts[p.id].as_ref())
+            let order: Vec<usize> = rank_new_sessions(&routing, boosts[p.id].as_ref(), now)
                 .into_iter()
                 .map(|r| idx[routing.iter().position(|x| std::ptr::eq(x, r)).expect("ranked from this slice")])
                 .collect();

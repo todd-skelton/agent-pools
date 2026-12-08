@@ -197,6 +197,13 @@ This is a routing preference based on the latest reading, not a per-request spen
 limit. No percentage is assumed for other families. The supervisor and proxy both
 need this routing change; older proxies continue to use ordinary priorities.
 
+A Codex window does not start its clock until first use: until then it reads 0% used and
+its reset floats a full window ahead of each reading. An available Codex account whose main
+window (weekly or 30-day) reads that way ranks first for new sessions, ahead of reset
+dispatch and the drain order, so idle accounts start their windows instead of waiting for
+their turn. The first reading after use fixes the reset, and the account returns to its
+ordinary place; a reading still rounding to 0% lets go within ten minutes.
+
 For Codex, `resetDispatch` separates what to do now from the shortage forecast. When a
 known reset is projected to lapse and the recommended schedule avoids a lapse on that
 holder by draining it now, prefer eligible queued work on the earliest-expiring ready
