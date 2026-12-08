@@ -342,7 +342,7 @@ async fn pages_render() {
     // The live dashboard's four tabs.
     for (path, texts) in [
         ("/", &["Needs attention", "account-weeks left this cycle", "Next 14 days", "Healthy"][..]),
-        ("/accounts", &["Weekly reset", "Routing order: soonest weekly reset first", " accounts</span>"][..]),
+        ("/accounts", &["Next reset", "Routing order: soonest reset first", " accounts</span>"][..]),
         ("/accounts?filter=credits", &["aria-current=\"page\">Has credits</a>"][..]),
         ("/usage", &["Requests", "By model", "Quota left on the table"][..]),
         ("/policy", &["How sessions are routed", "Which credit goes first", "id=\"config\""][..]),
@@ -1261,4 +1261,54 @@ async fn a_copy_records_declared_work_and_answers_advice() {
 
     assert_eq!(send_json(router(&t), "POST", "/api/work", Some("http://localhost"), declaration).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(router(&t), "/api/work").await.0, StatusCode::OK);
+}
+#[tokio::test]
+async fn account_usage_lists_each_reported_window_and_names_the_next_reset() {
+    let t = snapshot("account-usage-column", false);
+    let path = t.dir.join("state/pool-state.json");
+    let mut pool: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // The snapshot moved to now: its reads fresh, its windows and credits as far ahead.
+    let shift = crate::watch::now_ms() - js::date_parse_value(pool.get("checkedAt"));
+    let later = |v: &Value| match v.as_str() {
+        Some(_) => serde_json::json!(js::iso(js::date_parse_value(Some(v)) + shift)),
+        None => v.clone(),
+    };
+    pool["checkedAt"] = later(&pool["checkedAt"]);
+    for a in pool["accounts"].as_array_mut().unwrap() {
+        for k in ["usageUpdatedAt", "creditsUpdatedAt", "routingCheckedAt"] {
+            a[k] = later(&a[k]);
+        }
+        for w in a["quotaWindows"].as_array_mut().unwrap() {
+            if let Some(r) = w["resetAt"].as_f64() {
+                w["resetAt"] = serde_json::json!(r + shift);
+            }
+        }
+        for c in a["credits"].as_array_mut().into_iter().flatten() {
+            c["expires_at"] = serde_json::json!(js::iso(js::date_parse_value(c.get("expires_at")) + shift));
+        }
+    }
+    let claude = pool["accounts"].as_array_mut().unwrap().iter_mut().find(|a| a["provider"] == "claude").unwrap();
+    claude["modelCreditCount"] = serde_json::json!(1);
+    let codex = pool["accounts"].as_array_mut().unwrap().iter_mut().find(|a| a["provider"] == "codex").unwrap();
+    let w = &mut codex["quotaWindows"][0];
+    w["label"] = serde_json::json!("720-hour");
+    w["durationSeconds"] = serde_json::json!(2_592_000);
+    std::fs::write(path, pool.to_string()).unwrap();
+    let (status, page) = get(router(&t), "/accounts").await;
+    assert_eq!(status, StatusCode::OK);
+    for head in ["Weekly reset", "Weekly, all models", "Banked refills", "Banked resets", ">Pace<", ">720-hour<"] {
+        assert!(!page.contains(head), "no {head} column");
+    }
+    assert!(!page.contains("not reported") && !page.contains(">none<"), "every cell says something");
+    for text in [">Usage<", ">Next reset<", ">Fable cap<", ">5-hour<", ">30-day<", "30-day · ", "Weekly · ", "2 banked resets", "1 model-only refill", "expires in "] {
+        assert!(page.contains(text), "{text}");
+    }
+    // The overview and its timeline name the window too, and say nothing where there is none.
+    let (status, overview) = get(router(&t), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(overview.contains("title=\"30-day reset ") && overview.contains("title=\"Weekly reset "), "the window's reset by name");
+    assert!(!overview.contains(">no refills<") && !overview.contains(">no resets<"), "no empty credit notes");
+    assert!(overview.contains("Following weekly reset") && !overview.contains("Following 30-day reset"), "a 30-day window repeats monthly, not weekly");
+    let (_, policy) = get(router(&t), "/policy").await;
+    assert!(policy.contains("natural reset is furthest away") && !policy.contains("weekly window resets soonest"));
 }

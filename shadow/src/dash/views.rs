@@ -67,7 +67,7 @@ fn sev(t: Tone) -> &'static str {
 }
 
 const READ_ONLY: &str = "Done on the live dashboard (port 8318): the shadow only reads";
-const NEXT_TIP: &str = "New sessions route here: the available account whose weekly window resets soonest";
+const NEXT_TIP: &str = "New sessions route here: soonest reset among available accounts";
 
 /// A page title: the live service's as given, a shadow's or a copy's marked "(shadow)".
 pub fn titled(title: &str, service: bool) -> String {
@@ -333,7 +333,7 @@ pub fn ProviderPanel<'a>(c: &'a ProviderCard) -> impl Render {
                     <span class={Push}><Chip tone={c.state.0} dot={true} size={ChipSize::Md} title={Some(&c.state_title)}>{c.state.1}</Chip></span>
                 </div>
                 <div class={Big}><b>{&c.remaining}</b><span class={Quiet}>"of "{&c.total}" account-weeks left this cycle"</span></div>
-                <div class={Supply} title="Remaining weekly quota per account">
+                <div class={Supply} title="Quota left in each account's main window">
                     for s in &c.supply {
                         <span class={Slice} style={FLEX.set(s.weight)} title={&s.title}><i class={(Left, fill)} style={WIDTH.pct(s.left)}></i></span>
                     }
@@ -355,12 +355,7 @@ pub fn ProviderPanel<'a>(c: &'a ProviderCard) -> impl Render {
                                 Some(u) => <Meter used={u} tone={super::model::level(u)} tick={None} />,
                             }
                             <div class={When} title={&a.reset_title}>{&a.resets}</div>
-                            <div class={Credit}>
-                                match &a.credits {
-                                    Some((n, t)) => {<b>{n}</b>" "{t}}
-                                    None => <span class={Dim}>{&a.no_credits}</span>,
-                                }
-                            </div>
+                            <div class={Credit}>if let Some((n, t)) = &a.credits { <b>{n}</b>" "{t} }</div>
                         </div>
                     }
                 </div>
@@ -392,7 +387,7 @@ pub fn TimelinePanel<'a>(t: &'a Timeline) -> impl Render {
                 <h2 id={TlAnchorId}>"Next 14 days"</h2>
                 <CardAction>
                     <div class={Legend}>
-                        <span><i class={(Key, Reset)}></i>"Weekly reset"</span>
+                        <span><i class={(Key, Reset)}></i>"Next reset"</span>
                         <span><i class={(Key, Reset, Proj)}></i>"Following reset"</span>
                         <span><i class={(Key, Credit)}></i>"Credit expires"</span>
                         <span><i class={(Key, Used)}></i>"Credit used (projected)"</span>
@@ -458,7 +453,7 @@ fn AcctCell<'a>(c: &'a Cell, filter: Filter, open: bool, id: &'a str) -> impl Re
                 <div class={Who}>
                     <StatusDot tone={*t} title={status} />
                     <a class={Nm} href={toggle.at(AcctId(id))} title={email} aria-expanded={if open { "true" } else { "false" }}>{name}</a>
-                    if *next { <span class={Tag} title="New sessions route here: soonest weekly reset among available accounts"><Badge variant={BadgeVariant::Success}>"next"</Badge></span> }
+                    if *next { <span class={Tag} title="New sessions route here: soonest reset among available accounts"><Badge variant={BadgeVariant::Success}>"next"</Badge></span> }
                     if *t != Tone::Ok { <Chip tone={*t} dot={true} size={ChipSize::Md} title={None}>{*status}</Chip> }
                 </div>
                 for (t, n) in notes {
@@ -470,17 +465,28 @@ fn AcctCell<'a>(c: &'a Cell, filter: Filter, open: bool, id: &'a str) -> impl Re
                 <span title={tip}>{name}if let Some(w) = weight { " "<span class={Dim}>{w}</span> }</span>
                 if let Some(s) = sub { <div class={Sub}>{s}</div> }
             }
-            Cell::Meter { used, tick, sub } => {
-                <Meter used={*used} tone={super::model::level(*used)} tick={*tick} />
-                if let Some(s) = sub { <div class={Sub}>{s}</div> }
+            Cell::Dim(text) => { <span class={Dim}>{*text}</span> }
+            Cell::Usage { lines, empty } => {
+                if let Some(e) = empty { <span class={Dim}>{*e}</span> }
+                <div class={Usage}>
+                    for l in lines {
+                        <div class={Uline} title={&l.title}>
+                            <span class={Ulabel}>{&l.label}</span>
+                            <Meter used={l.used} tone={super::model::level(l.used)} tick={l.tick} />
+                            <span class={(Uhint, l.warn.then_some(Warn))}>if let Some(h) = &l.hint { {h} }</span>
+                        </div>
+                    }
+                </div>
             }
-            Cell::Text { text, title, sub, tone: t, dim, mono } => {
-                <span class={(dim.then_some(Dim), mono.then_some(Mono), (*t == Some(Tone::Warn)).then_some(Warn))} title={title.as_deref()}>{text}</span>
+            Cell::Reset { text, sub, dim, banked } => {
+                <span class={(Mono, dim.then_some(Dim))}>{text}</span>
                 if let Some(s) = sub { <div class={Sub}>{s}</div> }
-            }
-            Cell::Credits { pips, count, title, next } => {
-                <div class={Pips} title={title}>for _ in 0..*pips { <i></i> }<b>{count}</b></div>
-                if let Some((text, title, soon)) = next { <div class={(Sub, soon.then_some(Soon))} title={title}>{text}</div> }
+                for b in banked {
+                    <div class={Banked} title={&b.title}>
+                        <span class={Pips}>for _ in 0..b.pips { <i></i> }</span>{&b.text}
+                    </div>
+                    if let Some((text, title, soon)) = &b.expiry { <div class={(Sub, soon.then_some(Soon))} title={title}>{text}</div> }
+                }
             }
         }
     }
@@ -541,7 +547,7 @@ pub fn AccountsTab<'a>(v: &'a AccountsView) -> impl Render {
                         <p>{&t.summary}</p>
                         <Chip tone={t.state.0} dot={true} size={ChipSize::Md} title={None}>{t.state.1}</Chip>
                         <CardAction>
-                            <span class={(Order, HideSm)}>"Routing order: soonest weekly reset first"</span>
+                            <span class={(Order, HideSm)}>"Routing order: soonest reset first"</span>
                             <Action a={&t.connect} sm={true} />
                         </CardAction>
                     </CardHeader>
@@ -712,7 +718,7 @@ pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
                 <Card>
                     <CardHeader><h2>"How sessions are routed"</h2></CardHeader>
                     <CardContent><ol class={Rules}>
-                        <li><b>"New sessions go to the available account whose weekly window resets soonest"</b>", until it is drained. That account is marked "<Badge variant={BadgeVariant::Success}>"next"</Badge>"."</li>
+                        <li><b>"New sessions go to the available account whose main quota window (weekly, or 30-day on such a plan) resets soonest"</b>", until it is drained. That account is marked "<Badge variant={BadgeVariant::Success}>"next"</Badge>"."</li>
                         <li><b>"Short windows and model caps spill over."</b>" The proxy enforces 5-hour limits and model caps such as Fable (a cap inside the all-models quota, not extra quota) and moves that request to the next account."</li>
                         <li><b>"Sessions are sticky."</b>" Active sessions stay on their account; sessions idle for over an hour rebind."</li>
                         <li><b>"The client picks the provider."</b>" The pool routes among accounts of the provider a request names and never moves requests across providers. The capacity forecast publishes a balance signal (now: "{&p.balance}") on "<code>"/api/capacity"</code>" for lane dispatchers; nothing in the pool enforces it."</li>
@@ -746,7 +752,7 @@ pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
                 <CardHeader><h2>"Which credit goes first"</h2></CardHeader>
                 <CardContent><ol class={Rules}>
                     <li><b>"Credits expiring within 24 hours"</b>" are used first."</li>
-                    <li>"Otherwise the account whose "<b>"natural weekly reset is furthest away"</b>"."</li>
+                    <li>"Otherwise the account whose "<b>"natural reset is furthest away"</b>"."</li>
                     <li>"A refused credit "<b>"waits"</b>" while other accounts stay eligible."</li>
                 </ol></CardContent>
             </Card>
