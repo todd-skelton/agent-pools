@@ -68,7 +68,8 @@ const epochMs = (v) => {
 // The quota the provider reported with this response, as used percentages
 // (0-100) and reset times (ms). Claude's unified 7d window is the weekly
 // all-models limit (limit:1 in usage reads) and 5h the short limiter; Codex's
-// primary window is weekly when its length is 10080 minutes.
+// primary window is weekly when its length is 10080 minutes, and a longer main
+// window (a 30-day plan) is `main` with its length in seconds.
 export function quotaFromHeaders(provider, headers) {
   if (provider === "claude") {
     const weekly = num(header(headers, "anthropic-ratelimit-unified-7d-utilization"));
@@ -87,6 +88,7 @@ export function quotaFromHeaders(provider, headers) {
       const reading = { used, resetAt: epochMs(header(headers, prefix + "-reset-at")) };
       if (minutes === 10080) out.weekly = reading;
       else if (minutes < 10080) out.short = reading;
+      else out.main = { ...reading, seconds: minutes * 60 };
     }
     return Object.keys(out).length ? out : null;
   }
