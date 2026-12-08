@@ -1300,6 +1300,38 @@ of Claude-only settings. It does not alter the installed pool or real Claude con
 catalog fetch/redirect refusal, preview, idempotent model provisioning and ownership-aware
 disable against temporary profiles and a fake loopback catalog, with no real pool credential.
 
+#### The desktop Code picker
+
+The signed-in desktop app takes its Code model list from claude.ai, not from Claude Code
+settings, so the picker entries above do not appear there. The splitter can run an optional
+second loopback listener that adds them. It is off unless `splitter.json` has
+`"desktopPicker": {"port": 8327}` (optionally `"surfaces"`, default `["code", "ccd"]`), and
+the desktop app uses it only when started with `--proxy-pac-url=http://127.0.0.1:<port>/proxy.pac`.
+
+```powershell
+.\remote-client\Set-ClaudeDesktopPicker.ps1 -Exe <pools-rs.exe> -Enable   # then restart the splitter
+.\remote-client\Set-ClaudeDesktopPicker.ps1 -Launch                       # after quitting Claude Desktop
+```
+
+The PAC script sends only claude.ai to the listener; everything else connects directly. The
+listener accepts CONNECT for claude.ai:443 only and terminates TLS with a leaf from its own CA in
+`desktop-picker-certs`, name-constrained to claude.ai, so trusting it vouches for no other host.
+`-Enable` trusts that CA for the current user. Requests and responses pass through unchanged,
+with the browser's own cookies, except that JSON carrying `model_selector_config` gains one row
+per current OpenAI model in the client's `model-catalog.json` on the Code surfaces. Each row is
+a copy of a current Claude row with the raw model ID (`gpt-example`), a display name, and
+Claude's effort options narrowed to the model's admitted efforts, so the desktop's own Effort
+control chooses the effort. Events in `splitter-events.jsonl` (`desktop-picker-*`) record the
+rewrite and claude.ai's answer to saving a selection, never cookies or bodies.
+
+Limits: claude.ai refuses to save a pool model as the remembered selection, so new sessions
+start on the account default. The phone's picker does not list the rows, though a session
+started on one keeps its model under Remote Control. Cloud sessions never reach the splitter.
+The rewrite depends on claude.ai's internal response shape; when that changes the rows
+disappear and Claude models keep working. If the listener is down, the desktop connects
+directly and sets the proxy aside for about five minutes. Restart the splitter after the catalog
+changes. `-Disable` removes the setting, the CA's trust and its files.
+
 ### Managed Claude projects
 
 On Windows, the native Claude client can also own persistent Remote Control servers.

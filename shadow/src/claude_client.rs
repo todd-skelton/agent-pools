@@ -2,6 +2,7 @@
 //! directory on a pool host or a remote workstation, not the pool host's shared auth/state.
 //! The PowerShell installer is provisioning only; no PowerShell or Node runs in service.
 mod certificates;
+pub mod desktop_picker;
 mod private;
 pub mod projects;
 pub mod models;
@@ -57,6 +58,10 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         config(profile)?;
         proxy_key(profile, true)?;
         certificates::ensure(profile)?;
+        let c = config(profile)?;
+        if desktop_picker::settings(&c, c["port"].as_u64().unwrap() as u16).map_err(std::io::Error::other)?.is_some() {
+            desktop_picker::ensure(profile)?;
+        }
         println!("Initialized native Agent Pools Claude client; no system proxy or trust store changed.");
         return Ok(());
     }
@@ -82,10 +87,43 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         cfg.model_catalog = Some(catalog);
     }
     let log_profile = profile.to_path_buf();
-    cfg.observe = Arc::new(move |event| log(&log_profile, event));
+    let observe: claude_split::Observe = Arc::new(move |event| log(&log_profile, event));
+    cfg.observe = observe.clone();
+    // The desktop picker listener is optional: anything wrong with it is logged and the splitter
+    // runs without it.
+    let picker = match desktop_picker::settings(&c, port) {
+        Ok(Some(settings)) => match desktop_picker::prepare(profile, &settings, cfg.model_catalog.as_ref(), observe).await {
+            Ok(picker) => {
+                log(profile, json!({"route":"desktop-picker-start","port":settings.port,"surfaces":settings.surfaces}));
+                Some(picker)
+            }
+            Err(error) => {
+                log(profile, json!({"route":"desktop-picker-unavailable","error":error}));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            log(profile, json!({"route":"desktop-picker-unavailable","error":error}));
+            None
+        }
+    };
+    let picker_tls = picker.as_ref().map(|(_, _, h)| h.clone());
     let (app, handle) = claude_split::app(cfg).map_err(std::io::Error::other)?;
     let project_profile = profile.to_path_buf();
     let app = app.task("claude-projects", move |signal| async move { projects::supervise(project_profile, async { signal.aborted().await; }).await });
+    let app = match picker {
+        Some((listener, picker, _)) => {
+            let picker_profile = profile.to_path_buf();
+            app.task("desktop-picker", move |signal| async move {
+                tokio::select! {
+                    r = desktop_picker::serve(listener, picker) => log(&picker_profile, json!({"route":"desktop-picker-stopped","error":r.err()})),
+                    _ = signal.aborted() => {}
+                }
+            })
+        }
+        None => app,
+    };
     let _shutdown = Shutdown(handle.clone());
     let state_path = profile.join("probe-proxy.json");
     private::write(&state_path, json!({"schema":"claude-splitter/v1","runtime":"pools-rs","port":port,"pid":std::process::id(),"instanceId":handle.instance_id(),"proxyKey":key,"poolOrigin":c["poolOrigin"]}).to_string().as_bytes())?;
@@ -96,6 +134,12 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             match certificates::ensure(profile) {
                 Ok((tls, exp)) => handle.replace_tls(tls, exp),
                 Err(_) => log(profile, json!({"route":"certificate-renewal","error":"RENEWAL_FAILED"})),
+            }
+            if let Some(picker) = &picker_tls {
+                match desktop_picker::ensure(profile) {
+                    Ok(tls) => picker.replace_tls(tls),
+                    Err(_) => log(profile, json!({"route":"desktop-picker-certificate-renewal","error":"RENEWAL_FAILED"})),
+                }
             }
         }
     };

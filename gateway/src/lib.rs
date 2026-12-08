@@ -52,6 +52,7 @@ use sha2::{Digest, Sha256};
 pub mod backend;
 pub mod inference;
 pub mod claude_split;
+pub mod desktop_picker;
 pub mod model_catalog;
 
 // The sign-in page's stylesheet, compiled into the program.
