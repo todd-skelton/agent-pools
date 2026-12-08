@@ -261,6 +261,44 @@ fn spare_subtracts_pending_work_and_fits_by_measured_cost() {
     assert_eq!(lane["fitsInSpare"], 0);
 }
 
+fn assert_work_cost_excludes_unproven_span(case: &str, first: Value, last: Value) {
+    let start = "2026-12-04T08:00:00Z";
+    let end = "2026-12-04T09:00:00Z";
+    let mut log = Vec::new();
+    for (id, root) in [("done", "parent"), ("pending", "unseen")] {
+        let at = if id == "done" { t(start) } else { now() - 60_000.0 };
+        declare(&mut log, json!({ "id": id, "rootSid": root, "project": "example-project",
+            "kind": "render", "provider": "claude" }), at).unwrap();
+    }
+    declare(&mut log, json!({ "id": "done", "ended": true }), t(end)).unwrap();
+    let mut child = session("child", "parent", "claude", json!(4.0), start, end);
+    child["firstAt"] = first;
+    child["lastAt"] = last;
+    let mut u = usage();
+    u["sessions"] = json!([session("parent", "parent", "claude", json!(0.5), start, end), child]);
+    let doc = work::build_advice(Some(&forecast()), Some(&u), &work::declarations(&log), now());
+    let claude = &doc["providers"]["claude"];
+    assert_eq!(claude["costs"], json!([]), "{case}");
+    assert_eq!(claude["rootOutsideRunSamplesExcluded"], 1);
+    assert_eq!(claude["advice"]["pendingUnestimated"], 1);
+    assert_eq!(claude["advice"]["conservativeSpareUnitsPerHour"], Value::Null);
+    assert_eq!(claude["advice"]["observedUnitsPerHour"], 0.2);
+    assert_eq!(claude["attribution"]["byProject"]["example-project"], 4.5);
+}
+
+#[test]
+fn work_cost_rejects_usage_outside_the_declaration_even_within_fifteen_minutes() {
+    assert_work_cost_excludes_unproven_span("before start", json!("2026-12-04T07:59:59Z"), json!("2026-12-04T08:30:00Z"));
+    assert_work_cost_excludes_unproven_span("after end", json!("2026-12-04T08:30:00Z"), json!("2026-12-04T09:00:01Z"));
+}
+
+#[test]
+fn work_cost_rejects_invalid_child_bounds_even_with_a_valid_parent() {
+    assert_work_cost_excludes_unproven_span("missing start", Value::Null, json!("2026-12-04T08:30:00Z"));
+    assert_work_cost_excludes_unproven_span("invalid end", json!("2026-12-04T08:30:00Z"), json!("invalid"));
+    assert_work_cost_excludes_unproven_span("reversed bounds", json!("2026-12-04T08:30:01Z"), json!("2026-12-04T08:30:00Z"));
+}
+
 /// Unseen running work with no measured cost of its own is counted in the conservative spare
 /// at the costliest measured kind with its model and effort, else the costliest on the provider.
 /// A root several declarations share gives no cost sample, and a root that is the other
