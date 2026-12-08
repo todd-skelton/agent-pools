@@ -155,6 +155,12 @@ fn quota_left_on_the_table_never_reports_an_unmeasured_amount_as_none() {
     };
     let mut value = read("outputs/value/deployed.json");
     assert!(render(value.clone()).contains(">0.67 acct-weeks expired unused<"));
+    // Windows that ended before plan weights were recorded are counted apart.
+    let mut partial = value.clone();
+    partial["waste"]["measured"][1]["unmeasuredWindows"] = serde_json::json!(2);
+    let page = render(partial);
+    assert!(page.contains(">0.67 acct-weeks expired unused; 2 windows not measured<"), "{page}");
+    assert!(page.contains("2 windows not measured: ended before the plan&#39;s weight was recorded") || page.contains("2 windows not measured: ended before the plan's weight was recorded"));
     value["waste"]["measured"][0]["unusedUnits"] = Value::Null;
     assert!(render(value.clone()).contains(">0.45 acct-weeks expired unused; 1 account not measured<"));
     for w in value["waste"]["measured"].as_array_mut().unwrap() {
