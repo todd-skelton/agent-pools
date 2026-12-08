@@ -2376,7 +2376,8 @@ impl<'a> Ctx<'a> {
                             Some(r) => format!("{length}: {}x the quota its spend predicts", num(r, 2)),
                             None => format!("{length}: size not yet checked"),
                         };
-                        (note, format!("Sized as {} weekly allowances, as its plan weight is per week. Quota used against what its spend predicts tests that: near 1x bears it out; far from 1x means the window holds a different amount.", num(days / 7.0, 2)))
+                        let since = if truthy(c.get("since")) { format!(" Counted since {}.", self.day(c.get("since"))) } else { String::new() };
+                        (note, format!("Sized as {} weekly allowances, as its plan weight is per week. Quota used against what its spend predicts tests that: near 1x bears it out; far from 1x means the window holds a different amount.{since}", num(days / 7.0, 2)))
                     }),
                 }
             })

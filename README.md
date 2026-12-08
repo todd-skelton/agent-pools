@@ -124,8 +124,9 @@ detection of credits redeemed outside the pool, which treats a window that chang
 between two reads as a plan change. A window longer than a week is labelled in days
 (`30-day`). The 30/7 sizing is an assumption about the provider, so each account on a main
 window that is not weekly carries `windowCheck` in the value report: the quota it used against
-what its spend predicts (`ratio`, null until there is traffic to compare). Near 1 bears the
-sizing out; the Usage page shows it under the account.
+what its spend predicts (`ratio`, null until there is traffic to compare), counting only use and
+spend `since` its first reading of a window that long. Near 1 bears the sizing out; the Usage
+page shows it under the account.
 Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
 5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
 The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)
