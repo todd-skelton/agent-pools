@@ -466,27 +466,23 @@ fn AcctCell<'a>(c: &'a Cell, filter: Filter, open: bool, id: &'a str) -> impl Re
                 if let Some(s) = sub { <div class={Sub}>{s}</div> }
             }
             Cell::Dim(text) => { <span class={Dim}>{*text}</span> }
-            Cell::Usage { lines, empty } => {
+            Cell::Usage { lines, empty, banked } => {
                 if let Some(e) = empty { <span class={Dim}>{*e}</span> }
                 <div class={Usage}>
                     for l in lines {
                         <div class={Uline} title={&l.title}>
                             <span class={Ulabel}>{&l.label}</span>
                             <Meter used={l.used} tone={super::model::level(l.used)} tick={l.tick} />
-                            <span class={(Uhint, l.warn.then_some(Warn))}>if let Some(h) = &l.hint { {h} }</span>
+                            <span class={Ureset}><span class={(Mono, l.when.is_none().then_some(Dim))}>{&l.reset}</span>if let Some(w) = &l.when { <span class={Uwhen}>" · "{w}</span> }</span>
+                        </div>
+                    }
+                    for b in banked {
+                        <div class={Banked} title={&b.title}>
+                            <span class={Pips}>for _ in 0..b.pips { <i></i> }</span>{&b.text}
+                            if let Some((text, title, soon)) = &b.expiry { <span class={(Uwhen, soon.then_some(Soon))} title={title}>" · "{text}</span> }
                         </div>
                     }
                 </div>
-            }
-            Cell::Reset { text, sub, dim, banked } => {
-                <span class={(Mono, dim.then_some(Dim))}>{text}</span>
-                if let Some(s) = sub { <div class={Sub}>{s}</div> }
-                for b in banked {
-                    <div class={Banked} title={&b.title}>
-                        <span class={Pips}>for _ in 0..b.pips { <i></i> }</span>{&b.text}
-                    </div>
-                    if let Some((text, title, soon)) = &b.expiry { <div class={(Sub, soon.then_some(Soon))} title={title}>{text}</div> }
-                }
             }
         }
     }

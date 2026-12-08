@@ -23,13 +23,15 @@
 .soon { color: var(--warning); }
 .dim { color: var(--subtle-foreground); }
 .mono { font-variant-numeric: tabular-nums; }
-/* One labelled meter per quota window; the label, bar and hint columns line up across rows. */
+/* One labelled meter per quota window with its reset; the label, bar and reset line up across
+   rows, and banked resets follow. */
 .usage { display: grid; gap: 7px; }
-.uline { display: grid; grid-template-columns: 5rem minmax(48px, 1fr) 7.25rem; align-items: center; gap: 10px; }
+.uline { display: grid; grid-template-columns: 5rem minmax(64px, 1fr) 12rem; align-items: center; gap: 12px; }
 .ulabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted-foreground); }
-.uhint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--subtle-foreground); }
-.uhint.warn { color: var(--warning); }
-.banked { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
+.ureset { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.uwhen { font-size: 11px; color: var(--subtle-foreground); }
+.uwhen.soon { color: var(--warning); }
+.banked { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 12px; }
 .pips { display: inline-flex; align-items: center; gap: 4px; }
 .pips:empty { display: none; }
 .pips > i { width: 7px; height: 7px; margin-right: 1px; transform: rotate(45deg); border-radius: 1px; background: var(--warning); }
@@ -53,6 +55,9 @@
   /* Above the block rule for the table's rows. */
   .accounts-tab .row { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: row dense; gap: 12px 16px; padding: 14px 16px; }
   .row > td:has(.usage) { grid-column: 1 / -1; }
+  /* The countdown alone beside each bar; the date is in the line's title. */
+  .uline { grid-template-columns: 4.5rem minmax(48px, 1fr) 4.75rem; gap: 10px; }
+  .uline .uwhen { display: none; }
   .row > td { padding: 0; white-space: normal; overflow: visible; }
   .row > td.hide-sm { display: block; }
   .row > td:first-child { grid-column: 1 / -1; font-weight: 600; }

@@ -1474,22 +1474,21 @@ pub enum Cell {
     Plan { name: String, weight: Option<String>, sub: Option<String>, tip: String },
     /// A quiet word in place of a value: "read failed".
     Dim(&'static str),
-    /// Every quota window the account reports, one labelled meter each; `empty` when none is.
-    Usage { lines: Vec<UsageLine>, empty: Option<&'static str> },
-    /// When the account's main window renews (`text`, `sub` names the window and its time),
-    /// then the banked resets it holds.
-    Reset { text: String, sub: Option<String>, dim: bool, banked: Vec<Banked> },
+    /// Every quota window the account reports, one labelled meter each with its reset, then the
+    /// banked resets that clear that usage; `empty` when no window is reported.
+    Usage { lines: Vec<UsageLine>, empty: Option<&'static str>, banked: Vec<Banked> },
 }
 
-/// One quota window in an account's usage cell: "Weekly", "30-day", "5-hour", "Fable cap".
+/// One quota window in an account's usage cell: "Weekly", "30-day", "5-hour", "Fable cap", and
+/// when it resets: `reset` ("4d 16h", "due", "not started") and `when` ("Sun, Dec 13 1:59 AM", or a
+/// time of day within a day).
 pub struct UsageLine {
     pub label: String,
     pub title: String,
     pub used: f64,
     pub tick: Option<f64>,
-    /// Pace for the main window, or when a shorter window or model cap resets.
-    pub hint: Option<String>,
-    pub warn: bool,
+    pub reset: String,
+    pub when: Option<String>,
 }
 
 /// Banked resets an account holds: `pips` diamonds (none for model-only), what they are, and
@@ -1730,53 +1729,43 @@ impl<'a> Ctx<'a> {
             .into_iter()
             .map(|w| {
                 let used = n(w.get("used"));
-                let resets = if ok_time(w.get("resetAt")) { format!(", resets {}", self.dt(w.get("resetAt"))) } else { String::new() };
+                let at = w.get("resetAt");
+                let resets = if ok_time(at) { format!(", resets {}", self.dt(at)) } else { String::new() };
                 let pct = format!("{}% used{resets}", js::round(used));
-                if is_main(w) {
+                let not_started = if is_main(w) { self.not_started(a, w) } else { !ok_time(at) && used == 0.0 };
+                let (reset, when) = if not_started {
+                    ("not started".to_string(), None)
+                } else if !ok_time(at) {
+                    ("time unknown".to_string(), None)
+                } else if ts(at) <= self.now {
+                    ("due".to_string(), Some("latest usage applies".to_string()))
+                } else {
+                    (self.in_t(at), Some(if ts(at) - self.now < D { self.clock(at) } else { format!("{} {}", self.day(at), self.clock(at)) }))
+                };
+                let (label, title, tick) = if is_main(w) {
                     let elapsed = elapsed_pct(w, self.now);
-                    let pace = self.window_pace(a, w);
+                    let pace = self.window_pace(a, w).filter(|_| !not_started).map_or_else(String::new, |p| format!(" ({})", p.0));
                     let label = period(w);
-                    let scope = text(w.get("scope"));
-                    UsageLine {
-                        title: format!(
-                            "{scope} · {label}: {pct}{}. Tick: share of the window elapsed.",
-                            elapsed.map_or_else(String::new, |e| format!("; {}% of the window elapsed", js::round(e)))
-                        ),
-                        label,
-                        used,
-                        tick: elapsed,
-                        warn: pace.as_ref().is_some_and(|p| p.1),
-                        hint: pace.map(|p| p.0),
-                    }
+                    let title = format!(
+                        "{} · {label}: {pct}{}. Tick: share of the window elapsed.",
+                        text(w.get("scope")),
+                        elapsed.map_or_else(String::new, |e| format!("; {}% of the window elapsed{pace}", js::round(e)))
+                    );
+                    (label, title, elapsed)
                 } else if truthy(w.get("common")) {
                     let label = period(w);
-                    UsageLine {
-                        title: format!("{} · {label} rolling window: {pct}", text(w.get("scope"))),
-                        label,
-                        used,
-                        tick: None,
-                        hint: ok_time(w.get("resetAt")).then(|| self.reset_when(w.get("resetAt"))),
-                        warn: false,
-                    }
+                    let title = format!("{} · {label} rolling window: {pct}", text(w.get("scope")));
+                    (label, title, None)
                 } else {
                     let (name, detail) = self.model_limit(p, w);
-                    let with_main = main.is_some_and(|m| (ts(w.get("resetAt")) - ts(m.get("resetAt"))).abs() < H);
-                    UsageLine {
-                        label: name.split(" (").next().unwrap_or(&name).to_string(),
-                        title: format!(
-                            "{name}: {pct}{}. {detail} At the limit those requests spill to the next account.",
-                            if with_main { " (with the main window)" } else { "" }
-                        ),
-                        used,
-                        tick: None,
-                        hint: (!with_main && ok_time(w.get("resetAt"))).then(|| self.reset_when(w.get("resetAt"))),
-                        warn: false,
-                    }
-                }
+                    let title = format!("{name}: {pct}. {detail} At the limit those requests spill to the next account.");
+                    (name.split(" (").next().unwrap_or(&name).to_string(), title, None)
+                };
+                UsageLine { label, title, used, tick, reset, when }
             })
             .collect::<Vec<_>>();
         let empty = lines.is_empty().then_some(if truthy(a.get("usageUpdatedAt")) { "No windows reported" } else { "Usage not read yet" });
-        Cell::Usage { lines, empty }
+        Cell::Usage { lines, empty, banked: self.banked(a) }
     }
 
     /// `planCell(a)`
@@ -1815,22 +1804,6 @@ impl<'a> Ctx<'a> {
     }
 
     /// When the main window renews, which window that is, and the banked resets held.
-    fn reset_cell(&self, a: &Value) -> Cell {
-        let banked = self.banked(a);
-        match weekly(a).filter(|w| ok_time(w.get("resetAt"))) {
-            None => Cell::Reset { text: "Not reported".into(), sub: None, dim: true, banked },
-            Some(w) if ts(w.get("resetAt")) <= self.now => {
-                Cell::Reset { text: "Past estimate".into(), sub: Some(format!("{} · latest usage applies", period(w))), dim: true, banked }
-            }
-            Some(w) => Cell::Reset {
-                text: self.in_t(w.get("resetAt")),
-                sub: Some(format!("{} · {} {}", period(w), self.day(w.get("resetAt")), self.clock(w.get("resetAt")))),
-                dim: false,
-                banked,
-            },
-        }
-    }
-
     /// `detailHtml(a)`
     fn detail(&self, a: &Value) -> Detail {
         let models: Vec<(String, bool)> =
@@ -2019,7 +1992,7 @@ impl<'a> Ctx<'a> {
     /// `columnsFor(p, list)`: columns from what the provider reports, and how each fills a cell.
     #[allow(clippy::type_complexity)]
     fn columns(&self, p: &str, list: &[&Value]) -> (Vec<Col>, Vec<Box<dyn Fn(&Value, Option<&Value>) -> Cell + '_>>) {
-        let mut cols = vec![Col { head: "Account".into(), w: 23, tip: None, sm: false }];
+        let mut cols = vec![Col { head: "Account".into(), w: 27, tip: None, sm: false }];
         let mut cells: Vec<Box<dyn Fn(&Value, Option<&Value>) -> Cell + '_>> = vec![Box::new(move |a: &Value, up: Option<&Value>| {
             let (tone, status) = self.status_of(a);
             let who = js::coalesce([a.get("email"), a.get("id")]).filter(|v| truthy(Some(v))).map_or_else(String::new, |v| text(Some(v)));
@@ -2039,22 +2012,13 @@ impl<'a> Ctx<'a> {
             cols.push(Col { head: "Plan".into(), w: 16, tip: None, sm: false });
             cells.push(Box::new(move |a: &Value, _| self.plan_cell(a)));
         }
-        let reset_tip = format!("When the account's main all-models window renews, and the banked {}s it holds", self.term(p));
+        let tip = format!(
+            "Each quota window the account reports and when it resets, then the banked {}s it holds. Bar: share used. Tick: share of the main window elapsed.",
+            self.term(p)
+        );
         let p = p.to_string();
-        cols.push(Col {
-            head: "Usage".into(),
-            w: 37,
-            tip: Some("Each quota window the account reports. Bar: share used. Tick: share of the main window elapsed.".into()),
-            sm: false,
-        });
+        cols.push(Col { head: "Usage & resets".into(), w: 57, tip: Some(tip), sm: false });
         cells.push(Box::new(move |a: &Value, _| self.usage_cell(&p, a)));
-        cols.push(Col {
-            head: "Next reset".into(),
-            w: 24,
-            tip: Some(reset_tip),
-            sm: false,
-        });
-        cells.push(Box::new(move |a: &Value, _| self.reset_cell(a)));
         (cols, cells)
     }
 }
