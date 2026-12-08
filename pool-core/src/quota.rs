@@ -95,6 +95,9 @@ fn period(seconds: Option<&Value>, fallback: Value) -> Value {
         "Weekly".into()
     } else if s == 86_400.0 {
         "Daily".into()
+    } else if s > WEEK_SECONDS && s % 86_400.0 == 0.0 {
+        // A main window longer than a week is named in days: "30-day", not "720-hour".
+        format!("{}-day", js::number_to_string(s / 86_400.0)).into()
     } else if s >= 3600.0 && s % 3600.0 == 0.0 {
         format!("{}-hour", js::number_to_string(s / 3600.0)).into()
     } else if s > 0.0 && s % 60.0 == 0.0 {

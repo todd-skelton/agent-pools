@@ -2158,6 +2158,25 @@ pub fn build_usage_reports(
                     _ => Value::Null,
                 },
             );
+            // A main window that is not weekly is sized on the assumption that it holds its plan
+            // weight per week of its length. Quota used against what the spend predicts tests
+            // that: a ratio near 1 bears it out.
+            let main_seconds = js::values(js::get(Some(a), "quotaWindows"))
+                .into_iter()
+                .find(|w| crate::quota::is_main_window(w))
+                .and_then(|w| js::finite(js::get(Some(w), "durationSeconds")));
+            if let Some(seconds) = main_seconds.filter(|s| *s != crate::quota::WEEK_SECONDS) {
+                let ratio = match predicted {
+                    Some(p) if enough && p > 0.0 && used_units.is_finite() && used_units > 0.0 => round(used_units / p, 2),
+                    _ => Value::Null,
+                };
+                row.insert("windowCheck".into(), json!({
+                    "durationSeconds": js::number_value(seconds),
+                    "measuredUnits": if used_units.is_finite() { round(used_units, 4) } else { Value::Null },
+                    "predictedUnits": round_opt(predicted.filter(|_| enough), 4),
+                    "ratio": ratio,
+                }));
+            }
             row.insert(
                 "planUsdPerMonth".into(),
                 monthly.map_or(Value::Null, js::number_value),

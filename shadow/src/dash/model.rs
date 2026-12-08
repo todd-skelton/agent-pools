@@ -2110,6 +2110,8 @@ pub struct AccountValue {
     pub plan: String,
     pub plan_title: String,
     pub multiple: String,
+    /// For a main window that is not weekly: how its quota use compares with its spend.
+    pub window_note: Option<(String, String)>,
 }
 
 pub struct Ends {
@@ -2367,6 +2369,15 @@ impl<'a> Ctx<'a> {
                     plan_title: pr.as_ref().map_or_else(String::new, |p| source_text(&p.source)),
                     plan: pr.as_ref().map_or_else(|| "unknown".to_string(), |p| usd(p.usd, 0)),
                     multiple: if js::nullish(a.get("valueMultiple")) { "—".into() } else { format!("{}x", num_v(a.get("valueMultiple"), 1)) },
+                    window_note: a.get("windowCheck").filter(|c| c.is_object()).map(|c| {
+                        let days = n(c.get("durationSeconds")) / 86_400.0;
+                        let length = format!("{}-day window", js::number_to_string(js::round(days)));
+                        let note = match js::finite(c.get("ratio")) {
+                            Some(r) => format!("{length}: {}x the quota its spend predicts", num(r, 2)),
+                            None => format!("{length}: size not yet checked"),
+                        };
+                        (note, format!("Sized as {} weekly allowances, as its plan weight is per week. Quota used against what its spend predicts tests that: near 1x bears it out; far from 1x means the window holds a different amount.", num(days / 7.0, 2)))
+                    }),
                 }
             })
             .collect();

@@ -653,7 +653,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                                 <tbody>
                                     for a in &u.accounts {
                                         <tr>
-                                            <td title={&a.email}><ProviderDot provider={&a.provider} size={DotSize::Sm} title={None} />" "{&a.name}</td>
+                                            <td title={&a.email}><ProviderDot provider={&a.provider} size={DotSize::Sm} title={None} />" "{&a.name}if let Some((note, tip)) = &a.window_note { <div class={Sub} title={tip}>{note}</div> }</td>
                                             <td class={Num}>{&a.requests}</td>
                                             <td class={Num}>{&a.usd}</td>
                                             <td class={Num} title="plan cost over the window">{&a.actual}if a.idle { <div class={Sub}>"idle"</div> }</td>
