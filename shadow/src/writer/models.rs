@@ -33,6 +33,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(240);
 pub const EVERY: Duration = Duration::from_secs(3600);
 pub const RECHECK_EVERY: Duration = Duration::from_secs(300);
 pub const FIRST: Duration = Duration::from_secs(180);
+/// A source publisher never gives old pool status a new registry timestamp.
+const PUBLISH_STATUS_MAX_AGE_MS: f64 = 15.0 * 60_000.0;
 /// A benchmark snapshot is taken again once the last is this old.
 pub const BENCHMARK_EVERY_MS: f64 = 20.0 * 3_600_000.0;
 /// Benchmark fetches start only this long into a run, and stop issuing requests at the deadline
@@ -465,6 +467,35 @@ pub async fn refresh<P: Prober>(
     bench: Option<&super::benchmarks::Fetcher>,
     log: &(dyn Fn(&str) + Sync),
 ) -> Result<Value, String> {
+    refresh_with(root, prober, status, RefreshMode::Maintenance { probe, bench }, log).await
+}
+
+enum RefreshMode<'a> {
+    PublishOnly,
+    Maintenance { probe: bool, bench: Option<&'a super::benchmarks::Fetcher> },
+}
+
+/// Publish from live pool status and existing evidence, without issuing probes or fetching benchmarks.
+pub async fn publish_registry<P: Prober>(
+    root: &Path,
+    prober: &P,
+    status: impl FnOnce() -> Option<Value>,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<Value, String> {
+    refresh_with(root, prober, status, RefreshMode::PublishOnly, log).await
+}
+
+async fn refresh_with<P: Prober>(
+    root: &Path,
+    prober: &P,
+    status: impl FnOnce() -> Option<Value>,
+    mode: RefreshMode<'_>,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<Value, String> {
+    let (publish_only, probe, bench) = match mode {
+        RefreshMode::PublishOnly => (true, false, None),
+        RefreshMode::Maintenance { probe, bench } => (false, probe, bench),
+    };
     let file = root.join("state/model-registry.json");
     let target = file.clone();
     with_lock(&file, Lock::default(), || async move {
@@ -476,40 +507,46 @@ pub async fn refresh<P: Prober>(
         if let Some(why) = status_unknown(&status) {
             return Err(format!("pool status unknown ({why}); registry kept"));
         }
+        let status_fresh = || (-registry::FUTURE_SKEW_MS..=PUBLISH_STATUS_MAX_AGE_MS)
+            .contains(&(now_ms() - js::date_parse_value(status.get("checkedAt"))));
+        if publish_only && !status_fresh() {
+            return Err("pool status timestamp missing, stale or in the future; registry kept".into());
+        }
         let lineage_path = root.join("state/model-lineage.json");
         let lineage = read_json(&lineage_path, Some(registry::empty_lineage()))?;
         let harness = prober.harness_versions().await?;
         let mut probes = read_probes(root)?;
+        if publish_only {
+            probes.retain(|p| p.get("standIn") != Some(&Value::Bool(true)));
+        }
         let build = |probes: &[Value]| {
             registry::build_registry(&json!({
                 "liveModels": live_models, "status": status, "families": families, "probes": probes,
                 "lineage": lineage, "harnessVersions": harness, "now": now_ms(),
             }))
         };
-        let mut reg = build(&probes)?["registry"].clone();
-        let policy = read_json(&root.join("state/routing-policy.json"), Some(Value::Null))?;
-        let pointer = read_json(&root.join("state/calibration/latest.json"), Some(Value::Null))?;
-        let preview = match pointer.get("file").map(|f| js::to_string(Some(f))) {
-            Some(f) if js::truthy(Some(&pointer)) => {
-                let name = Path::new(&f.replace('\\', "/")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                read_json(&root.join("state/calibration").join(name), None).ok()
-            }
-            _ => None,
-        };
-        let plan = registry::probe_plan(&reg, &families, &Value::Array(probes.clone()), &harness, now_ms(), &registry::wanted_efforts(Some(&policy), preview.as_ref()));
-        if !plan.is_empty() && probe {
-            if prober.deferred() {
-                log("admission deferred: controller battery running");
-                if let Some(n) = reg.get_mut("notices").and_then(Value::as_array_mut) {
-                    n.push(json!({ "notice": "admission-deferred-battery" }));
+        if probe {
+            let reg = build(&probes)?["registry"].clone();
+            let policy = read_json(&root.join("state/routing-policy.json"), Some(Value::Null))?;
+            let pointer = read_json(&root.join("state/calibration/latest.json"), Some(Value::Null))?;
+            let preview = match pointer.get("file").map(|f| js::to_string(Some(f))) {
+                Some(f) if js::truthy(Some(&pointer)) => {
+                    let name = Path::new(&f.replace('\\', "/")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    read_json(&root.join("state/calibration").join(name), None).ok()
                 }
-            } else {
-                let batch = registry::fair_batch(&Value::Array(plan), &Value::Array(probes.clone()), MAX_PROBES_PER_RUN, now_ms());
-                admit(root, &batch, prober, &harness, log, started + PROBE_BUDGET_MS).await?;
-                probes = read_probes(root)?;
+                _ => None,
+            };
+            let plan = registry::probe_plan(&reg, &families, &Value::Array(probes.clone()), &harness, now_ms(), &registry::wanted_efforts(Some(&policy), preview.as_ref()));
+            if !plan.is_empty() {
+                if prober.deferred() {
+                    log("admission deferred: controller battery running");
+                } else {
+                    let batch = registry::fair_batch(&Value::Array(plan), &Value::Array(probes.clone()), MAX_PROBES_PER_RUN, now_ms());
+                    admit(root, &batch, prober, &harness, log, started + PROBE_BUDGET_MS).await?;
+                    probes = read_probes(root)?;
+                }
             }
         }
-        // As in model-refresh.mjs, the second build replaces the first (a deferral's notice too).
         let built = build(&probes)?;
         let mut reg = built["registry"].clone();
         if let Some(fetcher) = bench {
@@ -537,7 +574,11 @@ pub async fn refresh<P: Prober>(
                 }
             }
         }
-        reg["benchmarks"] = read_json(&root.join("state/benchmarks/latest.json"), Some(Value::Null))?;
+        let benchmarks = read_json(&root.join("state/benchmarks/latest.json"), Some(Value::Null));
+        reg["benchmarks"] = if publish_only { benchmarks.unwrap_or(Value::Null) } else { benchmarks? };
+        if publish_only && !status_fresh() {
+            return Err("pool status timestamp missing, stale or in the future; registry kept".into());
+        }
         write_json_atomic(&lineage_path, &built["lineage"]).await.map_err(|e| e.to_string())?;
         write_json_atomic(&file, &reg).await.map_err(|e| e.to_string())?;
         for (family, f) in js::entries(reg.get("families")) {
@@ -587,6 +628,31 @@ pub fn until_minute(minute: u32) -> Duration {
     let at = f64::from(minute % 60) * 60_000.0;
     let wait = if at > into { at - into } else { at + hour - into };
     Duration::from_secs_f64(wait / 1000.0)
+}
+
+/// Run the source publisher on startup and every five minutes, independently of maintenance.
+pub async fn run_publisher<P: Prober>(
+    root: PathBuf,
+    prober: P,
+    status: impl Fn() -> Option<Value> + Send + Sync,
+    changed: impl Fn() + Send,
+    signal: corten::Signal,
+) {
+    let log = |l: &str| log_line(&root, REFRESH_LOG, l);
+    let mut ticks = tokio::time::interval(RECHECK_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = signal.aborted() => return,
+            _ = ticks.tick() => {}
+        }
+        log(&format!("--- model registry publication {} pid={}", js::iso(now_ms()), std::process::id()));
+        match publish_registry(&root, &prober, &status, &log).await {
+            Ok(_) => changed(),
+            Err(e) => log(&format!("model registry publication failed: {e}")),
+        }
+    }
 }
 
 /// The two scheduled tasks in one: the refresh `first` after the start and then every `every`
@@ -859,7 +925,7 @@ mod tests {
     impl Prober for Never {
         #[allow(clippy::manual_async_fn)]
         fn harness_versions(&self) -> impl Future<Output = Result<Value, String>> + Send {
-            async { Ok(json!({})) }
+            async { Ok(json!({ "codex": "test-version" })) }
         }
         fn deferred(&self) -> bool {
             false
@@ -868,6 +934,80 @@ mod tests {
         fn probe(&self, _: &str, _: &str, _: &str) -> impl Future<Output = Value> + Send {
             async { panic!("a recheck never probes") }
         }
+    }
+
+    fn publisher_fixture(name: &str) -> (PathBuf, Value) {
+        let root = scratch(name);
+        let at = js::iso(now_ms());
+        std::fs::create_dir_all(root.join("state/benchmarks")).unwrap();
+        std::fs::write(root.join("model-families.json"), include_str!("../../../reference/agent-pools/model-families.json")).unwrap();
+        std::fs::write(root.join("state/live-models.json"), json!({ "format": 1, "lists": {
+            "test-account": { "provider": "codex", "fetched_at": at, "models": [
+                { "id": "gpt-6.1-sol", "thinking": r#"{"levels":["low","medium","high","xhigh"]}"# }
+            ] }
+        } }).to_string()).unwrap();
+        let status = json!({ "checkedAt": at, "accounts": [{ "id": "test-account", "status": "available",
+            "routingModels": { "gpt-6.1-sol": { "status": "ready" } }
+        }] });
+        (root, status)
+    }
+
+    #[tokio::test]
+    async fn publisher_refreshes_unchanged_models_without_probes_or_benchmarks() {
+        let (root, mut status) = publisher_fixture("publish-only");
+        let file = root.join("state/model-registry.json");
+        let old = json!({ "generatedAt": "2000-01-01T00:00:00Z", "families": { "sol": { "unavailableEfforts": [] } } });
+        std::fs::write(&file, old.to_string()).unwrap();
+        // The existing recheck skips a healthy-looking registry even if publication stopped.
+        assert_eq!(recheck(&root, &Never, || Some(status.clone()), &|_| {}).await, Ok(false));
+        assert_eq!(read_json(&file, None).unwrap(), old);
+
+        let probes = [
+            ("high", now_ms(), "test-version", false),
+            ("medium", now_ms() - registry::ADMISSION_TTL_MS - 60_000.0, "test-version", false),
+            ("low", now_ms(), "old-version", false),
+            ("xhigh", now_ms(), "test-version", true),
+        ].map(|(effort, at, version, stand_in)| json!({ "model": "gpt-6.1-sol", "effort": effort,
+            "ok": true, "at": js::iso(at), "harnessVersion": version, "standIn": stand_in
+        }).to_string()).join("\n");
+        let evidence = root.join("state/model-admission.jsonl");
+        std::fs::write(&evidence, &probes).unwrap();
+        let benchmark = root.join("state/benchmarks/latest.json");
+        std::fs::write(&benchmark, "unreadable benchmark pointer").unwrap();
+
+        let first = publish_registry(&root, &Never, || Some(status.clone()), &|_| {}).await.unwrap();
+        assert_eq!(read_json(&file, None).unwrap(), first);
+        assert_ne!(first["generatedAt"], old["generatedAt"]);
+        assert_eq!(first["source"]["statusCheckedAt"], status["checkedAt"]);
+        assert_eq!(first["models"]["gpt-6.1-sol"]["admittedEfforts"], json!(["high"]));
+        assert_eq!(first["models"]["gpt-6.1-sol"]["usableAccountsByEffort"]["high"], json!(["test-account"]));
+
+        status["accounts"][0]["disabled"] = json!(true);
+        status["accounts"].as_array_mut().unwrap().push(json!({ "id": "other", "status": "available" }));
+        let second = publish_registry(&root, &Never, || Some(status.clone()), &|_| {}).await.unwrap();
+        assert_eq!(second["generation"], first["generation"]);
+        assert_eq!(second["authorityDigest"], first["authorityDigest"]);
+        assert_eq!(second["models"]["gpt-6.1-sol"]["usableAccountsByEffort"]["high"], json!([]));
+        assert_eq!(std::fs::read_to_string(evidence).unwrap(), probes);
+        assert_eq!(std::fs::read_to_string(benchmark).unwrap(), "unreadable benchmark pointer");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn publisher_keeps_last_registry_when_account_evidence_is_not_fresh() {
+        let (root, mut status) = publisher_fixture("publish-stale-status");
+        let file = root.join("state/model-registry.json");
+        let kept = json!({ "generatedAt": "2000-01-01T00:00:00Z" });
+        std::fs::write(&file, kept.to_string()).unwrap();
+        for at in [Value::Null, json!(js::iso(now_ms() - PUBLISH_STATUS_MAX_AGE_MS - 60_000.0)),
+            json!(js::iso(now_ms() + registry::FUTURE_SKEW_MS + 60_000.0))] {
+            status["checkedAt"] = at;
+            let out = publish_registry(&root, &Never, || Some(status.clone()), &|_| {}).await;
+            assert!(out.as_ref().is_err_and(|e| e.starts_with("pool status timestamp")), "{out:?}");
+            assert_eq!(read_json(&file, None).unwrap(), kept);
+            assert!(!root.join("state/model-lineage.json").exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Agent Pools' "recheck rebuilds only while a family reports an unavailable effort".

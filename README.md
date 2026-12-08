@@ -620,8 +620,17 @@ secrets, desktop sign-in, machine key and TLS pair (rcgen, in no certificate sto
 stand-in when started as the proxy is (`-config <root>\proxy.yaml`) and refuses any other
 config.
 
-The model refresh runs in the service when `pool-rs/pool-rs.json` says `"models": true` (or
-`serve-service` is given `--models`; a rehearsal never runs it): hourly at :15 and the recheck
+To publish the source registry without provider probes or benchmark fetches, set
+`"models": "publish-only"` in `pool-rs/pool-rs.json` and restart the service. It tries on startup
+and every five minutes. It reads the pool's existing account status, model lists, installed tool
+versions, and recorded admission evidence; it does not mint new admission evidence. The existing
+registry is kept if pool status is unknown or its timestamp is missing, more than 15 minutes old,
+or more than five minutes ahead. Publishing does not change the model catalog generation merely
+because account status changed, and it does not authenticate or deliver the registry to dispatchers.
+Use `model-refresh <root> --live --registry-only` for a single publication with the same checks.
+
+Full model maintenance is separate: it runs when `pool-rs/pool-rs.json` says `"models": true` (or
+`serve-service` is given `--models`; a rehearsal never runs either live job): hourly at :15 and the recheck
 every five minutes, one at a time, as "Agent Pools - model refresh" and "- model recheck" ran
 `Run-Model-Refresh.vbs`, with the same lock, logs (`logs/model-refresh.log`,
 `logs/model-recheck.log`), evidence rows and registry. A refresh that overruns skips the marks
