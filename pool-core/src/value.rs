@@ -2425,15 +2425,27 @@ pub fn build_usage_reports(
                 row.insert("provider".into(), p.clone());
             }
             row.insert("windowsEnded".into(), json!(ends.len()));
-            row.insert(
-                "unusedUnits".into(),
-                round(
-                    ends.iter().fold(0.0, |s, e| {
-                        s + (weight_at(&id, &provider, e.at).unwrap_or(f64::NAN) * js::max([0.0, 100.0 - e.last_used])) / 100.0
-                    }),
-                    4,
-                ),
-            );
+            // A window that ended full lost nothing whatever its weight. One that ended with
+            // quota left before its plan's weight was recorded cannot be sized: it is counted
+            // apart rather than turning the whole account's total unknown.
+            let mut unmeasured = 0;
+            let unused = ends.iter().fold(0.0, |s, e| {
+                let left = js::max([0.0, 100.0 - e.last_used]);
+                if left == 0.0 {
+                    return s;
+                }
+                match weight_at(&id, &provider, e.at) {
+                    Some(w) => s + (w * left) / 100.0,
+                    None => {
+                        unmeasured += 1;
+                        s
+                    }
+                }
+            });
+            row.insert("unusedUnits".into(), round(unused, 4));
+            if unmeasured > 0 {
+                row.insert("unmeasuredWindows".into(), json!(unmeasured));
+            }
             row.insert(
                 "ends".into(),
                 Value::Array(

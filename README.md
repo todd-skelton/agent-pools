@@ -106,6 +106,10 @@ One unit is one baseline weekly allowance within a provider: Plus for Codex, Pro
 Claude. It is not a dollar amount, a task count, or a way to compare work across providers.
 The live writer keys weights on the reported billing tier, not the credential filename.
 The dashboard, forecast, summary and value report share the same `weeklyPlanWeight`.
+A usage sample carries the weight in force when it was read, never the account's current one,
+so a window that ended with quota left before its weight was recorded cannot be sized. The
+value report's `waste.measured` counts such windows as `unmeasuredWindows` (present only when
+there are any) and leaves them out of `unusedUnits`; a window that ended full counts zero.
 Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
 5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
 The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)

@@ -1923,7 +1923,13 @@ impl<'a> Ctx<'a> {
             }));
         }
         if let Some(w) = waste.filter(|w| truthy(w.get("windowsEnded"))) {
-            rows.push(kv("Unused at window end", format!("{} acct-weeks over {} windows", num_v(w.get("unusedUnits"), 2), cat(w.get("windowsEnded")))));
+            let ended = plural(n(w.get("windowsEnded")), "window");
+            let skipped = or(w.get("unmeasuredWindows"), 0.0);
+            rows.push(kv("Unused at window end", match w.get("unusedUnits").and_then(Value::as_f64) {
+                None => format!("not measured over {ended}"),
+                Some(u) if skipped > 0.0 => format!("{} acct-weeks over {ended} ({} not measured)", num(u, 2), js::number_to_string(skipped)),
+                Some(u) => format!("{} acct-weeks over {ended}", num(u, 2)),
+            }));
         }
         let notes = [
             text(a.get("creditNote")),
@@ -2363,16 +2369,23 @@ impl<'a> Ctx<'a> {
         let known: Vec<f64> = measured.iter().filter_map(|w| w.get("unusedUnits").and_then(Value::as_f64)).collect();
         let unused_total: f64 = known.iter().sum();
         let unmeasured = measured.len() - known.len();
+        // Windows that ended with quota left before the plan's weight was recorded.
+        let windows_unmeasured: f64 = measured.iter().map(|w| or(w.get("unmeasuredWindows"), 0.0)).sum();
         let ends = measured
             .iter()
             .map(|w| {
                 let a = self.find_account(w.get("id"));
                 let list = arr(w.get("ends"));
                 let unused = n(w.get("unusedUnits"));
+                let skipped = or(w.get("unmeasuredWindows"), 0.0);
+                let mut title = list.iter().map(|e| format!("{}: {}%", self.day(e.get("at")), cat(e.get("lastUsedPercent")))).collect::<Vec<_>>().join(", ");
+                if skipped > 0.0 {
+                    title += &format!(". {} not measured: ended before the plan's weight was recorded", plural(skipped, "window"));
+                }
                 Ends {
                     provider: text(w.get("provider")),
                     name: a.map_or_else(|| text(w.get("id")), label),
-                    title: list.iter().map(|e| format!("{}: {}%", self.day(e.get("at")), cat(e.get("lastUsedPercent")))).collect::<Vec<_>>().join(", "),
+                    title,
                     bars: list.iter().map(|e| (n(e.get("lastUsedPercent")), n(e.get("lastUsedPercent")) < 90.0)).collect(),
                     // A full window wastes nothing; only a loss is worth a word.
                     wasted: if unused != 0.0 && !unused.is_nan() { format!("{} wasted", num(unused, 2)) } else { String::new() },
@@ -2384,7 +2397,10 @@ impl<'a> Ctx<'a> {
         } else if known.is_empty() {
             "amount not measured".into()
         } else {
-            let total = if unused_total > 0.0 { format!("{} acct-weeks expired unused", num(unused_total, 2)) } else { "none expired unused".into() };
+            let mut total = if unused_total > 0.0 { format!("{} acct-weeks expired unused", num(unused_total, 2)) } else { "none expired unused".into() };
+            if windows_unmeasured > 0.0 {
+                total += &format!("; {} not measured", plural(windows_unmeasured, "window"));
+            }
             if unmeasured > 0 { format!("{total}; {} not measured", plural(unmeasured as f64, "account")) } else { total }
         };
         let projected: Vec<String> = js::entries(get(get(v, "waste"), "projected"))

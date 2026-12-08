@@ -352,3 +352,43 @@ fn value_config() {
         json!({ "config": config.to_value(), "problems": problems })
     });
 }
+
+#[test]
+fn waste_counts_windows_measured_before_plan_weights_were_recorded_apart() {
+    let now = js::date_parse("2026-12-08T00:00:00Z").unwrap();
+    let day = 24.0 * HOUR_MS;
+    let d0 = now - 25.0 * day;
+    let (r1, r2) = (d0 + 2.0 * day, d0 + 9.0 * day);
+    let (r3, r4) = (r2 + 7.0 * day, r2 + 14.0 * day);
+    // Before plan weights were recorded: the old sample shape, without a weight.
+    let old = |id: &str, at: f64, reset: f64, used: i32| json!({
+        "at": js::iso(at), "provider": "claude", "accountId": id, "window": "limit:1",
+        "used": used, "resetAt": reset,
+    });
+    let weighed = |id: &str, at: f64, reset: f64, used: i32| json!({
+        "at": js::iso(at), "provider": "claude", "accountId": id, "window": "limit:1",
+        "used": used, "resetAt": reset, "common": true, "durationSeconds": 604_800,
+        "weeklyPlanWeight": { "plan": "max_20x", "weight": 2, "source": "published-weekly" },
+    });
+    let samples = [
+        old("claude-a", d0, r1, 40),
+        old("claude-full", d0, r1, 100),
+        old("claude-a", r1 + HOUR_MS, r2, 0), // ends at 40% used, weight unknown
+        old("claude-full", r1 + HOUR_MS, r2, 0), // ends full: nothing lost whatever the weight
+        weighed("claude-a", r1 + 2.0 * HOUR_MS, r2, 100),
+        weighed("claude-a", r2 + HOUR_MS, r3, 0), // ends full
+        weighed("claude-a", r2 + 2.0 * HOUR_MS, r3, 50),
+        weighed("claude-a", r3 + HOUR_MS, r4, 0), // ends half used: 2 units x 50%
+    ];
+    let accounts = [json!({ "id": "claude-a", "provider": "claude" }), json!({ "id": "claude-full", "provider": "claude" })];
+    let r = coverage_report(&[], &samples, &accounts, now, json!({}));
+    let waste = |id: &str| r["waste"]["measured"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap().clone();
+    let a = waste("claude-a");
+    assert_eq!(a["windowsEnded"], 3, "{a}");
+    assert_eq!(a["unusedUnits"], 1.0, "{a}");
+    assert_eq!(a["unmeasuredWindows"], 1, "{a}");
+    let full = waste("claude-full");
+    assert_eq!(full["windowsEnded"], 1, "{full}");
+    assert_eq!(full["unusedUnits"], 0.0, "{full}");
+    assert!(full.get("unmeasuredWindows").is_none(), "{full}");
+}
