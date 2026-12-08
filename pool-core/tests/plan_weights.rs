@@ -168,6 +168,37 @@ fn value_and_forecast_agree_on_revised_allowances_even_with_unchanged_quota() {
 }
 
 #[test]
+fn a_thirty_day_window_holds_thirty_sevenths_of_a_weekly_plan_weight() {
+    let weekly = account("a-pro.json", "pro", json!(20));
+    let mut monthly = account("b-pro.json", "pro", json!(20));
+    monthly["quotaWindows"][0] = json!({"id":"codex:primary_window","common":true,"used":10,"durationSeconds":2_592_000});
+    let t = js::date_parse_value(Some(&json!("2026-12-08T00:00:00Z")));
+    let before = [weekly.clone(), monthly.clone()];
+    let mut samples = usage_samples(&[], &before, t);
+    monthly["quotaWindows"][0]["used"] = json!(13);
+    let roster = [weekly, monthly];
+    samples.extend(usage_samples(&before, &roster, t + forecast::HOUR));
+    let window = 20.0 * 30.0 / 7.0;
+
+    let replay = replay_samples(&samples, &Map::new(), &roster);
+    let units: Vec<f64> = replay.events.iter().map(|e| e.units).collect();
+    assert_eq!(units.len(), 1, "the 30-day account's use counts as demand: {units:?}");
+    assert!((units[0] - window * 0.03).abs() < 1e-9, "{units:?}");
+
+    let rows = supply_for(&roster, "codex", "codex:primary_window", &Map::new(), true);
+    assert_eq!(rows.len(), 2, "a 30-day main window is supply, not left out");
+    assert!((rows[1].weight - window).abs() < 1e-9);
+
+    let doc = forecast::build_forecast(&roster, &samples, &Default::default(), t + 2.0 * forecast::HOUR, None, &[], false);
+    let supply = &doc["providers"]["codex"]["supply"];
+    assert_eq!(supply["accounts"], 2);
+    assert_eq!(supply["weightedAccounts"], 40.0, "a 20x plan counts 20 whatever its window");
+    assert_eq!(supply["naturalUnitsPerHour"], js::round(40.0 / 168.0 * 1e5) / 1e5);
+    let remaining = supply["remainingUnits"].as_f64().unwrap();
+    assert!((remaining - (16.0 + window * 0.87)).abs() < 1e-3, "{remaining}");
+}
+
+#[test]
 fn unknown_weight_blocks_only_its_provider_until_configured() {
     let mut a = account("new-pro.json", "unseen", Value::Null);
     let mut b = account("b.json", "pro", json!(1));

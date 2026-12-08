@@ -210,6 +210,12 @@ impl<'a> Ctx<'a> {
         or(get(self.value_row(a), "weight"), 1.0)
     }
 
+    /// The units an account's main window holds: its plan weight per week, times 30/7 on a
+    /// 30-day window.
+    pub fn window_weight(&self, a: &Value) -> f64 {
+        pool_core::plan_weight::window_units(self.weight(a), weekly(a).and_then(|w| js::finite(w.get("durationSeconds"))))
+    }
+
     pub fn cap(&self) -> Option<&'a Value> {
         get(get(self.sv(), "capacity"), "providers")
     }
@@ -1202,7 +1208,7 @@ impl<'a> Ctx<'a> {
         let live: Vec<&Value> = list.iter().copied().filter(|a| !truthy(a.get("disabled"))).collect();
         let total = if js::nullish(get(su, "weightedAccounts")) { live.iter().map(|a| self.weight(a)).sum() } else { n(get(su, "weightedAccounts")) };
         let remaining = if js::nullish(get(su, "remainingUnits")) {
-            live.iter().map(|a| self.weight(a) * (100.0 - or(get(weekly(a), "used"), 100.0)) / 100.0).sum()
+            live.iter().map(|a| self.window_weight(a) * (100.0 - or(get(weekly(a), "used"), 100.0)) / 100.0).sum()
         } else {
             n(get(su, "remainingUnits"))
         };
@@ -1289,7 +1295,7 @@ impl<'a> Ctx<'a> {
             .filter(|_| !missing_weight)
             .map(|a| {
                 let left = weekly(a).map_or(0.0, |w| (100.0 - n(w.get("used"))).max(0.0));
-                SupplySlice { weight: self.weight(a), left, title: format!("{}: {}% left", label(a), js::round(left)) }
+                SupplySlice { weight: self.window_weight(a), left, title: format!("{}: {}% left", label(a), js::round(left)) }
             })
             .collect();
         let mut sorted = live.clone();
