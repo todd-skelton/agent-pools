@@ -2378,7 +2378,13 @@ impl<'a> Ctx<'a> {
                 let list = arr(w.get("ends"));
                 let unused = n(w.get("unusedUnits"));
                 let skipped = or(w.get("unmeasuredWindows"), 0.0);
-                let mut title = list.iter().map(|e| format!("{}: {}%", self.day(e.get("at")), cat(e.get("lastUsedPercent")))).collect::<Vec<_>>().join(", ");
+                // A main window longer than a week (a 30-day plan) says so; weekly ones carry no length.
+                let length = |e: &Value| match js::finite(e.get("durationSeconds")) {
+                    Some(s) if s % 86_400.0 == 0.0 => format!(" ({}-day)", js::number_to_string(s / 86_400.0)),
+                    Some(s) => format!(" ({}-hour)", js::number_to_string(s / 3_600.0)),
+                    None => String::new(),
+                };
+                let mut title = list.iter().map(|e| format!("{}: {}%{}", self.day(e.get("at")), cat(e.get("lastUsedPercent")), length(e))).collect::<Vec<_>>().join(", ");
                 if skipped > 0.0 {
                     title += &format!(". {} not measured: ended before the plan's weight was recorded", plural(skipped, "window"));
                 }
