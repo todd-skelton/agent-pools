@@ -153,7 +153,7 @@ observation threshold the demand ratio is unavailable; current weekly supply is 
 
 The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) beside the
 historical current-policy forecast. `/api/summary` includes the same block and the overview
-shows the schedule, account deadlines, recurring supply, finite-horizon supply including
+shows, under each provider's Forecast details, the schedule, account deadlines, recurring supply, finite-horizon supply including
 known banked benefits, extra useful work needed, and differences from the legacy baseline. The existing
 `pace`, `creditPlan`, provider shortage state, routing prices and redemption automation are
 unchanged. Legacy `pace.maxUnits` is a burst reference, not an optimum.

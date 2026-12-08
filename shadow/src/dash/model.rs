@@ -341,6 +341,22 @@ impl<'a> Ctx<'a> {
         fmt::shortfall_when(at, self.now)
     }
 
+    /// "6 of 7 accounts are at their limit; the next resets in 20h (kloctm@gmail). ", or nothing
+    /// when none is.
+    fn at_limit_sentence(&self, p: &str) -> String {
+        let live: Vec<&Value> = self.accounts(p).into_iter().filter(|a| !truthy(a.get("disabled"))).collect();
+        let mut full: Vec<&Value> = live.iter().copied().filter(|a| or(get(weekly(a), "used"), 0.0) >= 100.0).collect();
+        if full.is_empty() {
+            return String::new();
+        }
+        js::sort_by(&mut full, |x, y| or(get(weekly(x), "resetAt"), f64::INFINITY) - or(get(weekly(y), "resetAt"), f64::INFINITY));
+        let all = if full.len() == live.len() { "All ".to_string() } else { format!("{} of ", full.len()) };
+        let next = weekly(full[0])
+            .filter(|w| ok_time(w.get("resetAt")) && ts(w.get("resetAt")) > self.now)
+            .map_or_else(String::new, |w| format!("; {} {}", label(full[0]), self.reset_when(w.get("resetAt"))));
+        format!("{all}{} {} at the limit{next}. ", plural(live.len() as f64, "account"), if full.len() == 1 { "is" } else { "are" })
+    }
+
     fn short_text(&self, r: Option<&Value>) -> String {
         if !truthy(r) {
             "?".into()
@@ -407,21 +423,29 @@ pub fn plan_name(a: &Value) -> String {
 
 // ---------------------------------------------------------------- Attention
 
+/// One thing that needs attention: `detail` is the line to read at a glance; `more` (the
+/// forecast's working) and `why` sit behind a disclosure.
 pub struct Item {
     pub tone: Tone,
     pub provider: Option<String>,
     pub title: String,
     pub detail: String,
+    pub more: Option<String>,
     pub why: Option<String>,
     pub acts: Vec<Act>,
 }
 
 impl Item {
     fn new(tone: Tone, provider: Option<&str>, title: String, detail: String, acts: Vec<Act>) -> Item {
-        Item { tone, provider: provider.map(str::to_string), title, detail, why: None, acts }
+        Item { tone, provider: provider.map(str::to_string), title, detail, more: None, why: None, acts }
     }
     fn why(mut self, why: String) -> Item {
         self.why = Some(why);
+        self
+    }
+    fn more(mut self, more: String) -> Item {
+        let more = more.trim().to_string();
+        self.more = (!more.is_empty()).then_some(more);
         self
     }
 }
@@ -579,19 +603,20 @@ impl<'a> Ctx<'a> {
                 _ => Vec::new(),
             };
             let conserve_short = s_eq(get(f, "state"), "conserve") && truthy(get(pr, "firstOutageAt"));
-            if let Some((title, detail)) = self.reset_dispatch(&p) {
+            // Only a live dispatch preference asks anything of anyone; "at risk" without one is
+            // the same lapse the shortfall and credit items already explain.
+            if let Some((title, detail, true)) = self.reset_dispatch(&p) {
                 items.push(Item::new(Tone::Warn, Some(&p), title.into(), detail, vec![]));
             }
             if conserve_short {
                 let bal = get(get(self.sv(), "capacity"), "balance");
-                let mut detail = format!("Demand is {}x weekly supply. ", num_v(get(pr, "demandToNaturalSupply"), 2));
+                let mut detail = self.at_limit_sentence(&p);
+                detail += &format!("Demand is {}x weekly supply. ", num_v(get(pr, "demandToNaturalSupply"), 2));
+                let mut more = String::new();
                 let n0 = get(s, "naturalOnly");
-                if truthy(get(n0, "firstOutageAt")) {
-                    detail += &format!(
-                        "With window resets alone: shortfall {} (~{} total short). ",
-                        self.shortfall_when(get(n0, "firstOutageAt")),
-                        duration_hours(get(n0, "outageHours"))
-                    );
+                let alone = self.short_text(n0);
+                if truthy(get(n0, "firstOutageAt")) && alone != self.short_text(pr) {
+                    more += &format!("With window resets alone: {alone}. ");
                 }
                 if let Some(b) = b0 {
                     let used = n(b.get("creditsUsed"));
@@ -599,15 +624,15 @@ impl<'a> Ctx<'a> {
                     match plan {
                         None => {
                             if used + lapsing != 0.0 && !(used + lapsing).is_nan() {
-                                let who = if used != 0.0 { format!(" ({})", self.who_used(Some(b)).join(", ")) } else { String::new() };
                                 detail += &format!(
-                                    "{} of {} banked {t}s get{} used{who}. ",
+                                    "{} of {} banked {t}s get{} used. ",
                                     js::number_to_string(used),
                                     js::number_to_string(used + lapsing),
                                     if used == 1.0 { "s" } else { "" }
                                 );
-                            } else {
-                                detail += &format!("No banked {t}s. ");
+                                if used != 0.0 {
+                                    more += &format!("Projected use: {}. ", self.who_used(Some(b)).join(", "));
+                                }
                             }
                         }
                         Some(plan) => {
@@ -620,35 +645,36 @@ impl<'a> Ctx<'a> {
                     }
                     if !lapses.is_empty() {
                         let reasons: Vec<String> = lapses.iter().map(|l| self.lapse_reason(&p, l, get(pr, "firstOutageAt"))).collect();
-                        detail += &format!(
+                        more += &format!(
                             "{}{} cover the gap. ",
                             reasons.join(". "),
                             if lapses.len() > 1 { ", so they do not" } else { ", so it does not" }
                         );
                     }
                 }
-                detail += &self.pace_sentence(&p);
+                more += &self.pace_sentence(&p);
                 if g.is_some() {
-                    detail += &format!("If one new {t} arrives each week: {}. ", self.short_text(g));
+                    more += &format!("If one new {t} arrives each week: {}. ", self.short_text(g));
                 }
                 let toward = get(bal, "toward");
                 if truthy(toward) && !s_eq(toward, &p) {
-                    detail += &format!(
+                    more += &format!(
                         "Published signal: toward {}, step {} of {}.",
                         self.pname(&text(toward)),
                         cat(get(bal, "steps")),
                         cat(get(bal, "maxSteps"))
                     );
                 }
+                let banked_used = n(get(b0, "creditsUsed"));
                 let title = format!(
                     "{} shortfall {} (~{} total short){}",
                     self.pname(&p),
                     self.shortfall_when(get(pr, "firstOutageAt")),
                     duration_hours(get(pr, "outageHours")),
-                    if truthy(get(pr, "creditsModeled")) { format!(", after banked {t}s") } else { String::new() }
+                    if truthy(get(pr, "creditsModeled")) && banked_used > 0.0 { format!(", after banked {t}s") } else { String::new() }
                 );
                 let why = format!(
-                    "The pool routes among accounts of the requested provider. The balance on /api/capacity guides new eligible lanes. A future {0} shortage can coexist with a reason to use an expiring {t} today.",
+                    "The pool never moves requests between providers, so only more {0} accounts or less {0} work closes the gap. Running short loses no quota; new {0} turns wait for the next reset.",
                     self.pname(&p)
                 );
                 items.push(
@@ -656,12 +682,13 @@ impl<'a> Ctx<'a> {
                         Tone::Bad,
                         Some(&p),
                         title,
-                        detail,
+                        detail.trim_end().to_string(),
                         vec![
                             Act::Go { text: "Timeline".into(), view: View::Overview, anchor: Some("tl-anchor") },
                             self.signin(format!("Connect {} account", self.pname(&p)), false, Some(&p), None),
                         ],
                     )
+                    .more(more)
                     .why(why),
                 );
             }
@@ -687,9 +714,10 @@ impl<'a> Ctx<'a> {
                         Tone::Warn,
                         Some(&p),
                         format!("{} projected to expire unused", plural(lapses.len() as f64, &format!("{} {t}", self.pname(&p)))),
-                        format!("{}. {}", reasons.join(". "), self.pace_sentence(&p)),
+                        format!("{}.", reasons.join(". ")),
                         review(),
                     )
+                    .more(self.pace_sentence(&p))
                     .why(why),
                 );
             } else if truthy(lapsing) && !explained {
@@ -715,9 +743,10 @@ impl<'a> Ctx<'a> {
                         Tone::Info,
                         Some(&p),
                         format!("{} likely to expire unused", plural(lapsing_n, &format!("{} {t}", self.pname(&p)))),
-                        format!("Projected by {} at current demand. {}{banked_on}", self.day(expiries.last()), self.pace_sentence(&p)),
+                        format!("Projected by {} at current demand.{banked_on}", self.day(expiries.last())),
                         review(),
                     )
+                    .more(self.pace_sentence(&p))
                     .why(why),
                 );
             }
@@ -727,32 +756,17 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let p = text(a.get("provider"));
-            if let Some(w) = weekly(a) {
-                let used = n(w.get("used"));
-                if (80.0..100.0).contains(&used) {
-                    items.push(Item::new(
-                        Tone::Info,
-                        Some(&p),
-                        format!("{} at {}% of its {} limit", label(a), js::round(used), period_word(w)),
-                        format!(
-                            "Expected: it resets soonest, so it drains first. {} limit: {} ({}); new sessions spill to the next account at the limit.",
-                            period(w),
-                            self.reset_when(w.get("resetAt")),
-                            self.dt(w.get("resetAt"))
-                        ),
-                        vec![Act::Account { text: "View".into(), id: text(a.get("id")) }],
-                    ));
-                }
-            }
+            // An account filling its main window is routing working as designed (the soonest
+            // reset drains first), so only a model cap that is actually hit is listed.
             for m in model_wins(a) {
                 let used = n(m.get("used"));
-                if used >= 85.0 {
+                if used >= 100.0 {
                     let (name, detail) = self.model_limit(&p, m);
                     let scope = m.get("scope").filter(|v| !v.is_null()).map_or_else(|| "Those".to_string(), |v| text(Some(v)));
                     items.push(Item::new(
-                        if used >= 100.0 { Tone::Warn } else { Tone::Info },
+                        Tone::Warn,
                         Some(&p),
-                        format!("{} {} its {name} ({}%)", label(a), if used >= 100.0 { "hit" } else { "near" }, js::round(used)),
+                        format!("{} hit its {name} ({}%)", label(a), js::round(used)),
                         format!("{scope} requests on this account spill to the next account until {}. {detail}", self.dt(m.get("resetAt"))),
                         vec![Act::Account { text: "View".into(), id: text(a.get("id")) }],
                     ));
@@ -1074,15 +1088,16 @@ impl<'a> Ctx<'a> {
             && at <= self.now && self.now - at < 15.0 * 60000.0 && expires > self.now).then_some(g)
     }
 
-    fn reset_dispatch(&self, p: &str) -> Option<(&'static str, String)> {
+    /// The reset dispatch signal: its title, its detail, and whether it asks for routing now.
+    fn reset_dispatch(&self, p: &str) -> Option<(&'static str, String, bool)> {
         let d = self.f(p)?.get("resetDispatch")?;
         self.benefit_guidance(p)?;
         if d["action"] == "route-eligible-work" && js::date_parse_value(d.get("until")) > self.now {
             let who = self.find_account(d.get("accountId")).map_or_else(|| text(d.get("accountId")), label);
             Some((if d["mode"] == "shadow" { "Preview: route eligible Codex work" } else { "Route eligible Codex work" },
-                  format!("Favor {who} through {}. Its reset expires {}. Use queued work only; redemption still waits for the normal checks.", self.dt(d.get("until")), self.dt(d.get("creditExpiresAt")))))
+                  format!("Favor {who} through {}. Its reset expires {}. Use queued work only; redemption still waits for the normal checks.", self.dt(d.get("until")), self.dt(d.get("creditExpiresAt"))), true))
         } else {
-            Some(("Codex resets at risk", format!("{} projected to lapse at the current pace. No current reset dispatch preference; do not create work to consume them.", cat(d.get("baselineLapses")))))
+            Some(("Codex resets at risk", format!("{} projected to lapse at the current pace. No current reset dispatch preference; do not create work to consume them.", cat(d.get("baselineLapses"))), false))
         }
     }
 
@@ -1102,8 +1117,8 @@ impl<'a> Ctx<'a> {
             row("Additional work in schedule", aw(n(g.get("extraWorkNeededUnits"))), format!("by {}; not a minimum workload claim", self.dt(g.get("until"))), false),
         ];
         let steady = get(g.get("bestFound"), "steadyUnitsPerHour").and_then(Value::as_f64);
-        if let Some((title, detail)) = self.reset_dispatch(p) {
-            rows.insert(0, row("Dispatch now", title.into(), detail, true));
+        if let Some((title, detail, now)) = self.reset_dispatch(p) {
+            rows.insert(0, row(if now { "Dispatch now" } else { "Reset dispatch" }, title.into(), detail, now));
         }
         rows.push(row("Tested steady alternative", steady.map_or_else(|| "Front-load work now".into(), wk), "lowest tested steady pace near the best-found result; may need different account priorities; feasibility unverified".into(), false));
         for segment in arr(get(best, "segments")) {
@@ -1232,7 +1247,7 @@ impl<'a> Ctx<'a> {
         } else if truthy(get(pr, "firstOutageAt")) {
             let after = if truthy(get(pr, "creditsModeled")) {
                 let k = if js::nullish(get(b, "creditsUsed")) { or(get(pr, "creditsUsed"), 0.0) } else { n(get(b, "creditsUsed")) };
-                format!(", after {}", plural(k, t))
+                if k > 0.0 { format!(", after {}", plural(k, t)) } else { String::new() }
             } else {
                 String::new()
             };
@@ -2103,6 +2118,8 @@ pub struct UsageView {
     pub since: String,
     pub accounts: Vec<AccountValue>,
     pub ends: Vec<Ends>,
+    /// The measured total across the ended windows, for the card's header.
+    pub unused: String,
     pub projected: String,
     pub footnote: String,
 }
@@ -2341,9 +2358,13 @@ impl<'a> Ctx<'a> {
                 }
             })
             .collect();
-        let ends = arr(get(get(v, "waste"), "measured"))
+        let measured: Vec<&Value> = arr(get(get(v, "waste"), "measured")).iter().filter(|w| truthy(w.get("windowsEnded"))).collect();
+        // A null amount is unmeasured (the plan's weight at that time is unknown), not zero.
+        let known: Vec<f64> = measured.iter().filter_map(|w| w.get("unusedUnits").and_then(Value::as_f64)).collect();
+        let unused_total: f64 = known.iter().sum();
+        let unmeasured = measured.len() - known.len();
+        let ends = measured
             .iter()
-            .filter(|w| truthy(w.get("windowsEnded")))
             .map(|w| {
                 let a = self.find_account(w.get("id"));
                 let list = arr(w.get("ends"));
@@ -2353,10 +2374,19 @@ impl<'a> Ctx<'a> {
                     name: a.map_or_else(|| text(w.get("id")), label),
                     title: list.iter().map(|e| format!("{}: {}%", self.day(e.get("at")), cat(e.get("lastUsedPercent")))).collect::<Vec<_>>().join(", "),
                     bars: list.iter().map(|e| (n(e.get("lastUsedPercent")), n(e.get("lastUsedPercent")) < 90.0)).collect(),
-                    wasted: if unused != 0.0 && !unused.is_nan() { format!("{} wasted", num(unused, 2)) } else { "none".into() },
+                    // A full window wastes nothing; only a loss is worth a word.
+                    wasted: if unused != 0.0 && !unused.is_nan() { format!("{} wasted", num(unused, 2)) } else { String::new() },
                 }
             })
             .collect();
+        let unused = if measured.is_empty() {
+            String::new()
+        } else if known.is_empty() {
+            "amount not measured".into()
+        } else {
+            let total = if unused_total > 0.0 { format!("{} acct-weeks expired unused", num(unused_total, 2)) } else { "none expired unused".into() };
+            if unmeasured > 0 { format!("{total}; {} not measured", plural(unmeasured as f64, "account")) } else { total }
+        };
         let projected: Vec<String> = js::entries(get(get(v, "waste"), "projected"))
             .into_iter()
             .map(|(p, x)| format!("{} {} acct-weeks", self.pname(&p), num_v(x.get("wastedUnits"), 1)))
@@ -2379,7 +2409,8 @@ impl<'a> Ctx<'a> {
             since,
             accounts,
             ends,
-            projected: format!("Forecast, next 14 days: {}.", if projected.is_empty() { "unknown".to_string() } else { projected.join(", ") }),
+            unused,
+            projected: format!("Projected to expire unused in the next 14 days: {}.", if projected.is_empty() { "unknown".to_string() } else { projected.join(", ") }),
             footnote,
         })
     }
