@@ -48,11 +48,6 @@ const INF: f64 = f64::INFINITY;
 const CLAUDE_WEEKLY_SELECTOR: &str = "limit:1";
 const CLAUDE_WEEKLY_KEY: &str = "__claude_weekly";
 
-pub(crate) fn common_weekly_window(w: &Value) -> bool {
-    js::truthy(js::get(Some(w), "common"))
-        && js::finite(js::get(Some(w), "durationSeconds")) == Some(WEEK_SECONDS)
-}
-
 fn replay_window(provider: Option<&str>, raw: &str, source: Option<&Value>) -> String {
     if provider != Some("claude") {
         return raw.to_string();

@@ -539,8 +539,10 @@ pub struct LedgerRow {
     pub ai: String,
     /// `row.prov` (`None` for undefined).
     pub prov: Option<Value>,
-    /// `row.quota.weekly`: used (finite) and resetAt (`NaN` unless a number).
-    pub weekly: Option<(f64, f64)>,
+    /// The main window's reading: `row.quota.main` (a window longer than a week) or else
+    /// `row.quota.weekly`, as used (finite), resetAt and length in seconds (`NaN` unless a
+    /// number; a weekly reading carries none).
+    pub main: Option<(f64, f64, f64)>,
     pub model: Option<Value>,
     pub priority: bool,
     /// `row[t] || 0` for in, cr, cw, out, rsn.
@@ -571,7 +573,9 @@ impl LedgerRow {
                 v
             }
         };
-        let weekly = js::get(js::get(r, "quota"), "weekly");
+        let quota = js::get(r, "quota");
+        let main = js::get(quota, "main").filter(|m| js::truthy(Some(m)));
+        let weekly = main.or_else(|| js::get(quota, "weekly"));
         LedgerRow {
             at: js::date_parse_value(js::get(r, "at")),
             at_text: js::to_string(js::get(r, "at")),
@@ -581,11 +585,12 @@ impl LedgerRow {
                 .map(|v| js::to_string(Some(v))),
             ai: js::coalesce([js::get(r, "ai")]).map_or(String::new(), |v| js::to_string(Some(v))),
             prov: js::get(r, "prov").cloned(),
-            weekly: if js::truthy(weekly) {
+            main: if js::truthy(weekly) {
                 js::finite(js::get(weekly, "used")).map(|used| {
                     (
                         used,
                         js::number(js::coalesce([js::get(weekly, "resetAt")])).unwrap_or(f64::NAN),
+                        js::finite(js::get(weekly, "seconds")).unwrap_or(f64::NAN),
                     )
                 })
             } else {
@@ -611,18 +616,22 @@ impl LedgerRow {
 
 // --- quota observations --------------------------------------------------------------------
 
-/// One reading of an account's weekly window.
+/// One reading of an account's main window (weekly, or 30-day on such a plan).
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub at: f64,
     pub used: f64,
     pub reset_at: f64,
+    /// The window's length (`NaN` when the reading did not say, which is a weekly one).
+    pub seconds: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Increment {
     pub at: f64,
     pub percent: f64,
+    /// The length of the window the percentage is of (`NaN`: weekly).
+    pub seconds: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -632,6 +641,14 @@ pub struct WindowEnd {
     /// The previous reading's reset time (`NaN` when it had none).
     pub ended_at: f64,
     pub early: bool,
+    /// The ended window's length (`NaN`: weekly).
+    pub seconds: f64,
+}
+
+/// Units in `percent` of a window of `seconds` (`NaN`: weekly) for an account of plan
+/// weight `w`, which is an allowance per week.
+fn window_units(w: f64, percent: f64, seconds: f64) -> f64 {
+    plan_weight::window_units(w, seconds.is_finite().then_some(seconds)) * percent / 100.0
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -663,12 +680,15 @@ pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
             let moved = o.reset_at.is_finite()
                 && p.reset_at.is_finite()
                 && (o.reset_at - p.reset_at).abs() > RESET_JITTER_MS;
-            if moved {
+            // A plan that changes window length (weekly to 30-day) ends the old window.
+            let resized = o.seconds.is_finite() && p.seconds.is_finite() && o.seconds != p.seconds;
+            if moved || resized {
                 out.window_ends.push(WindowEnd {
                     at: o.at,
                     last_used: high,
                     ended_at: p.reset_at,
                     early: p.reset_at.is_finite() && o.at < p.reset_at - RESET_JITTER_MS,
+                    seconds: p.seconds,
                 });
                 high = o.used;
             } else if o.used <= high - REFILL_MIN_DROP {
@@ -682,6 +702,7 @@ pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
                 out.increments.push(Increment {
                     at: o.at,
                     percent: o.used - high,
+                    seconds: o.seconds,
                 });
                 high = o.used;
             }
@@ -1189,10 +1210,10 @@ pub fn build_usage_reports(
         if !has_acct {
             unattributed += 1.0;
         }
-        if let (true, Some((used, reset_at))) = (has_acct, row.weekly) {
+        if let (true, Some((used, reset_at, seconds))) = (has_acct, row.main) {
             header_streams
                 .entry(acct.as_deref().unwrap(), Vec::new)
-                .push(Reading { at, used, reset_at });
+                .push(Reading { at, used, reset_at, seconds });
         }
         let cost = cost_of(&row, prices);
         let unpriced_request = if cost.is_none() { 1.0 } else { 0.0 };
@@ -1337,12 +1358,9 @@ pub fn build_usage_reports(
         }
     }
 
-    // Sample streams (weekly all-models window per provider) per account.
+    // Sample streams of each account's main window (weekly, or 30-day on such a plan). A
+    // versioned sample says its window's length; an older one is the weekly window by id.
     let mut sample_streams: Ordered<Vec<Reading>> = Ordered::default();
-    // An account's main window when it is longer than a week (a 30-day Codex plan), per
-    // account and window length. Plan weights are weekly allowances, so these feed only the
-    // waste measure, sized as the forecast sizes their supply: one weight per window.
-    let mut long_streams: Ordered<Vec<Reading>> = Ordered::default();
     for sample in samples {
         let s = Some(sample);
         let weekly = match js::get(s, "provider").and_then(Value::as_str) {
@@ -1351,14 +1369,10 @@ pub fn build_usage_reports(
             _ => continue,
         };
         let versioned = sample.get(FIELD).is_some();
-        let weekly_match = if versioned {
-            crate::forecast::common_weekly_window(sample)
+        let main = if versioned {
+            crate::quota::is_main_window(sample)
         } else { js::get(s, "window").and_then(Value::as_str) == Some(weekly) };
-        let long = versioned
-            && !weekly_match
-            && js::truthy(js::get(s, "common"))
-            && js::finite(js::get(s, "durationSeconds")).is_some_and(|d| d > crate::quota::WEEK_SECONDS);
-        if !weekly_match && !long {
+        if !main {
             continue;
         }
         let at = js::date_parse_value(js::get(s, "at"));
@@ -1372,31 +1386,16 @@ pub fn build_usage_reports(
             at,
             used,
             reset_at: js::to_number(js::get(s, "resetAt")),
+            seconds: if versioned { js::finite(js::get(s, "durationSeconds")).unwrap_or(f64::NAN) } else { f64::NAN },
         };
-        let id = text(js::get(s, "accountId"));
-        if long {
-            let seconds = js::finite(js::get(s, "durationSeconds")).unwrap_or(f64::NAN);
-            long_streams.entry(&format!("{id}|{}", js::number_to_string(seconds)), Vec::new).push(reading);
-        } else {
-            sample_streams.entry(&id, Vec::new).push(reading);
-        }
+        sample_streams.entry(&text(js::get(s, "accountId")), Vec::new).push(reading);
     }
     for (_, list) in sample_streams
         .items
         .iter_mut()
         .chain(header_streams.items.iter_mut())
-        .chain(long_streams.items.iter_mut())
     {
         js::sort_by(list, |a, b| a.at - b.at);
-    }
-    let mut long_ends: HashMap<String, Vec<(WindowEnd, f64)>> = HashMap::new();
-    for (key, list) in long_streams.iter() {
-        let Some((id, seconds)) = key.rsplit_once('|') else { continue };
-        let seconds = seconds.parse::<f64>().unwrap_or(f64::NAN);
-        long_ends
-            .entry(id.to_string())
-            .or_default()
-            .extend(history.increments(id, list).window_ends.into_iter().map(|e| (e, seconds)));
     }
 
     let mut ids: Vec<String> = Vec::new();
@@ -1454,7 +1453,7 @@ pub fn build_usage_reports(
             }
             let Some(w) = weight_at(id, &provider, inc.at) else { continue };
             cell_of(&mut cells, &provider, id, (inc.at / bucket_ms).floor()).units +=
-                (w * inc.percent) / 100.0;
+                window_units(w, inc.percent, inc.seconds);
         }
     }
     // The newest bucket is still filling; quota reads lag requests within it.
@@ -1663,6 +1662,7 @@ pub fn build_usage_reports(
             at,
             used,
             reset_at: js::finite(js::get(s, "resetAt")).unwrap_or(f64::NAN),
+            seconds: js::finite(js::get(s, "durationSeconds")).unwrap_or(f64::NAN),
         });
     }
     struct Limit<'v> {
@@ -1756,7 +1756,7 @@ pub fn build_usage_reports(
                     js::number_to_string((inc.at / bucket_ms).floor())
                 );
                 if let Some(w) = weight_at(id, &provider, inc.at) {
-                    *units.entry(key).or_insert(0.0) += w * inc.percent / 100.0;
+                    *units.entry(key).or_insert(0.0) += window_units(w, inc.percent, inc.seconds);
                 }
             }
         }
@@ -2070,7 +2070,7 @@ pub fn build_usage_reports(
                 .filter(|i| i.at >= window_start).filter_map(|i| {
                     let weight = weight_at(&id, &provider, i.at);
                     missing |= weight.is_none();
-                    weight.map(|w| w * i.percent / 100.0)
+                    weight.map(|w| window_units(w, i.percent, i.seconds))
                 }).sum();
             let used_units = if !history.versioned.contains(provider.as_str()) {
                 current_weight.unwrap_or(f64::NAN) * used_percent / 100.0
@@ -2422,25 +2422,22 @@ pub fn build_usage_reports(
         "unattributedRequests": unattributed_value,
     });
 
-    // Waste: weekly quota left when a window ended naturally (samples), over the waste window.
+    // Waste: main-window quota left when a window ended naturally (samples), over the waste
+    // window. A window holds its plan weight per week of its length.
     let waste: Vec<Value> = accounts
         .iter()
         .map(|a| {
             let id = text(js::get(Some(a), "id"));
             let provider = text(js::get(Some(a), "provider"));
             let usage = account_usage.get(&id);
-            // Weekly ends carry no length; a longer main window's carry its own.
-            let mut ends: Vec<(&WindowEnd, Option<f64>)> = usage
+            let ends: Vec<&WindowEnd> = usage
                 .map(|u| u.window_ends.as_slice())
                 .unwrap_or(&[])
                 .iter()
-                .map(|e| (e, None))
-                .chain(long_ends.get(&id).into_iter().flatten().map(|(e, s)| (e, Some(*s))))
-                .filter(|(e, _)| {
+                .filter(|e| {
                     e.at >= waste_from && !e.early && !(provider == "codex" && e.last_used <= 0.0)
                 })
                 .collect();
-            ends.sort_by(|a, b| a.0.at.total_cmp(&b.0.at));
             let refills = usage
                 .map(|u| u.refills.as_slice())
                 .unwrap_or(&[])
@@ -2457,13 +2454,13 @@ pub fn build_usage_reports(
             // quota left before its plan's weight was recorded cannot be sized: it is counted
             // apart rather than turning the whole account's total unknown.
             let mut unmeasured = 0;
-            let unused = ends.iter().fold(0.0, |s, (e, _)| {
+            let unused = ends.iter().fold(0.0, |s, e| {
                 let left = js::max([0.0, 100.0 - e.last_used]);
                 if left == 0.0 {
                     return s;
                 }
                 match weight_at(&id, &provider, e.at) {
-                    Some(w) => s + (w * left) / 100.0,
+                    Some(w) => s + window_units(w, left, e.seconds),
                     None => {
                         unmeasured += 1;
                         s
@@ -2478,10 +2475,11 @@ pub fn build_usage_reports(
                 "ends".into(),
                 Value::Array(
                     ends.iter()
-                        .map(|(e, seconds)| {
+                        .map(|e| {
                             let mut end = json!({ "at": js::iso(e.at), "lastUsedPercent": e.last_used });
-                            if let Some(s) = seconds {
-                                end["durationSeconds"] = json!(s);
+                            // Weekly ends carry no length; a longer main window's carry its own.
+                            if e.seconds.is_finite() && e.seconds != crate::quota::WEEK_SECONDS {
+                                end["durationSeconds"] = js::number_value(e.seconds);
                             }
                             end
                         })

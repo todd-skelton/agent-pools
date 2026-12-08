@@ -18836,7 +18836,14 @@
     "out": 50,
     "rsn": 20,
     "q": "fallback",
-    "rid": "8241b157"
+    "rid": "8241b157",
+    "quota": {
+     "main": {
+      "used": 11,
+      "resetAt": null,
+      "seconds": 1200000
+     }
+    }
    }
   },
   {
@@ -18898,7 +18905,14 @@
     "out": 50,
     "rsn": 20,
     "q": "fallback",
-    "rid": "8241b157"
+    "rid": "8241b157",
+    "quota": {
+     "main": {
+      "used": 11,
+      "resetAt": null,
+      "seconds": 1200000
+     }
+    }
    }
   },
   {
@@ -18965,7 +18979,14 @@
     "out": 50,
     "rsn": 20,
     "q": "fallback",
-    "rid": "8241b157"
+    "rid": "8241b157",
+    "quota": {
+     "main": {
+      "used": 11,
+      "resetAt": null,
+      "seconds": 1200000
+     }
+    }
    }
   },
   {
@@ -19032,7 +19053,14 @@
     "out": 50,
     "rsn": 20,
     "q": "fallback",
-    "rid": "8241b157"
+    "rid": "8241b157",
+    "quota": {
+     "main": {
+      "used": 11,
+      "resetAt": null,
+      "seconds": 1200000
+     }
+    }
    }
   },
   {

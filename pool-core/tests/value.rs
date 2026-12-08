@@ -188,6 +188,7 @@ fn quota_increments() {
                 at: untag(&o["at"]),
                 used: untag(&o["used"]),
                 reset_at: untag(&o["resetAt"]),
+                seconds: f64::NAN,
             })
             .collect();
         let q = value::quota_increments(&stream);
@@ -419,7 +420,45 @@ fn waste_counts_a_thirty_day_window_like_a_weekly_one() {
     let r = coverage_report(&[], &samples, &accounts, at, json!({}));
     let w = r["waste"]["measured"].as_array().unwrap().iter().find(|w| w["id"] == "codex-month").unwrap().clone();
     assert_eq!(w["windowsEnded"], 1, "{w}");
-    assert_eq!(w["unusedUnits"], 8.0, "{w}"); // 20 units x 40% left, as the forecast sizes the window
+    // A plan weight is per week: the 30-day window held 20 x 30/7 units, 40% of them left.
+    assert_eq!(w["unusedUnits"], 34.2857, "{w}");
     assert_eq!(w["ends"][0]["lastUsedPercent"], 60.0, "{w}");
     assert_eq!(w["ends"][0]["durationSeconds"], 2_592_000.0, "{w}");
+}
+
+#[test]
+fn a_switch_to_a_thirty_day_window_ends_the_weekly_one_early_and_sizes_use_by_window() {
+    let now = js::date_parse("2026-12-08T12:00:00Z").unwrap();
+    let sample = |hours_ago: f64, used: i32, seconds: f64, reset_in_days: f64| json!({
+        "at": js::iso(now - hours_ago * HOUR_MS), "provider": "codex", "accountId": "codex-switch",
+        "window": "codex:primary_window", "used": used, "common": true, "durationSeconds": seconds,
+        "resetAt": now + reset_in_days * 24.0 * HOUR_MS,
+        "weeklyPlanWeight": { "plan": "pro", "weight": 20, "source": "tier-estimate" },
+    });
+    let samples = [
+        sample(5.0, 30, 604_800.0, 3.0),
+        sample(4.0, 40, 604_800.0, 3.0),
+        // The plan moves to a 30-day window three days before the weekly one would have reset.
+        sample(3.0, 0, 2_592_000.0, 30.0),
+        sample(2.0, 5, 2_592_000.0, 30.0),
+    ];
+    let accounts = [json!({ "id": "codex-switch", "provider": "codex",
+        "weeklyPlanWeight": { "plan": "pro", "weight": 20, "source": "tier-estimate" } })];
+    let r = coverage_report(&[], &samples, &accounts, now, json!({}));
+    let w = r["waste"]["measured"].as_array().unwrap().iter().find(|w| w["id"] == "codex-switch").unwrap().clone();
+    assert_eq!(w["windowsEnded"], 0, "a window cut short by a plan change expired nothing: {w}");
+    let row = r["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "codex-switch").unwrap().clone();
+    // 10% of a 20-unit week, then 5% of a 20 x 30/7-unit month.
+    assert_eq!(row["knownQuotaUnitsUsed"], 6.2857, "{row}");
+}
+
+#[test]
+fn ledger_rows_keep_a_thirty_day_header_reading_with_its_length() {
+    let headers = json!({ "X-Codex-Primary-Used-Percent": ["12"], "X-Codex-Primary-Window-Minutes": ["43200"],
+        "X-Codex-Primary-Reset-At": ["1799348249"] });
+    let q = pool_core::ledger::quota_from_headers("codex", Some(&headers)).unwrap();
+    assert!(q.get("weekly").is_none(), "{q}");
+    assert_eq!(q["main"]["seconds"], 2_592_000.0, "{q}");
+    let row = LedgerRow::from_value(&json!({ "at": "2026-12-08T00:00:00Z", "acct": "a", "quota": q }));
+    assert_eq!(row.main.map(|m| (m.0, m.2)), Some((12.0, 2_592_000.0)));
 }

@@ -127,6 +127,11 @@ pub fn quota_from_headers(provider: &str, headers: Option<&Value>) -> Option<Val
                     out.insert("weekly".into(), reading);
                 } else if minutes < 10080.0 {
                     out.insert("short".into(), reading);
+                } else {
+                    // A main window longer than a week (a 30-day plan) carries its length.
+                    let mut reading = reading;
+                    reading["seconds"] = js::number_value(minutes * 60.0);
+                    out.insert("main".into(), reading);
                 }
             }
         }

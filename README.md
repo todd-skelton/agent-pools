@@ -114,8 +114,10 @@ A plan weight is an allowance per week. An account's main window is its all-mode
 a week or longer, so a 30-day window (a Codex plan on monthly windows) holds 30/7 weights. The
 forecast converts that window's percentages at this size for both supply and demand, so its
 natural supply per hour matches a weekly account's, and `weightedAccounts` still sums plan
-weights. The value report's waste still counts a 30-day end at one weight, and its end carries
-`durationSeconds`; its quota-rate fits read weekly windows only.
+weights. The value report sizes it the same way for quota used, the quota-rate fits and waste,
+and a 30-day end in `waste.measured` carries `durationSeconds`. The request ledger keeps a Codex
+header reading for a window longer than a week as `quota.main`, with its length in `seconds`. A
+plan change that shortens or lengthens the window ends the old one early, so it is not waste.
 Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
 5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
 The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)
