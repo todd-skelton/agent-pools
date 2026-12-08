@@ -110,6 +110,9 @@ A usage sample carries the weight in force when it was read, never the account's
 so a window that ended with quota left before its weight was recorded cannot be sized. The
 value report's `waste.measured` counts such windows as `unmeasuredWindows` (present only when
 there are any) and leaves them out of `unusedUnits`; a window that ended full counts zero.
+A main window longer than a week (a 30-day Codex plan) counts there too, sized as the forecast
+sizes its supply (one plan weight per window), and its end carries `durationSeconds`. Demand
+and the quota-rate fits still read weekly windows only.
 Codex Pro 100 and Pro 200 have **estimated** weights of 10 and 20, based on the prior
 5x/20x tiers and [OpenAI's allowance change](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers).
 The [Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan)

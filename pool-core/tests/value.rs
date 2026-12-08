@@ -392,3 +392,34 @@ fn waste_counts_windows_measured_before_plan_weights_were_recorded_apart() {
     assert_eq!(full["unusedUnits"], 0.0, "{full}");
     assert!(full.get("unmeasuredWindows").is_none(), "{full}");
 }
+
+#[test]
+fn waste_counts_a_thirty_day_window_like_a_weekly_one() {
+    let now = js::date_parse("2026-12-08T00:00:00Z").unwrap();
+    let day = 24.0 * HOUR_MS;
+    let month = 30.0 * day;
+    let sample = |at: f64, reset: f64, used: i32, seconds: f64| json!({
+        "at": js::iso(at), "provider": "codex", "accountId": "codex-month", "window": "codex:primary_window",
+        "used": used, "resetAt": reset, "common": true, "durationSeconds": seconds,
+        "weeklyPlanWeight": { "plan": "pro", "weight": 20, "source": "tier-estimate" },
+    });
+    let start = now - 29.0 * day;
+    let samples = [
+        // Not started: a Codex window's reset floats with each reading until first use.
+        sample(start, start + month, 0, 2_592_000.0),
+        sample(start + HOUR_MS, start + HOUR_MS + month, 0, 2_592_000.0),
+        // First use fixes the reset; the window ends 60% used.
+        sample(start + 2.0 * HOUR_MS, start + 2.0 * HOUR_MS + month, 10, 2_592_000.0),
+        sample(start + 10.0 * day, start + 2.0 * HOUR_MS + month, 60, 2_592_000.0),
+        sample(start + 2.0 * HOUR_MS + month + HOUR_MS, start + 2.0 * HOUR_MS + 2.0 * month, 0, 2_592_000.0),
+    ];
+    // Ends after `now` are not in yet: measure from a little after the end instead.
+    let at = start + 2.0 * HOUR_MS + month + 2.0 * HOUR_MS;
+    let accounts = [json!({ "id": "codex-month", "provider": "codex" })];
+    let r = coverage_report(&[], &samples, &accounts, at, json!({}));
+    let w = r["waste"]["measured"].as_array().unwrap().iter().find(|w| w["id"] == "codex-month").unwrap().clone();
+    assert_eq!(w["windowsEnded"], 1, "{w}");
+    assert_eq!(w["unusedUnits"], 8.0, "{w}"); // 20 units x 40% left, as the forecast sizes the window
+    assert_eq!(w["ends"][0]["lastUsedPercent"], 60.0, "{w}");
+    assert_eq!(w["ends"][0]["durationSeconds"], 2_592_000.0, "{w}");
+}

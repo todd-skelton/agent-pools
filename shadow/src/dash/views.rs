@@ -684,7 +684,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                         <Card>
                             <CardHeader><h2>"Quota left on the table"</h2><CardAction>{&u.unused}</CardAction></CardHeader>
                             <CardContent>
-                                <p class={Intro}>"Weekly used % when each recent window ended. Short bars are quota that expired unused."</p>
+                                <p class={Intro}>"Used % of each account's main window (weekly, or 30-day on such a plan) when it ended. Short bars are quota that expired unused."</p>
                                 <div>
                                     for e in &u.ends {
                                         <div class={EndsRow}>
