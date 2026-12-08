@@ -260,8 +260,12 @@ pub fn Attention<'a>(items: &'a [Item], names: Vec<Option<String>>, healthy: &'a
                                 <p>{&i.detail}</p>
                             </div>
                             <div class={Acts}>for a in &i.acts { <Action a={a} sm={true} /> }</div>
-                            if let Some(why) = &i.why {
-                                <details class={Why}><summary>"Why this matters"</summary><p>{why}</p></details>
+                            if i.more.is_some() || i.why.is_some() {
+                                <details class={Why}>
+                                    <summary>"Details"</summary>
+                                    if let Some(more) = &i.more { <p>{more}</p> }
+                                    if let Some(why) = &i.why { <p>{why}</p> }
+                                </details>
                             }
                         </li>
                     }
@@ -284,7 +288,10 @@ pub fn attention<'a>(items: &'a [Item], healthy: &'a [String], pname: impl Fn(&s
     html! { <Attention items={items} names={names} healthy={healthy} /> }
 }
 
-/// The overview tab: what needs attention, the two provider cards and the next 14 days.
+/// The overview tab. Its goal: at a glance, is anything wrong or about to run short, and is there
+/// something to do about it. What needs attention (one line each, the working behind
+/// "Details"), each provider's quota left, runway and accounts (the forecast's working behind
+/// "Forecast details"), and the next 14 days.
 #[component(css)]
 pub fn Overview<'a>(items: &'a [Item], names: Vec<Option<String>>, healthy: &'a [String], cards: &'a [ProviderCard], tl: &'a Timeline) -> impl Render {
     html! {
@@ -341,8 +348,15 @@ pub fn ProviderPanel<'a>(c: &'a ProviderCard) -> impl Render {
                 <Stats>
                     for s in &c.stats { <Stat label={&s.label} value={&s.value} sub={&s.sub} tone={s.tone} /> }
                 </Stats>
-                if let Some(l) = &c.ladder { <LadderBox l={l} /> }
-                if let Some(l) = &c.pace { <LadderBox l={l} /> }
+                if c.ladder.is_some() || c.pace.is_some() {
+                    <details class={More}>
+                        <summary>"Forecast details"</summary>
+                        <div class={MoreBody}>
+                            if let Some(l) = &c.ladder { <LadderBox l={l} /> }
+                            if let Some(l) = &c.pace { <LadderBox l={l} /> }
+                        </div>
+                    </details>
+                }
                 <div>
                     for a in &c.lines {
                         <div class={Acct}>
@@ -522,7 +536,8 @@ fn AcctDetail<'a>(d: &'a Detail) -> impl Render {
 }
 
 /// `accountsHtml(filter, openRow)`: a table per provider, a row per account; a row's name opens
-/// its details.
+/// its details. Its goal: each account's state, how much of each quota window it has used and
+/// when that window resets, its banked credits, and what to do about an account that needs it.
 #[component(css)]
 pub fn AccountsTab<'a>(v: &'a AccountsView) -> impl Render {
     html! {
@@ -574,7 +589,9 @@ pub fn accounts(v: &AccountsView) -> impl Render + '_ {
     html! { <AccountsTab v={v} /> }
 }
 
-/// `usageHtml()`: what the pool's use would cost at API prices against what the plans cost.
+/// `usageHtml()`: what the pool's use would cost at API prices against what the plans cost. Its
+/// goal: is the pool worth what it costs, where the usage goes, and how much quota went unused;
+/// how the figures are measured sits behind a disclosure.
 #[component(css)]
 pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
     html! {
@@ -665,7 +682,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                             </ul></CardContent>
                         </Card>
                         <Card>
-                            <CardHeader><h2>"Quota left on the table"</h2></CardHeader>
+                            <CardHeader><h2>"Quota left on the table"</h2><CardAction>{&u.unused}</CardAction></CardHeader>
                             <CardContent>
                                 <p class={Intro}>"Weekly used % when each recent window ended. Short bars are quota that expired unused."</p>
                                 <div>
@@ -682,7 +699,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                             </CardContent>
                         </Card>
                     </div>
-                    <p class={Fine}>{&u.footnote}</p>
+                    <details class={Notes}><summary>"How these figures are measured"</summary><p class={Fine}>{&u.footnote}</p></details>
                 </div>
             }
         }
@@ -705,7 +722,9 @@ fn Endpoint<'a>(path: &'a str, what: &'a str, file: Option<(&'a str, &'a str)>) 
     }
 }
 
-/// `policyHtml()`: how sessions are routed and credits used, and where agents read the data.
+/// `policyHtml()`: how sessions are routed and credits used, and where agents read the data. Its
+/// goal: what the pool does on its own, whether that automation is on, and where to change it;
+/// the agent endpoints sit behind a disclosure.
 #[component(css)]
 pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
     html! {
@@ -763,18 +782,23 @@ pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
             <div class={Wide}>
                 <Card>
                     <CardHeader><h2>"Agent access"</h2><CardAction>"read-only, no tokens"</CardAction></CardHeader>
-                    <CardContent><p class={Intro}>"Agents and scripts on this machine read the same data this page shows. From WSL use the Windows host address on port 8318."</p></CardContent>
-                    <Table>
-                        <table class={Endpoints}>
-                            <thead><tr><th class={Path}>"Endpoint"</th><th>"What it returns"</th></tr></thead>
-                            <tbody>
-                                <Endpoint path="GET http://127.0.0.1:8318/api/summary" what="One compact document: per provider cost, credits, forecast with three scenarios (resets only, banked credits, +1 credit/week) and per-account plan, price, windows and credit expiries. Start here." file={None} />
-                                <Endpoint path="GET /api/status" what="Full live pool state: accounts, windows, routing, reset journal, policies." file={None} />
-                                <Endpoint path="GET /api/capacity" what="capacity-forecast/v1 (also " file={Some(("state/capacity-forecast.json", "): states, balance signal, projections, scenarios."))} />
-                                <Endpoint path="GET /api/value" what="usage-value/v1 (also " file={Some(("state/usage-value.json", "): API-equivalent dollars, quota rates, value vs plan."))} />
-                            </tbody>
-                        </table>
-                    </Table>
+                    <CardContent>
+                        <details class={Access}>
+                            <summary>"Agents and scripts read the same data this page shows. Show the endpoints"</summary>
+                            <Table>
+                                <table class={Endpoints}>
+                                    <thead><tr><th class={Path}>"Endpoint"</th><th>"What it returns"</th></tr></thead>
+                                    <tbody>
+                                        <Endpoint path="GET /api/work" what="Capacity advice for anything that starts model work: each provider's mode (burn, pace, idle) and spare rate. Read it before sizing new work; POST declares a body of work." file={None} />
+                                        <Endpoint path="GET /api/summary" what="One compact document: per provider cost, credits, forecast with three scenarios (resets only, banked credits, +1 credit/week) and per-account plan, price, windows and credit expiries. Start here for reports." file={None} />
+                                        <Endpoint path="GET /api/status" what="Full live pool state: accounts, windows, routing, reset journal, policies." file={None} />
+                                        <Endpoint path="GET /api/capacity" what="capacity-forecast/v1 (also " file={Some(("state/capacity-forecast.json", "): states, balance signal, projections, scenarios."))} />
+                                        <Endpoint path="GET /api/value" what="usage-value/v1 (also " file={Some(("state/usage-value.json", "): API-equivalent dollars, quota rates, value vs plan."))} />
+                                    </tbody>
+                                </table>
+                            </Table>
+                        </details>
+                    </CardContent>
                 </Card>
             </div>
         </div>

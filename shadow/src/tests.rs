@@ -110,6 +110,10 @@ fn guided_forecast_parity_summary_and_dashboard_show_the_same_advisory_contract(
         assert!(html.contains(text), "dashboard shows {text}");
     }
     assert!(!html.contains("Most usable"));
+    // The working sits behind a closed disclosure, not in the card's glance.
+    let open = html.find(">Forecast details<").expect("forecast disclosure");
+    assert!(html[..open].contains("<details"));
+    assert!(open < html.find("Reset and refill guidance").unwrap());
 }
 
 #[test]
@@ -135,6 +139,29 @@ fn dashboard_uses_current_plan_before_value_report_catches_up() {
     let doc = render(pool, serde_json::json!({"codex:pro":null}));
     assert!(doc["accounts"].as_str().unwrap().contains("Unknown weekly allowance"));
     assert!(!doc["prov-codex"].as_str().unwrap().contains("No shortfall"));
+}
+
+#[test]
+fn quota_left_on_the_table_never_reports_an_unmeasured_amount_as_none() {
+    let mut pool = read("inputs/pool-state.json");
+    for a in pool["accounts"].as_array_mut().unwrap() {
+        a[pool_core::plan_weight::FIELD] = pool_core::plan_weight::resolve(a, &serde_json::json!({}));
+    }
+    let now = pool_core::js::date_parse_value(read("inputs/manifest.json").get("now"));
+    let render = |value: Value| {
+        let data = crate::dash::Data { s: pool.clone().into(), v: Some(value.into()), now,
+            z: crate::dash::fmt::Zone::from_env(), writable: false, signin: None, service: false };
+        crate::dash::fragments(&data, None, None)["usage"].as_str().unwrap().to_owned()
+    };
+    let mut value = read("outputs/value/deployed.json");
+    assert!(render(value.clone()).contains(">0.67 acct-weeks expired unused<"));
+    value["waste"]["measured"][0]["unusedUnits"] = Value::Null;
+    assert!(render(value.clone()).contains(">0.45 acct-weeks expired unused; 1 account not measured<"));
+    for w in value["waste"]["measured"].as_array_mut().unwrap() {
+        w["unusedUnits"] = Value::Null;
+    }
+    let page = render(value);
+    assert!(page.contains(">amount not measured<") && !page.contains("none expired unused") && !page.contains(">none<"));
 }
 
 #[test]
@@ -1289,6 +1316,9 @@ async fn account_usage_lists_each_reported_window_with_its_reset() {
     }
     let claude = pool["accounts"].as_array_mut().unwrap().iter_mut().find(|a| a["provider"] == "claude").unwrap();
     claude["modelCreditCount"] = serde_json::json!(1);
+    // Draining the soonest-reset account is routing at work, not something to attend to.
+    let weekly = claude["quotaWindows"].as_array_mut().unwrap().iter_mut().find(|w| w["durationSeconds"] == 604_800 && w["common"] == true).expect("a weekly window");
+    weekly["used"] = serde_json::json!(90);
     let codex = pool["accounts"].as_array_mut().unwrap().iter_mut().find(|a| a["provider"] == "codex").unwrap();
     let w = &mut codex["quotaWindows"][0];
     w["label"] = serde_json::json!("720-hour");
@@ -1313,6 +1343,11 @@ async fn account_usage_lists_each_reported_window_with_its_reset() {
     assert!(overview.contains("title=\"30-day reset ") && overview.contains("title=\"Weekly reset "), "the window's reset by name");
     assert!(!overview.contains(">no refills<") && !overview.contains(">no resets<"), "no empty credit notes");
     assert!(overview.contains("Following weekly reset") && !overview.contains("Following 30-day reset"), "a 30-day window repeats monthly, not weekly");
+    assert!(!overview.contains("% of its weekly limit") && !overview.contains("Expected: it resets soonest"), "no item for an account draining as designed");
     let (_, policy) = get(router(&t), "/policy").await;
     assert!(policy.contains("natural reset is furthest away") && !policy.contains("weekly window resets soonest"));
+    // The agent endpoints are reference: closed until asked for.
+    let open = policy.find("Show the endpoints").expect("endpoint disclosure");
+    assert!(policy[..open].rfind("<details").is_some_and(|d| policy[..open].rfind("</details>").is_none_or(|e| e < d)));
+    assert!(policy.contains("GET /api/work") && !policy.contains("127.0.0.1:8318"));
 }

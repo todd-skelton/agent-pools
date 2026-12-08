@@ -16,7 +16,9 @@
 .setting > dt { color: var(--muted-foreground); }
 .setting > dd { margin: 0; }
 .bad { color: var(--destructive); }
-.intro { margin: 0; font-size: 13px; color: var(--muted-foreground); }
+.access > summary { width: max-content; max-width: 100%; font-size: 13px; color: var(--muted-foreground); cursor: pointer; }
+.access > summary:hover { color: var(--foreground); }
+.access[open] > summary { margin-bottom: 10px; }
 .endpoints { table-layout: fixed; }
 .path { width: 34%; }
 .endpoints .wrap { white-space: normal; }
