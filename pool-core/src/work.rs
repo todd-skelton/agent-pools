@@ -29,8 +29,8 @@ const HOUR: f64 = 3_600_000.0;
 pub const ACTIVE_FOR_MS: f64 = 2.0 * HOUR;
 /// The shortest declared run used as a cost sample.
 const MIN_SAMPLE_HOURS: f64 = 0.05;
-/// How far a root's sessions may start before or end after a declared run and still be that
-/// run's own (a lane is declared a moment before or after its session starts).
+/// How far a root may start before a declaration for routing-attempt calibration, which uses
+/// session hours rather than declared hours.
 pub const ROOT_SLACK_MS: f64 = 15.0 * 60_000.0;
 /// A forecast `pace` older than this is not used as a target.
 const PACE_FRESH_MS: f64 = 15.0 * 60_000.0;
@@ -201,6 +201,7 @@ struct Root {
     units: Option<f64>,
     first_at: f64,
     last_at: f64,
+    complete_span: bool,
 }
 
 fn roots(sessions: Option<&Value>, provider: &str) -> HashMap<String, Root> {
@@ -217,8 +218,11 @@ fn roots(sessions: Option<&Value>, provider: &str) -> HashMap<String, Root> {
         };
         let Some(root) = s.get("rootSid").or(s.get("sid")).and_then(Value::as_str) else { continue };
         let (first, last) = (js::date_parse_value(s.get("firstAt")), js::date_parse_value(s.get("lastAt")));
-        let r = out.entry(root.to_string()).or_insert(Root { units: Some(0.0), first_at: f64::INFINITY, last_at: f64::NEG_INFINITY });
+        let r = out.entry(root.to_string()).or_insert(Root {
+            units: Some(0.0), first_at: f64::INFINITY, last_at: f64::NEG_INFINITY, complete_span: true,
+        });
         r.units = r.units.zip(units).map(|(a, b)| a + b);
+        r.complete_span &= first.is_finite() && last.is_finite() && first <= last;
         if first.is_finite() { r.first_at = r.first_at.min(first); }
         if last.is_finite() { r.last_at = r.last_at.max(last); }
     }
@@ -394,9 +398,9 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
             if !whole_run_seen {
                 continue;
             }
-            // A root active well before or after the declared run (the coordinating session a
-            // lane was started from) holds other work's usage too.
-            if !(root.first_at >= d.started_at - ROOT_SLACK_MS && root.last_at <= end + ROOT_SLACK_MS) {
+            // Each session row contains aggregate usage; its units cannot be sliced at the
+            // declaration boundary or safely attributed when either timestamp is unknown.
+            if !root.complete_span || root.first_at < d.started_at || root.last_at > end {
                 outside_excluded += 1;
                 continue;
             }
@@ -543,7 +547,7 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
             "mode pace: spareUnitsPerHour = targetUnitsPerHour - observedUnitsPerHour (all traffic, every project) - pendingUnitsPerHour (running declared work the usage report has not seen yet, at its kind's measured cost). It can be negative.",
             "conservativeSpareUnitsPerHour = spareUnitsPerHour - pendingEstimatedUnitsPerHour: the unseen running work with no measured cost of its own (pendingUnknown) counted at the costliest measured kind with its model and effort, else the costliest measured kind on the provider (each running entry's estimateBasis). Null when spare is, or when nothing is measured to estimate from (pendingUnestimated).",
             "mode idle: the schedule expects no quota until `until`. unknown: see reason; missing or stale data is not spare capacity.",
-            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name holds all of their usage and gives no sample (sharedRootSamplesExcluded), nor does one active more than 15 minutes before or after the declared run, such as the session a lane was started from (rootOutsideRunSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
+            "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name gives no sample (sharedRootSamplesExcluded), nor does one with any session missing valid timestamps or active outside the declared run (rootOutsideRunSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
             "A lane may run under either provider's client whatever it declares: its usage is measured where its rootSid's sessions are (running[].rootProvider, in whose units unitsSoFar is), and a cost sample is listed under that provider.",
             "Units are baseline weekly allowances within a provider, the forecast's units."
         ],
