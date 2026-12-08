@@ -10,7 +10,7 @@
 use crate::js;
 use crate::plan_weight::{self, FIELD};
 use crate::providers::{self, Redemption};
-use crate::quota::WEEK_SECONDS;
+use crate::quota::{is_main_window, WEEK_SECONDS};
 use crate::resets::ResetPolicy;
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
@@ -57,7 +57,7 @@ fn replay_window(provider: Option<&str>, raw: &str, source: Option<&Value>) -> S
     if provider != Some("claude") {
         return raw.to_string();
     }
-    if source.is_some_and(common_weekly_window) {
+    if source.is_some_and(is_main_window) {
         CLAUDE_WEEKLY_KEY.to_string()
     } else {
         raw.to_string()
@@ -334,7 +334,7 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             .and_then(|ws| ws.iter().find(|w| js::get(Some(w), "id").and_then(Value::as_str) == Some(raw_window))));
         let plan_units = stamped.and_then(plan_weight::units);
         let window = if stamped.is_some() && provider.and_then(Value::as_str) == Some("codex") && sample["common"] == true {
-            if common_weekly_window(sample) { "codex:primary_window" } else { "__codex_nonweekly" }.to_string()
+            if is_main_window(sample) { "codex:primary_window" } else { "__codex_short" }.to_string()
         } else {
             replay_window(provider.and_then(Value::as_str), raw_window, source)
         };
@@ -353,7 +353,7 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
         if let Some(p) = provider.and_then(Value::as_str) {
             if segment.is_some() {
                 out.recovered_hours.entry(p.to_owned()).or_default();
-            } else if plan_units.is_some() && common_weekly_window(sample) {
+            } else if plan_units.is_some() && is_main_window(sample) {
                 out.native_from.entry(p.to_owned()).or_insert(hour);
             }
         }
@@ -404,7 +404,8 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
                 at,
                 provider: provider_s,
                 window: window.clone(),
-                units: (weight * delta) / 100.0,
+                // Percent of this sample's own window: a 30-day window holds 30/7 weekly weights.
+                units: (plan_weight::window_units(weight, js::finite(js::get(s, "durationSeconds"))) * delta) / 100.0,
             });
         }
     }
@@ -627,9 +628,9 @@ pub fn supply_for(
             let w = windows.iter().find(|x| {
                 let x = Some(*x);
                 let selected = if semantic_weekly && a.and_then(|a| a.get(FIELD)).is_some() {
-                    x.is_some_and(common_weekly_window)
+                    x.is_some_and(is_main_window)
                 } else if semantic_weekly && provider == "claude" && window == CLAUDE_WEEKLY_SELECTOR {
-                    x.is_some_and(common_weekly_window)
+                    x.is_some_and(is_main_window)
                 } else if provider == "claude" && !semantic_weekly {
                     !js::truthy(js::get(x, "common"))
                         && js::get(x, "id").and_then(Value::as_str) == Some(window)
@@ -683,7 +684,7 @@ pub fn supply_for(
                 windows
                     .iter()
                     .filter_map(|cap| {
-                        if common_weekly_window(cap) {
+                        if is_main_window(cap) {
                             return None;
                         }
                         let duration = js::finite(js::get(Some(cap), "durationSeconds"))?;
@@ -708,15 +709,18 @@ pub fn supply_for(
             } else {
                 Vec::new()
             };
+            let duration = js::finite(js::get(w, "durationSeconds")).unwrap();
+            let plan = match a.and_then(|a| a.get(FIELD)) {
+                Some(stamp) => plan_weight::units(stamp)?,
+                None => capacity_weight(provider, &id, weights),
+            };
             Some(Supply {
-                weight: match a.and_then(|a| a.get(FIELD)) {
-                    Some(stamp) => plan_weight::units(stamp)?,
-                    None => capacity_weight(provider, &id, weights),
-                },
+                // Units this window holds; natural supply per hour stays plan weight / week.
+                weight: plan_weight::window_units(plan, Some(duration)),
                 id,
                 used,
                 reset_at: js::finite(js::get(w, "resetAt")),
-                period_ms: js::finite(js::get(w, "durationSeconds")).unwrap() * 1000.0,
+                period_ms: duration * 1000.0,
                 first_use,
                 floating: first_use && used == 0.0,
                 refill: refills(provider),
@@ -1070,6 +1074,11 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
         .fold(0.0, |s, a| s + a.weight * a.credits.len() as f64);
     r.wasted_units = r.expiring_units + r.credit_units_expired;
     r
+}
+
+/// An account's plan weight (units per week) from its window's units.
+fn plan_weight_of(a: &Supply) -> f64 {
+    a.weight / (a.period_ms / (WEEK_SECONDS * 1000.0))
 }
 
 fn natural_units_per_hour(supply: &[Supply]) -> f64 {
@@ -2164,7 +2173,7 @@ fn forecast_class(
         "supply".into(),
         json!({
             "accounts": supply.len(),
-            "weightedAccounts": round_d(supply.iter().fold(0.0, |s, a| s + a.weight), 3),
+            "weightedAccounts": round_d(supply.iter().fold(0.0, |s, a| s + plan_weight_of(a)), 3),
             "remainingUnits": round_d(remaining_units, 3),
             "naturalUnitsPerHour": round_d(natural_supply, 5),
             "nextRefillAt": truthy_time(natural_refills.first().copied()),

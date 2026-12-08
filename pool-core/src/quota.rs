@@ -7,6 +7,14 @@ use serde_json::Value;
 
 pub const WEEK_SECONDS: f64 = 604_800.0;
 
+/// An account's main window: the all-models window that holds its plan's allowance, a week
+/// or longer (weekly, or 30-day on such a plan). Shorter all-models windows, such as the
+/// five-hour session, gate the same allowance rather than add to it.
+pub fn is_main_window(w: &Value) -> bool {
+    js::truthy(js::get(Some(w), "common"))
+        && js::finite(js::get(Some(w), "durationSeconds")).is_some_and(|d| d >= WEEK_SECONDS)
+}
+
 /// One quota window. `scope`, `label` and `durationSeconds` are whatever the payload held
 /// (normally a string, a string and a number), as the JavaScript passes them through.
 #[derive(Clone, Debug, PartialEq, Serialize)]

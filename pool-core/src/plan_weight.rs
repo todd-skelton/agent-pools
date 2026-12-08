@@ -33,6 +33,15 @@ pub fn roster_basis(accounts: &[Value]) -> Option<Value> {
     (!catalog.is_empty()).then_some(Value::Object(catalog))
 }
 
+/// The units one window holds. A plan weight is an allowance per week, so a 30-day window
+/// holds 30/7 of it and an account's natural supply per hour does not depend on its window.
+pub fn window_units(weight: f64, duration_seconds: Option<f64>) -> f64 {
+    match duration_seconds {
+        Some(d) if d.is_finite() && d > 0.0 => weight * (d / crate::quota::WEEK_SECONDS),
+        _ => weight,
+    }
+}
+
 pub fn units(stamp: &Value) -> Option<f64> {
     stamp["weight"]
         .as_f64()
