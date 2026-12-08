@@ -16,6 +16,11 @@ const DAY_MS: f64 = 24.0 * HOUR_MS;
 /// Codex resets only: an account whose own refill is under a day away keeps its credit.
 pub const EARLY_MIN_REFILL_MS: f64 = DAY_MS;
 
+/// How far short of a full window a Codex reset may read and still be the floating reset of a
+/// window that has not started. Usage is read every two minutes, so this covers read latency
+/// and clock skew, and releases a started window whose use still rounds to 0% within minutes.
+pub const NOT_STARTED_SLACK_MS: f64 = 10.0 * 60_000.0;
+
 /// Only a listed, dated general reset can drive dispatch. Do not use a credit
 /// count, a model grant, or the forecast's extrapolated inventory here.
 pub(crate) fn live_reset_expiry(a: &Value) -> Option<f64> {
@@ -60,6 +65,8 @@ pub struct Window {
     pub common: bool,
     pub duration_seconds: Option<f64>,
     pub used: Option<f64>,
+    /// `resetAt` in milliseconds, when a finite number.
+    pub reset_at: Option<f64>,
 }
 
 fn rows(ws: Option<&Value>) -> Vec<Window> {
@@ -70,6 +77,7 @@ fn rows(ws: Option<&Value>) -> Vec<Window> {
                 common: js::truthy(js::get(Some(w), "common")),
                 duration_seconds: js::number(js::get(Some(w), "durationSeconds")),
                 used: js::number(js::get(Some(w), "used")),
+                reset_at: js::finite(js::get(Some(w), "resetAt")),
             })
             .collect(),
         _ => Vec::new(),
@@ -126,6 +134,18 @@ impl Account {
     fn all_model_used(&self) -> Option<f64> {
         let main: Vec<f64> = self.main().map(|w| w.used.filter(|u| u.is_finite())).collect::<Option<_>>()?;
         main.into_iter().reduce(f64::max)
+    }
+
+    /// A Codex window starts its clock on first use; until then it reads 0% used and its reset
+    /// floats a full window ahead of each reading. Every main window must read that way.
+    fn window_not_started(&self, now: f64) -> bool {
+        let mut main = self.main().peekable();
+        self.provider.as_deref() == Some("codex")
+            && main.peek().is_some()
+            && main.all(|w| {
+                let (Some(d), Some(reset)) = (w.duration_seconds, w.reset_at) else { return false };
+                w.used == Some(0.0) && reset - now >= d * 1000.0 - NOT_STARTED_SLACK_MS
+            })
     }
 
     /// Out of some model's cap (and so unable to serve that model) though perhaps not out of
@@ -296,13 +316,17 @@ pub fn rank_accounts<'a>(
     out
 }
 
-/// Reset dispatch is only a preference for new work, never for redeeming.
-pub fn rank_new_sessions<'a>(accounts: &'a [Account], plan: Option<&HashMap<String, f64>>) -> Vec<&'a Account> {
+/// The order new sessions are routed in. An available Codex account whose window has not
+/// started goes first: its clock only runs once used, so the first session starts it and the
+/// account drops back to its drain order on the next reading. Then reset dispatch, which is
+/// only a preference for new work, never for redeeming.
+pub fn rank_new_sessions<'a>(accounts: &'a [Account], plan: Option<&HashMap<String, f64>>, now: f64) -> Vec<&'a Account> {
     let mut order = rank_accounts(accounts, plan);
-    if let Some(plan) = plan {
-        order.sort_by_key(|a| !(a.provider.as_deref() == Some("codex")
-            && a.status_is(&["available"]) && plan.contains_key(&a.id)));
-    }
+    order.sort_by_key(|a| {
+        let ready = a.provider.as_deref() == Some("codex") && a.status_is(&["available"]);
+        let dispatch = ready && plan.is_some_and(|p| p.contains_key(&a.id));
+        (!(ready && a.window_not_started(now)), !dispatch)
+    });
     order
 }
 
@@ -700,6 +724,52 @@ mod model_credit_tests {
         let pool = [account("a", 12.0, 100.0, Some(FAR)), account("b", 100.0, 0.0, None)];
         let skip: HashSet<String> = [credit_key("a", Some(&json!("launch-2610-fable")))].into();
         assert_eq!(choose_reset(&pool, &policy(2), NOW, &skip, None), None);
+    }
+
+    #[test]
+    fn a_codex_window_that_has_not_started_takes_new_sessions_first() {
+        const WEEK: f64 = 604_800.0;
+        const MONTH: f64 = 2_592_000.0;
+        let row = |id: &str, provider: &str, status: &str, seconds: f64, used: f64, reset_in_ms: f64| {
+            Account::from_value(&json!({
+                "id": id, "provider": provider, "status": status,
+                "rankReset": NOW + reset_in_ms, "rankRemaining": 100.0 - used,
+                "windows": [{ "common": true, "durationSeconds": seconds, "used": used, "resetAt": NOW + reset_in_ms }],
+            }))
+        };
+        let ids = |order: Vec<&Account>| order.into_iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        // The live pool: two windows in use, a weekly and a 30-day window not started.
+        let pool = [
+            row("draining", "codex", "available", WEEK, 90.0, 34.7 * HOUR_MS),
+            row("in-use", "codex", "available", WEEK, 37.0, 90.2 * HOUR_MS),
+            row("week-idle", "codex", "available", WEEK, 0.0, WEEK * 1000.0),
+            row("month-idle", "codex", "available", MONTH, 0.0, MONTH * 1000.0 - 30_000.0),
+        ];
+        assert_eq!(ids(rank_accounts(&pool, None)), ["draining", "in-use", "week-idle", "month-idle"]);
+        assert_eq!(ids(rank_new_sessions(&pool, None, NOW)), ["week-idle", "month-idle", "draining", "in-use"]);
+        // Ahead of reset dispatch too: one session starts the clock, then the holder drains.
+        let plan: HashMap<String, f64> = [("in-use".to_string(), NOW + DAY_MS)].into();
+        assert_eq!(ids(rank_new_sessions(&pool, Some(&plan), NOW)), ["week-idle", "month-idle", "in-use", "draining"]);
+
+        // Once used, the reset stops floating; a reading that still rounds to 0% lets go
+        // within the slack, and any use at all lets go at once.
+        let started = |reset_in_ms: f64, used: f64| [row("draining", "codex", "available", WEEK, 90.0, 34.7 * HOUR_MS),
+            row("week-idle", "codex", "available", WEEK, used, reset_in_ms)];
+        assert_eq!(rank_new_sessions(&started(WEEK * 1000.0 - 5.0 * 60_000.0, 0.0), None, NOW)[0].id, "week-idle");
+        assert_eq!(rank_new_sessions(&started(WEEK * 1000.0 - 15.0 * 60_000.0, 0.0), None, NOW)[0].id, "draining");
+        assert_eq!(rank_new_sessions(&started(WEEK * 1000.0, 1.0), None, NOW)[0].id, "draining");
+
+        // Only an available Codex account, and only a main window: a five-hour gate is not one.
+        for (provider, status, seconds) in [("claude", "available", WEEK), ("codex", "unknown", WEEK), ("codex", "available", 18_000.0)] {
+            let pool = [row("draining", "codex", "available", WEEK, 90.0, 34.7 * HOUR_MS),
+                row("idle", provider, status, seconds, 0.0, seconds * 1000.0)];
+            assert_eq!(ids(rank_new_sessions(&pool, None, NOW)), ids(rank_accounts(&pool, None)), "{provider} {status} {seconds}");
+        }
+        assert!(!row("gate", "codex", "available", 18_000.0, 0.0, 18_000_000.0).window_not_started(NOW));
+        // A missing reset is not evidence of a window waiting to start.
+        let unread = Account::from_value(&json!({ "id": "unread", "provider": "codex", "status": "available",
+            "windows": [{ "common": true, "durationSeconds": WEEK, "used": 0 }] }));
+        assert!(!unread.window_not_started(NOW));
     }
 
     #[test]

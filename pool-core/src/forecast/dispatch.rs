@@ -142,8 +142,8 @@ mod tests {
         let refs = accounts.iter().collect::<Vec<_>>();
         let checked = live_drain_first(Some(&plan), &refs, NOW).unwrap();
         let rows = accounts.iter().map(Account::from_value).collect::<Vec<_>>();
-        assert_eq!(rank_new_sessions(&rows, None)[0].id, "other");
-        assert_eq!(rank_new_sessions(&rows, Some(&checked))[0].id, "holder");
+        assert_eq!(rank_new_sessions(&rows, None, NOW)[0].id, "other");
+        assert_eq!(rank_new_sessions(&rows, Some(&checked), NOW)[0].id, "holder");
         assert!(lapsing_holders(Some(&doc), "codex", NOW).is_none());
         let mut live = accounts.clone();
         live[1]["windows"] = json!([{"common":true,"durationSeconds":604800,"used":50}]);
