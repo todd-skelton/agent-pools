@@ -334,9 +334,11 @@ session). Its usage is measured where the root's sessions are: running work is s
 root has sessions under either provider (`running[].rootProvider`, in whose units `unitsSoFar`
 is), a cost sample is listed under the provider holding the root (quota units compare only
 within one provider), and a routing attempt carries `rootProvider`. Until 0.2.47 such a lane
-was never seen, and its kind was counted as unpriced until it ended or expired. A root active
-more than 15 minutes before or after the declared run (the session a lane was started from)
-gives no cost sample (`rootOutsideRunSamplesExcluded`) and no routing attempt.
+was never seen, and its kind was counted as unpriced until it ended or expired. For a cost
+sample, every contributing session needs valid start and end timestamps contained within the
+declared run, including its boundaries. Usage rows are aggregates and cannot be sliced by
+time. Roots with incomplete or out-of-window usage are counted in
+`rootOutsideRunSamplesExcluded`; that usage still counts toward provider-wide demand.
 
 Quota is spent by the provider that serves a request, whichever client sent it, so running
 work is listed and counted under the provider `state/model-registry.json` gives its declared
@@ -350,7 +352,7 @@ What a declaration should say, for any project:
 | field | meaning |
 |---|---|
 | `id` | one body of work; reuse it only to update or end that work |
-| `rootSid` | the root session the work itself runs in (its Codex thread id, or the id given to `claude --session-id`), not the session that started it: a root active long before or after the run gives no measurement |
+| `rootSid` | the root session the work itself runs in (its Codex thread id, or the id given to `claude --session-id`), not the coordinating session: declare the work before usage starts and end it after usage stops to get a cost sample |
 | `model`, `effort` | what the work is started on; the pool measures switches itself |
 | `provider` | the provider expected to serve it, used only when `model` is not in the registry |
 | `project`, `kind` | how the work is grouped for its costs |
