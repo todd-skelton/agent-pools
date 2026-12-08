@@ -49,7 +49,8 @@ try {
   # (sdk/cliproxy/auth, gated above); pool.38 marks quota-caused model blocks there, and
   # pool.39 keeps a swept model's own cooldown through recovery. pool.54 keeps desktop
   # Claude Code side queries (the auto-mode classifier) uncloaked so they can read cache, and
-  # pool.55 extends that to the desktop app's own Claude Code build (another patch release).
+  # pool.55 extends that to the desktop app's own Claude Code build (another patch release);
+  # pool.56 confirms any Claude Code version and forwards the one it was sent with.
   & $poolGo test ./internal/runtime/executor -run 'SearchProvenance|ForeignSearchProvenance|TranslatedResponsesHistoryRecovers|DoesNotResendOnOtherBadRequests|ResendsAtMostOnce|SingleUpstreamSendBoundary|InStreamOverload|HandshakeBuffer|BootstrapBuffering|ToolThreads|RemapOAuthToolNames|FableOnly|FableRetryDuration|SharedOrAmbiguousRejection|AuthManager_|RateLimit_|HonorsAnthropicRateLimitHeaders|RealRateLimitStaysCredentialScoped|DesktopSideQuery' -count=1 -timeout 300s
   if ($LASTEXITCODE -ne 0) { throw 'Proxy executor tests failed' }
   $poolBuiltAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')

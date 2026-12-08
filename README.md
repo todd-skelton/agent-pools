@@ -940,6 +940,15 @@ llvm-mingw (`<install>\build`).
    desktop sessions ran 2.1.335 and the CLI 2.1.339 against the pool host's 2.1.337, and all of
    them stayed cloaked. Another minor (2.2.x) is still unmeasured and stays cloaked. Forwarding
    a confirmed client's own User-Agent still needs the exact version.
+   7.2.158-pool.56 (2026-12-08) stops comparing native Claude Code with the installed version at
+   all, since Claude Code updates several times a week. A request is native when its User-Agent
+   is a well-formed `claude-cli/x.y.z (external, <entrypoint>)` with every other native signal,
+   Haiku helpers included. Without device-profile stabilization (the pool's setting), Anthropic
+   now sees the User-Agent, `X-Stainless-Package-Version` and `X-Stainless-Runtime-Version` the
+   client sent, which match the `cc_version` its billing header signs. Before, the proxy sent
+   the installed version's User-Agent with the SDK and Node versions compiled for 2.1.280, or
+   the whole baseline profile when the versions differed. A malformed value still falls back to the
+   baseline. The installed version now only shapes cloaked requests.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
