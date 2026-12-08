@@ -2184,6 +2184,119 @@ index 0000000000000000000000000000000000000000..c86f014340b81b7145741404119a5adc
 +		}
 +	}
 +}
+diff --git a/internal/runtime/executor/claude_desktop_side_query_cache_test.go b/internal/runtime/executor/claude_desktop_side_query_cache_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c48d9b95b48fed271945a5cd4588d65bc25961e
+--- /dev/null
++++ b/internal/runtime/executor/claude_desktop_side_query_cache_test.go
+@@ -0,0 +1,107 @@
++package executor
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/runtime/executor/helps"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
++	"github.com/tidwall/gjson"
++)
++
++// Claude Code started by the Claude desktop app sends entrypoint claude-desktop. Its
++// auto-mode permission classifier is a side query whose only user message is the whole,
++// growing transcript, with the large, fixed monitor rules in system behind a breakpoint.
++// Cloaking such a request moved those rules to a system message after the transcript, so
++// no prefix repeated between calls: measured on 2026-12-07, a desktop session's classifier
++// calls wrote 84k cache tokens each and read none. A confirmed request must keep system.
++// The desktop app ships its own Claude Code build (2.1.335 that day, against an installed
++// 2.1.337), so a patch release other than the baseline's must be confirmed too.
++func TestClaudeExecutor_DesktopSideQueryKeepsCacheablePrefix(t *testing.T) {
++	for _, version := range []string{"2.1.337", "2.1.335"} {
++		t.Run(version, func(t *testing.T) {
++			assertDesktopSideQueryKeepsCacheablePrefix(t, version)
++		})
++	}
++}
++
++func assertDesktopSideQueryKeepsCacheablePrefix(t *testing.T, version string) {
++	helps.ResetClaudeDeviceProfileCache()
++	var bodies [][]byte
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		bodies = append(bodies, body)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"<block>no</block>"}],"usage":{"input_tokens":1,"output_tokens":1}}`))
++	}))
++	defer server.Close()
++
++	desktopUA := "claude-cli/" + version + " (external, claude-desktop, agent-sdk/0.3.335)"
++	const sessionID = "11111111-2222-4333-8444-555555555555"
++	const userID = `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
++	system := `[{"type":"text","text":"x-anthropic-billing-header: cc_version=` + version + `.4a6; cc_entrypoint=claude-desktop;"},` +
++		`{"type":"text","text":"You are a security monitor for autonomous AI coding agents.","cache_control":{"type":"ephemeral"}}]`
++	classify := func(transcript string) []byte {
++		return []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":` + system +
++			`,"messages":[{"role":"user","content":[{"type":"text","text":` + fmt.Sprintf("%q", transcript) + `,"cache_control":{"type":"ephemeral"}}]}]` +
++			`,"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `}}`)
++	}
++	incoming := http.Header{
++		"User-Agent":                  {desktopUA},
++		"X-App":                       {"cli"},
++		"Anthropic-Beta":              {"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27"},
++		"X-Claude-Code-Session-Id":    {sessionID},
++		"X-Stainless-Package-Version": {"0.128.0"},
++		"X-Stainless-Runtime-Version": {"v26.12.1"},
++		"X-Stainless-Os":              {"Windows"},
++		"X-Stainless-Arch":            {"x64"},
++	}
++	executor := NewClaudeExecutor(&config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.337 (external, cli)"}})
++	auth := &cliproxyauth.Auth{ID: "auth-desktop-side-query", Metadata: claudeOAuthTestMetadata(), Attributes: map[string]string{
++		"api_key":  "sk-ant-oat01-desktop-side-query",
++		"base_url": server.URL,
++	}}
++
++	transcripts := []string{
++		`{"user":"run the checks"}` + "\n" + `{"PowerShell":"node scripts/choices.mjs"}`,
++		`{"user":"run the checks"}` + "\n" + `{"PowerShell":"node scripts/choices.mjs"}` + "\n" + `{"PowerShell":"node scripts/design-refs.mjs"}`,
++	}
++	for _, transcript := range transcripts {
++		payload := classify(transcript)
++		_, errExecute := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: "claude-opus-5-5", Payload: payload}, cliproxyexecutor.Options{
++			SourceFormat:    sdktranslator.FormatClaude,
++			OriginalRequest: payload,
++			Headers:         incoming,
++		})
++		if errExecute != nil {
++			t.Fatalf("Execute() error = %v", errExecute)
++		}
++	}
++
++	if len(bodies) != 2 {
++		t.Fatalf("upstream requests = %d, want 2", len(bodies))
++	}
++	for i, body := range bodies {
++		if got := gjson.GetBytes(body, "system.1.text").String(); got != "You are a security monitor for autonomous AI coding agents." {
++			t.Fatalf("request %d system.1.text = %q, want the caller's rules kept in system", i, got)
++		}
++		if !gjson.GetBytes(body, "system.1.cache_control").Exists() {
++			t.Fatalf("request %d dropped the caller's system breakpoint: %s", i, gjson.GetBytes(body, "system").Raw)
++		}
++		if got := gjson.GetBytes(body, "messages.#").Int(); got != 1 {
++			t.Fatalf("request %d messages = %d, want the transcript alone (no relocated system message): %s", i, got, gjson.GetBytes(body, "messages").Raw)
++		}
++	}
++	// system.0 is the billing header, whose cch signs each request as native Claude Code's
++	// does; the cacheable prefix is what follows it.
++	if first, second := gjson.GetBytes(bodies[0], "system.1").Raw, gjson.GetBytes(bodies[1], "system.1").Raw; first != second {
++		t.Fatalf("system changed between calls, so the rules cannot be read from cache:\n%s\n%s", first, second)
++	}
++}
 diff --git a/internal/runtime/executor/claude_executor_cloaking.go b/internal/runtime/executor/claude_executor_cloaking.go
 index 7a2168e33c21005b4014bedeb745696bc7a61e0d..91e37843530a14f3c49138172c1eb96dc3ffb865 100644
 --- a/internal/runtime/executor/claude_executor_cloaking.go
@@ -4952,8 +5065,74 @@ index 0247c4f3f17c5662921fe08d3bb9dc58dbbaea4c..2aa0c563138b42ca4fefced4394271d5
  				if len(bufferedChunks) < codexBootstrapMaxBufferedEvents {
  					bufferedChunks = append(bufferedChunks, currentChunks...)
  					continue
+diff --git a/internal/runtime/executor/helps/claude_client_detection.go b/internal/runtime/executor/helps/claude_client_detection.go
+index ed08d75b35860e6a4ecada1426247101118c29af..f3b1e1f604d85ca6e61e83e2ae997afaa0ef182b 100644
+--- a/internal/runtime/executor/helps/claude_client_detection.go
++++ b/internal/runtime/executor/helps/claude_client_detection.go
+@@ -63,10 +63,15 @@ var claudeCodeSubclientByEntrypoint = map[string]string{
+ // Only product surfaces with verified 2.1.220 wire behavior are eligible for
+ // pass-through. Other first-party-looking entrypoints are cloaked until their
+ // CPA-reachable request shape has been captured and reviewed.
++// claude-desktop is the Claude Code CLI that the Claude desktop app starts: the same binary
++// and wire shape as cli (measured with 2.1.337). Cloaking it rewrote its requests' system
++// prompts, which kept single-message side queries such as the auto-mode classifier from
++// ever reading their own cache.
+ var nativeClaudeEntrypoints = map[string]bool{
+-	"cli":           true,
+-	"sdk-cli":       true,
+-	"claude-vscode": true,
++	"cli":            true,
++	"sdk-cli":        true,
++	"claude-vscode":  true,
++	"claude-desktop": true,
+ }
+ 
+ type claudeCodeHelperShape uint8
+@@ -134,7 +139,7 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
+ 	entrypoint, agentSDKVersion := parseClaudeCodeUserAgentDetails(userAgent)
+ 	detection := ClaudeCodeRequestDetection{
+ 		XAppCLI:         headerValue(headers, "X-App") == "cli",
+-		UserAgent:       plausibleClaudeCodeUserAgent(userAgent, cfg),
++		UserAgent:       nativeClaudeCodeUserAgent(userAgent, cfg),
+ 		BetasPresent:    headerContainsClaudeCodeBeta(headers),
+ 		Entrypoint:      entrypoint,
+ 		Subclient:       claudeCodeSubclientByEntrypoint[entrypoint],
+@@ -465,14 +470,31 @@ func claudeJSONObjectHasKeys(raw []byte, want []string) bool {
+ 	return errClosing == nil && closing == json.Delim('}') && keyIndex == len(want)
+ }
+ 
++// plausibleClaudeCodeUserAgent decides whether a confirmed client's own User-Agent may be
++// forwarded upstream, so it requires the exact measured baseline version.
+ func plausibleClaudeCodeUserAgent(userAgent string, cfg *config.Config) bool {
++	candidate, baseline, ok := claudeCodeUserAgentVersions(userAgent, cfg)
++	return ok && plausibleClaudeCLIVersion(candidate, baseline)
++}
++
++// nativeClaudeCodeUserAgent decides whether a request comes from native Claude Code and so
++// skips cloaking. It accepts any patch release of the baseline's minor line: clients update on
++// their own schedule and the Claude desktop app ships its own build, so an exact match left
++// most live native traffic cloaked (2.1.335 desktop and 2.1.339 CLI against 2.1.337). Another
++// minor is still unmeasured.
++func nativeClaudeCodeUserAgent(userAgent string, cfg *config.Config) bool {
++	candidate, baseline, ok := claudeCodeUserAgentVersions(userAgent, cfg)
++	return ok && candidate.major == baseline.major && candidate.minor == baseline.minor
++}
++
++func claudeCodeUserAgentVersions(userAgent string, cfg *config.Config) (candidate, baseline claudeCLIVersion, ok bool) {
+ 	userAgent = strings.TrimSpace(userAgent)
+ 	if !claudeCodeUserAgentPattern.MatchString(userAgent) || !claudeCodeNativeUserAgentPattern.MatchString(userAgent) {
+-		return false
++		return candidate, baseline, false
+ 	}
+ 	candidate, okCandidate := parseClaudeCLIVersion(userAgent)
+ 	baseline, okBaseline := parseClaudeCLIVersion(defaultClaudeDeviceProfile(cfg).UserAgent)
+-	return okCandidate && okBaseline && plausibleClaudeCLIVersion(candidate, baseline)
++	return candidate, baseline, okCandidate && okBaseline
+ }
+ 
+ func parseClaudeCodeUserAgentDetails(userAgent string) (entrypoint, agentSDKVersion string) {
 diff --git a/internal/runtime/executor/helps/claude_client_detection_test.go b/internal/runtime/executor/helps/claude_client_detection_test.go
-index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe46bf8b54b 100644
+index b1381bfbba5e38b02891b972cc81667190415c91..34b4bb5bb10240a72d027ba6f1a23a1c6044c751 100644
 --- a/internal/runtime/executor/helps/claude_client_detection_test.go
 +++ b/internal/runtime/executor/helps/claude_client_detection_test.go
 @@ -18,7 +18,7 @@ func claudeCodeDetectionPayload(userID string) []byte {
@@ -4974,7 +5153,40 @@ index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe4
  }
  
  func TestDetectClaudeCodeRequestRequiresAllFourMessageSignals(t *testing.T) {
-@@ -102,9 +102,9 @@ func TestDetectClaudeCodeRequestRejectsEachMissingMessageSignal(t *testing.T) {
+@@ -95,6 +95,32 @@ func TestDetectClaudeCodeRequestAcceptsConfiguredMeasuredBaseline(t *testing.T)
+ 	}
+ }
+ 
++// Clients update on their own schedule and the Claude desktop app ships its own build, so a
++// native request rarely carries exactly the pool host's installed version. Measured on
++// 2026-12-07: desktop sessions ran 2.1.335 and the CLI 2.1.339 against an installed 2.1.337.
++// Any patch release of the baseline's minor line is native; another minor is not.
++func TestDetectClaudeCodeRequestAcceptsPatchReleasesOfTheBaselineMinor(t *testing.T) {
++	cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.337 (external, cli)"}}
++	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
++	for _, test := range []struct {
++		userAgent string
++		confirmed bool
++	}{
++		{"claude-cli/2.1.335 (external, claude-desktop, agent-sdk/0.3.333)", true},
++		{"claude-cli/2.1.337 (external, cli)", true},
++		{"claude-cli/2.1.339 (external, cli)", true},
++		{"claude-cli/2.2.0 (external, cli)", false},
++		{"claude-cli/2.0.337 (external, cli)", false},
++		{"claude-cli/3.1.337 (external, cli)", false},
++	} {
++		headers := confirmedClaudeCodeHeaders()
++		headers.Set("User-Agent", test.userAgent)
++		if detection := DetectClaudeCodeRequest(headers, payload, false, cfg); detection.Confirmed != test.confirmed {
++			t.Errorf("%s: detection = %#v, want confirmed=%v", test.userAgent, detection, test.confirmed)
++		}
++	}
++}
++
+ func TestDetectClaudeCodeRequestRejectsEachMissingMessageSignal(t *testing.T) {
+ 	payload := claudeCodeDetectionPayload(validClaudeCodeMetadataUserID)
+ 	for _, test := range []struct {
+@@ -102,9 +128,9 @@ func TestDetectClaudeCodeRequestRejectsEachMissingMessageSignal(t *testing.T) {
  		headers http.Header
  		body    []byte
  	}{
@@ -4986,7 +5198,7 @@ index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe4
  		{name: "metadata", headers: confirmedClaudeCodeHeaders(), body: []byte(`{"messages":[]}`)},
  	} {
  		t.Run(test.name, func(t *testing.T) {
-@@ -125,16 +125,16 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
+@@ -125,16 +151,17 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
  		agentSDKVersion string
  		native          bool
  	}{
@@ -5005,7 +5217,8 @@ index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe4
 +		{name: "sdk-cli", userAgent: "claude-cli/2.1.280 (external, sdk-cli)", entrypoint: "sdk-cli", subclient: "claude-code-cli-sdk", native: true},
 +		{name: "sdk-ts", userAgent: "claude-cli/2.1.280 (external, sdk-ts, agent-sdk/0.3.220)", entrypoint: "sdk-ts", subclient: "claude-code-sdk-ts", agentSDKVersion: "0.3.220"},
 +		{name: "sdk-py", userAgent: "claude-cli/2.1.280 (external, sdk-py, agent-sdk/0.1.0)", entrypoint: "sdk-py", subclient: "claude-code-sdk-py", agentSDKVersion: "0.1.0"},
-+		{name: "desktop", userAgent: "claude-cli/2.1.280 (external, claude-desktop)", entrypoint: "claude-desktop", subclient: "claude-desktop"},
++		{name: "desktop", userAgent: "claude-cli/2.1.280 (external, claude-desktop)", entrypoint: "claude-desktop", subclient: "claude-desktop", native: true},
++		{name: "desktop-agent-sdk", userAgent: "claude-cli/2.1.280 (external, claude-desktop, agent-sdk/0.3.335)", entrypoint: "claude-desktop", subclient: "claude-desktop", agentSDKVersion: "0.3.335", native: true},
 +		{name: "desktop-third-party-inference", userAgent: "claude-cli/2.1.280 (external, claude-desktop-3p)", entrypoint: "claude-desktop-3p", subclient: "claude-desktop-3p"},
 +		{name: "remote", userAgent: "claude-cli/2.1.280 (external, remote)", entrypoint: "remote", subclient: "claude-remote"},
 +		{name: "github-action", userAgent: "claude-cli/2.1.280 (external, claude-code-github-action)", entrypoint: "claude-code-github-action", subclient: "claude-code-gh-action"},
@@ -5013,7 +5226,7 @@ index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe4
  	} {
  		t.Run(test.name, func(t *testing.T) {
  			headers := confirmedClaudeCodeHeaders()
-@@ -155,7 +155,7 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
+@@ -155,7 +182,7 @@ func TestDetectClaudeCodeRequestClassifiesEntrypoints(t *testing.T) {
  
  func TestDetectClaudeCodeCountTokensAllowsMissingMetadata(t *testing.T) {
  	headers := confirmedClaudeCodeHeaders()
@@ -5022,7 +5235,7 @@ index b1381bfbba5e38b02891b972cc81667190415c91..583dbd80b716742742810a495f00efe4
  	detection := DetectClaudeCodeRequest(headers, []byte(`{"messages":[]}`), true)
  	if !detection.Confirmed {
  		t.Fatalf("detection = %#v, want confirmed", detection)
-@@ -342,7 +342,7 @@ func TestDetectClaudeCodeRequestRejectsMalformedNativeSignals(t *testing.T) {
+@@ -342,7 +369,7 @@ func TestDetectClaudeCodeRequestRejectsMalformedNativeSignals(t *testing.T) {
  		{name: "malformed user agent", headers: http.Header{"User-Agent": {"claude-cli/not-a-version (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
  		{name: "unmeasured next-minor user agent", headers: http.Header{"User-Agent": {"claude-cli/2.2.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
  		{name: "implausible future user agent", headers: http.Header{"User-Agent": {"claude-cli/999.0.0 (external, cli)"}, "X-App": {"cli"}, "Anthropic-Beta": {"claude-code-20250219"}}, userID: validClaudeCodeMetadataUserID},
