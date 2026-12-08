@@ -342,7 +342,7 @@ async fn pages_render() {
     // The live dashboard's four tabs.
     for (path, texts) in [
         ("/", &["Needs attention", "account-weeks left this cycle", "Next 14 days", "Healthy"][..]),
-        ("/accounts", &["Next reset", "Routing order: soonest reset first", " accounts</span>"][..]),
+        ("/accounts", &["Usage &amp; resets", "Routing order: soonest reset first", " accounts</span>"][..]),
         ("/accounts?filter=credits", &["aria-current=\"page\">Has credits</a>"][..]),
         ("/usage", &["Requests", "By model", "Quota left on the table"][..]),
         ("/policy", &["How sessions are routed", "Which credit goes first", "id=\"config\""][..]),
@@ -1263,7 +1263,7 @@ async fn a_copy_records_declared_work_and_answers_advice() {
     assert_eq!(get(router(&t), "/api/work").await.0, StatusCode::OK);
 }
 #[tokio::test]
-async fn account_usage_lists_each_reported_window_and_names_the_next_reset() {
+async fn account_usage_lists_each_reported_window_with_its_reset() {
     let t = snapshot("account-usage-column", false);
     let path = t.dir.join("state/pool-state.json");
     let mut pool: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1296,13 +1296,17 @@ async fn account_usage_lists_each_reported_window_and_names_the_next_reset() {
     std::fs::write(path, pool.to_string()).unwrap();
     let (status, page) = get(router(&t), "/accounts").await;
     assert_eq!(status, StatusCode::OK);
-    for head in ["Weekly reset", "Weekly, all models", "Banked refills", "Banked resets", ">Pace<", ">720-hour<"] {
+    for head in ["Weekly reset", "Next reset", "Weekly, all models", "Banked refills", "Banked resets", ">Pace<", ">720-hour<"] {
         assert!(!page.contains(head), "no {head} column");
     }
     assert!(!page.contains("not reported") && !page.contains(">none<"), "every cell says something");
-    for text in [">Usage<", ">Next reset<", ">Fable cap<", ">5-hour<", ">30-day<", "30-day · ", "Weekly · ", "2 banked resets", "1 model-only refill", "expires in "] {
+    for text in [">Usage &amp; resets<", ">Fable cap<", ">5-hour<", ">30-day<", ">not started<", "2 banked resets", "1 model-only refill", " · expires in "] {
         assert!(page.contains(text), "{text}");
     }
+    // Every window's line carries its own reset.
+    let lines = page.matches("class=\"accounts-tab__uline\"").count();
+    assert!(lines >= 10, "{lines} usage lines");
+    assert_eq!(page.matches("class=\"accounts-tab__ureset\"").count(), lines, "a reset on every usage line");
     // The overview and its timeline name the window too, and say nothing where there is none.
     let (status, overview) = get(router(&t), "/").await;
     assert_eq!(status, StatusCode::OK);
