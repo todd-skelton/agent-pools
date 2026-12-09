@@ -1190,7 +1190,7 @@ async fn a_copy_admits_models_through_the_stand_in_and_publishes_its_registry() 
     let t = snapshot("copy-models", false);
     let client = "client-key".to_string();
     let proxy = crate::writer::fake_proxy::start(t.dir.clone(), "test-key".into(), Some(client.clone())).await.unwrap();
-    let families = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../reference/agent-pools/model-families.json")).unwrap();
+    let families = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../golden/inputs/model-families.json")).unwrap();
     std::fs::write(t.dir.join("model-families.json"), families).unwrap();
     let (codex, claude) = ("codex-4a53e220-user1@example.invalid-pro.json", "claude-550c2ce1-user4@example.invalid.json");
     let levels = r#"{"levels":["low","medium","high","xhigh","max"]}"#;

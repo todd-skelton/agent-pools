@@ -3,7 +3,7 @@
 //! (`dash.css` for the page around the tabs, `attention.css`, `provider_panel.css`, ...).
 //!
 //! The words, the tooltips and the sizes drawn from data are the live page's, in its order
-//! (`golden/dash-text.mjs` holds them to it). Sizes are custom properties each component
+//! (the live page's as the shadow was compared with it before Node was retired). Sizes are custom properties each component
 //! registers (`style={WIDTH.pct(..)}`, written as `data-vars`), so no page needs style
 //! attributes.
 
@@ -279,10 +279,12 @@ pub fn Attention<'a>(items: &'a [Item], names: Vec<Option<String>>, healthy: &'a
     }
 }
 
+#[cfg(test)]
 fn provider_names(items: &[Item], pname: impl Fn(&str) -> String) -> Vec<Option<String>> {
     items.iter().map(|i| i.provider.as_deref().map(&pname)).collect()
 }
 
+#[cfg(test)]
 pub fn attention<'a>(items: &'a [Item], healthy: &'a [String], pname: impl Fn(&str) -> String) -> impl Render + 'a {
     let names = provider_names(items, pname);
     html! { <Attention items={items} names={names} healthy={healthy} /> }
@@ -379,6 +381,7 @@ pub fn ProviderPanel<'a>(c: &'a ProviderCard) -> impl Render {
     }
 }
 
+#[cfg(test)]
 pub fn provider(c: &ProviderCard) -> impl Render + '_ {
     html! { <ProviderPanel c={c} /> }
 }
@@ -453,6 +456,7 @@ pub fn TimelinePanel<'a>(t: &'a Timeline) -> impl Render {
     }
 }
 
+#[cfg(test)]
 pub fn timeline(t: &Timeline) -> impl Render + '_ {
     html! { <TimelinePanel t={t} /> }
 }
@@ -585,6 +589,7 @@ pub fn AccountsTab<'a>(v: &'a AccountsView) -> impl Render {
     }
 }
 
+#[cfg(test)]
 pub fn accounts(v: &AccountsView) -> impl Render + '_ {
     html! { <AccountsTab v={v} /> }
 }
@@ -706,6 +711,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
     }
 }
 
+#[cfg(test)]
 pub fn usage(u: &Result<UsageView, String>) -> impl Render + '_ {
     html! { <UsageTab u={u} /> }
 }
@@ -805,6 +811,7 @@ pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
     }
 }
 
+#[cfg(test)]
 pub fn policy(p: &PolicyView) -> impl Render + '_ {
     html! { <PolicyTab p={p} /> }
 }

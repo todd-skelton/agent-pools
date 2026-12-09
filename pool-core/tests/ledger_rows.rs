@@ -1,5 +1,5 @@
 //! usage-ledger.mjs's pure functions against Agent Pools' own, over the records and settings in
-//! `golden/outputs/ledger/cases.json` (`node golden/ledger-cases.mjs`): each row, config and
+//! `golden/outputs/ledger/cases.json` (recorded from the retired JavaScript): each row, config and
 //! client name as `JSON.stringify` writes it.
 
 mod common;

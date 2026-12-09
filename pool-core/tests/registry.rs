@@ -1,7 +1,7 @@
-//! The model registry, the refresh's planning and the admission judges against every call Agent
-//! Pools' own model-registry.test.mjs makes, recorded (under `TZ=UTC`) by
-//! `node --import ./golden/registry-hook.mjs reference/agent-pools/model-registry.test.mjs`: each
-//! result as `JSON.stringify` writes it, byte for byte, or the same error.
+//! The model registry, the refresh's planning and the admission judges against every call the
+//! retired JavaScript's model-registry tests made, recorded (under `TZ=UTC`) in
+//! `golden/outputs/registry/cases.json`: each result as `JSON.stringify` writes it, byte for
+//! byte, or the same error.
 
 mod common;
 

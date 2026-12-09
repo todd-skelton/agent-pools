@@ -2,10 +2,12 @@
 
 Agent Pools in Rust on Corten: the program that runs the pool (`pools-rs.exe`), the scripts
 that install and operate it (`deploy/`, `ops/`, `proxy-build/`, `remote-client/`) and the evidence that
-it does what the Node version did (`golden/`, `reference/agent-pools/`). The live install is
-`D:\Users\ToddS\AgentPools`; since 2026-11-01 it holds only the pool's data (`auth\`, `state\`, `logs\`,
-`proxy.yaml`, `model-*.json`, `calibration-rules.json`), the installed builds (`pool-rs\`, `proxy\`) and the
-proxy's source and toolchain (`proxy-source\`, `build\`). The Node code was removed then (below).
+it does what the Node version did (`golden/`: outputs recorded from the retired JavaScript). The
+live install is `/home/toddskelton/AgentPools` on the mini PC (moved from Windows on 2026-12-06, below);
+it holds only the pool's data (`auth/`, `state/`, `logs/`, `proxy.yaml`, `model-*.json`,
+`calibration-rules.json`) and the installed builds (`pool-rs/`, `proxy/`). Only the port and the proxy
+run there. The Node code left the install on 2026-11-01, and its copy here (`reference/`, the
+`golden/*.mjs` recorders) on 2026-12-09; both are in git history before then.
 
 Plan:
 
@@ -24,7 +26,7 @@ Plan:
    (`pool-core::refresh`, refresh.mjs with usage.mjs, quota-recovery.mjs, reset-lifecycle.mjs,
    notifications.mjs, projection.mjs and both adapters) takes its I/O through a trait and matches
    Agent Pools' own cycle on 46 scripted scenarios (65 cycles): every result, proxy call, event,
-   sample, toast, save, hook call and final state (`node golden/refresh-traces.mjs`, then
+   sample, toast, save, hook call and final state (`golden/outputs/refresh/traces.json`,
    `cargo test -p pool-core --test refresh`). `pools-shadow run-copy` runs that cycle, the
    capacity publisher, the routing ladders and a manual refresh on a copied state directory
    (below). The public gateway, the inference relay and the backend relay with its usage
@@ -38,7 +40,7 @@ Plan:
    (`pool-core::supervise`: health-policy.mjs's restart policies and process identity,
    proxy-takeover.mjs's adopt, spawn or wait plan) pass Agent Pools' own tests of them
    (`cargo test -p pool-core --test supervise`, 12, from platform.test.mjs and
-   proxy-takeover.test.mjs, copied to `reference/agent-pools/`).
+   proxy-takeover.test.mjs).
 5. Cutover: only with Todd's go-ahead. Ready to rehearse (2026-10-28): the live commands
    (`guardian`, `serve-service`, `serve-inference`, `serve-gateway`, below) run each Node
    process's job with its ports, files and event logs, and were rehearsed on a made-up install
@@ -55,7 +57,7 @@ Plan:
    `.mjs`, `.vbs` and Node-only scripts deleted from the install, and its git history kept as
    `AgentPools-backups\agentpools-node-history-20261101.bundle`. What was still only there moved
    here: the operator scripts (`ops/`), the proxy patch and build (`proxy-build/`), the remote
-   machine installer (`remote-client/`) and the last `dashboard.html` (`reference/agent-pools/`).
+   machine installer (`remote-client/`) and the last `dashboard.html` (removed on 2026-12-09).
    `Cutover-Pool-Rs.ps1`, which moved jobs between Node's tasks and the port's, went with them.
 
 ## The shadow
@@ -279,17 +281,10 @@ use the shadow's `/api/status`, with the live service's memory keys taken from i
 `/api/status` answer, and `state/usage-value.json`. Sign-in and refresh change the pool, so
 the read-only shadow shows them disabled; on a copy they work (below).
 
-`golden/dash-text.mjs` draws every part with Agent Pools' page's own JavaScript (its last
-`dashboard.html`, kept in `reference/agent-pools/`; `DASHBOARD_HTML` names another) and with
-`pools-shadow render-dash` from the same documents at the same moment, and compares the words,
-the tooltips and the computed sizes:
-
-```powershell
-$env:TZ = 'America/Chicago'
-node golden/dash-text.mjs <status.json> <usage-value.json|-> <now ms> [filter] [open account id]
-```
-
-On a live `/api/status` and value report (2026-10-27) every part matched for each filter, each
+Until Node was retired, every part was drawn with Agent Pools' page's own JavaScript (its last
+`dashboard.html`) and by the shadow from the same documents at the same moment, and the words,
+the tooltips and the computed sizes compared (the recorder and `pools-shadow render-dash` were
+removed on 2026-12-09). On a live `/api/status` and value report (2026-10-27) every part matched for each filter, each
 account opened, no value report, and `now` moved from -24 h to +14 days. Getting there fixed one
 real difference: Intl rounds a tie away from zero on the shortest decimal (`$1,246.5` is
 `$1,247`, `1.005` is `1.01`), where Rust's `{:.0}` keeps the even digit.
@@ -299,7 +294,7 @@ custom property its component registers with `@property` and sets from data
 (`style={WIDTH.pct(..)}`, written as `data-vars`): Corten puts the values in one style block
 allowed by its hash, and after a live update the runtime sets them, so no page allows style
 attributes ([corten#139 A size or position drawn from data needs style attributes, and allowing them opens style-src-attr 'unsafe-inline' for the whole app](https://github.com/todd-skelton/corten/issues/139),
-closed). `dash-text.mjs` compares the live page's `width:42%` with the shadow's
+closed). That comparison read the live page's `width:42%` against the shadow's
 `--meter__width:42%`. The markup is the design system's components (below).
 
 #### Declared work and capacity advice
@@ -535,7 +530,7 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   root it covers is not counted again from a declaration. Without one the report says the
   dispatch join is disabled and holds the declared attempts. make-copy does not carry
   `orchestratorRoot`. The dispatch join is held to Agent Pools' own function over a fixture
-  orchestrator (`node golden/routing-attempts.mjs`: 4 cases, 11 attempts, with no declarations),
+  orchestrator (4 cases, 11 attempts, with no declarations),
   and `pools-shadow check-attempts` rebuilds the live `state/routing-attempts.json` from the live
   `state/session-usage.json`, `state/work.jsonl` and the orchestrator's log, reading only
   (measured 2026-10-27: 5,481 attempts, the same document). The [verified rate supplement](pool-core/src/model-prices-supplement.json)
@@ -1036,25 +1031,21 @@ Not ported from pool-service.mjs, and why:
 Measured on 2026-10-27: a POST at 13:11:12.40Z started a cycle at 13:11:12.58Z; cycles saved the
 copy's pool state and forecast, and appended usage samples only for windows whose use changed.
 The ladders the copy published at 14:01:41.935Z were byte for byte what Agent Pools' own
-`buildLadders` makes from the copy's files at that moment
-(`node golden/ladder-live.mjs shadow-state\copy 2026-10-27T14:01:41.935Z`).
+`buildLadders` made from the copy's files at that moment.
 At 16:07Z the copy's desktop relay answered `/backend-api/wham/usage` for no account id and for
 each of the copy's 4 Codex account ids (200, 1,559 to 1,563 bytes, rewritten), each byte for byte
 what Agent Pools' own `poolUsage` makes from the same stand-in body and saved accounts at a moment
-within the request (`node golden/usage-relay.mjs`).
+within the request.
 
 Ledger rows are held to Agent Pools' own functions over 230 queue records, 18 configs and 7 user
-agents (`node golden/ledger-cases.mjs`, `cargo test -p pool-core --test ledger_rows`); the drain
+agents (`golden/outputs/ledger/cases.json`, `cargo test -p pool-core --test ledger_rows`); the drain
 to usage-ledger.test.mjs's three drain tests (`writer::ledger::tests`). A drain's write error
 text is Rust's, not Node's.
 
 The ladders are held to every `buildLadders` call in Agent Pools' routing-ladder.test.mjs (36,
-recorded by `node --import ./golden/ladder-hook.mjs reference/agent-pools/routing-ladder.test.mjs`);
-12 of its 13 tests pass there, the other reads pool-service.mjs, which is not copied, and makes
-no `buildLadders` call)
-and, when `AP_LADDER_LIVE` names a file from `node golden/ladder-live.mjs`, to the live
-install's own inputs (398 rungs; not committed, since its inputs are not scrubbed):
-`cargo test -p pool-core --test ladder`.
+recorded in `golden/outputs/ladders/cases.json`; 12 of its 13 tests passed there, the other read
+pool-service.mjs and made no `buildLadders` call), and were once checked against the live
+install's own inputs (398 rungs): `cargo test -p pool-core --test ladder`.
 
 ### The public gateway
 
@@ -1478,8 +1469,8 @@ WebSocket handshake is relayed with `Upgrade::switch` and then tunneled byte for
 desktop's banner and usage panel show the pool. `cargo test -p pools-gateway --test backend` runs
 Agent Pools' 6 relay tests over real sockets plus one for the host and cross-site checks; a tunnel
 that stops passing bytes fails the echo case. `cargo test -p pool-core --test pool_usage` replays
-all 38 `poolUsage` calls Agent Pools' 16 pool-usage tests make (recorded by
-`node --import ./golden/usage-hook.mjs reference/agent-pools/pool-usage.test.mjs`), byte for byte;
+all 38 `poolUsage` calls Agent Pools' 16 pool-usage tests make (recorded in
+`golden/outputs/pool-usage/cases.json`), byte for byte;
 moving the grace boundary or the "available" verdict's floor fails 3 of them.
 
 Differences (`src/backend.rs` lists them): a switch the relay cannot carry is answered (Corten's
@@ -1490,12 +1481,13 @@ switches too; a browser's cross-site write or switch is Corten's 403 unless
 
 ## Golden outputs
 
-`reference/agent-pools/` is the JavaScript at Agent Pools commit `5c696f6`, copied with
-Since then `usage-value.mjs` and `pool-summary.mjs` there are Agent Pools' later versions with actual cost (plan cost spread over requests, `actualCost`), and the value and summary outputs were captured again from them. `dashboard.html` there is Agent Pools' last (90d2df1), for `golden/dash-text.mjs`. Nothing here reads Agent Pools' code from the install any more: `golden/registry-hook.mjs` answers model-arena.mjs's `hyparquet` import with a stand-in (the registry calls never read a parquet file).
-`git archive` (the files the outputs come from; none of them had uncommitted changes).
+The outputs are recordings of the JavaScript at Agent Pools commit `5c696f6` (later
+`usage-value.mjs` and `pool-summary.mjs` with actual cost, for the value and summary outputs),
+made by recorders run over that code. The JavaScript and the recorders were removed on
+2026-12-09 and are in git history before then; the outputs are now fixed test data.
 
-`golden/inputs/` is a scrubbed snapshot of the live install, taken once by
-`node golden/snapshot.mjs` (read-only; see `manifest.json` for when and how much):
+`golden/inputs/` is a scrubbed snapshot of the live install, taken once (read-only; see
+`manifest.json` for when and how much), with `model-families.json` for the shadow's tests:
 
 | File | What |
 |---|---|
@@ -1511,9 +1503,8 @@ Scrubbing: each account email is `userN@example.invalid` everywhere it appears (
 included, so ids still join across files), each banked credit id is `fixture-credit-N`, and
 credit profile fields are fixture values. The snapshot fails if any original value is left.
 
-`node golden/capture.mjs` runs the reference over the inputs and writes `golden/outputs/`;
-`node golden/capture.mjs --check` recomputes and fails on any difference (deterministic: the
-reference never reads the clock, `Date.now` throws while it runs). Node 24.
+The outputs were written by running the reference over these inputs, deterministically (the
+reference never read the clock; `Date.now` threw while it ran), on Node 24.
 
 | Output | Function | Cases |
 |---|---|---|
@@ -1529,7 +1520,7 @@ reference never reads the clock, `Date.now` throws while it runs). Node 24.
 | `routing/rank-accounts.json` | `rankAccounts`, with and without drain-first | 16 |
 | `quota/usage.json` | `quotaWindows` and `normalizeUsage` on payloads and edge cases | 33 |
 | `quota/banks.json` | `availableCredits` (Codex) and `claudeBank` | 42 |
-| `registry/cases.json` | every `model-registry.mjs` call in `model-registry.test.mjs` (`TZ=UTC node --import ./golden/registry-hook.mjs reference/agent-pools/model-registry.test.mjs`; the hook records each call, Sets as arrays) | 50 |
+| `registry/cases.json` | every `model-registry.mjs` call in `model-registry.test.mjs`, recorded under `TZ=UTC` (Sets as arrays) | 50 |
 | `js/semantics.json` | `localeCompare`, `Date.parse` (every timestamp shape in the inputs) and number-to-string, as Node 24 answers them | 13,074 / 1,597 / 520 |
 
 Case files hold `input` and `result` per case. In them, a non-finite number is

@@ -384,7 +384,7 @@ async fn repeated_failures_from_one_address_are_throttled() {
 #[test]
 fn a_session_token_is_agent_pools_bytes() {
     let client = Client { name: "work-pc".into(), key_sha256: sha256(MACHINE_KEY) };
-    // node -e 'import("./public-gateway.mjs").then(m => console.log(m.sessionToken("s".repeat(40), { name: "work-pc", keySha256: m.sha256("ap-machine-fixture-key") }, 1793000000000)))'
+    // The token the retired JavaScript's sessionToken made for these inputs.
     let want = "eyJuIjoid29yay1wYyIsImsiOiJjNmRmZDY3MzVmN2NiNGJkIiwiZSI6MTc5MzAwMDAwMDAwMH0.9dvjhSjqpppB3ZgLNGMd-AZi3YZN9J_Maf6A4sjE8zY";
     assert_eq!(pools_gateway::session_token(&"s".repeat(40), &client, 1_793_000_000_000.0), want);
 }

@@ -2,8 +2,8 @@
 //! usage queue, keeping only what the value report needs (time, account, model, client, session,
 //! effort, tier, outcome, tokens by type, and the quota the provider reported in that response's
 //! headers). The record's API key, token hash, addresses, error body and every other header are
-//! never copied. Held to `golden/outputs/ledger/cases.json` (`node golden/ledger-cases.mjs`,
-//! Agent Pools' own functions over 230 records).
+//! never copied. Held to `golden/outputs/ledger/cases.json` (the retired
+//! JavaScript's functions over 230 records).
 
 use crate::js;
 use serde_json::{json, Map, Value};

@@ -1,5 +1,5 @@
 //! The refresh cycle against Agent Pools' own: each scenario in
-//! golden/outputs/refresh/traces.json (golden/refresh-traces.mjs) runs through the port with a
+//! golden/outputs/refresh/traces.json (recorded from the retired JavaScript's cycle) runs through the port with a
 //! fake proxy that answers as the JavaScript harness's did, and every cycle's result, proxy
 //! calls, events, samples, toasts, saves, hook calls and final state must match.
 //!
@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 fn traces() -> Value {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../golden/outputs/refresh/traces.json");
-    serde_json::from_str(&std::fs::read_to_string(path).expect("run golden/refresh-traces.mjs")).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(path).expect("golden/outputs/refresh/traces.json")).unwrap()
 }
 
 #[derive(Default)]

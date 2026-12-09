@@ -80,7 +80,6 @@ pub fn run() -> std::io::Result<()> {
         Some("check-value") => return check_value_once(),
         Some("check-attempts") => return check_attempts_once(),
         Some("check-registry") => return check_registry_once(),
-        Some("render-dash") => return render_dash(),
         Some("make-copy") => return make_copy(),
         Some("make-rehearsal") => return make_rehearsal(),
         Some(command @ ("model-refresh" | "fetch-benchmarks")) => {
@@ -416,28 +415,3 @@ async fn check_status_once() -> std::io::Result<()> {
     Ok(())
 }
 
-/// `pools-shadow render-dash <status.json> <value.json|-> <now ms> [filter] [open]`: the
-/// dashboard's parts drawn from those documents at that moment, as JSON (`golden/dash-text.mjs`
-/// draws the JavaScript's from the same ones and compares them).
-fn render_dash() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    let read = |p: &str| -> std::io::Result<serde_json::Value> {
-        let text = std::fs::read_to_string(p)?;
-        serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(std::io::Error::other)
-    };
-    let (Some(status), Some(value), Some(now)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err(std::io::Error::other("usage: pools-shadow render-dash <status.json> <value.json|-> <now ms> [filter] [open]"));
-    };
-    let data = dash::Data {
-        s: std::sync::Arc::new(read(status)?),
-        v: if value == "-" { None } else { Some(std::sync::Arc::new(read(value)?)) },
-        now: now.parse().map_err(std::io::Error::other)?,
-        z: dash::fmt::Zone::from_env(),
-        writable: false,
-        signin: None,
-        service: false,
-    };
-    let parts = dash::fragments(&data, args.get(3).map(String::as_str).filter(|f| !f.is_empty()), args.get(4).map(String::as_str));
-    println!("{}", serde_json::Value::Object(parts));
-    Ok(())
-}

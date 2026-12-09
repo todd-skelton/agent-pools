@@ -940,7 +940,7 @@ mod tests {
         let root = scratch(name);
         let at = js::iso(now_ms());
         std::fs::create_dir_all(root.join("state/benchmarks")).unwrap();
-        std::fs::write(root.join("model-families.json"), include_str!("../../../reference/agent-pools/model-families.json")).unwrap();
+        std::fs::write(root.join("model-families.json"), include_str!("../../../golden/inputs/model-families.json")).unwrap();
         std::fs::write(root.join("state/live-models.json"), json!({ "format": 1, "lists": {
             "test-account": { "provider": "codex", "fetched_at": at, "models": [
                 { "id": "gpt-6.1-sol", "thinking": r#"{"levels":["low","medium","high","xhigh"]}"# }
