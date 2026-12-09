@@ -1303,6 +1303,39 @@ async fn a_copy_records_declared_work_and_answers_advice() {
     assert_eq!(get(router(&t), "/api/work").await.0, StatusCode::OK);
 }
 #[tokio::test]
+async fn a_codex_window_at_zero_percent_has_started_once_its_reset_stops_floating() {
+    // How many "not started" labels the accounts page shows with the Codex main window at 0%
+    // and its reset `short_ms` less than a full week ahead.
+    async fn labels(name: &str, short_ms: f64) -> usize {
+        let t = snapshot(name, false);
+        let path = t.dir.join("state/pool-state.json");
+        let mut pool: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let now = crate::watch::now_ms();
+        pool["checkedAt"] = serde_json::json!(js::iso(now));
+        let codex = pool["accounts"].as_array_mut().unwrap().iter_mut().find(|a| a["provider"] == "codex").unwrap();
+        for k in ["usageUpdatedAt", "creditsUpdatedAt", "routingCheckedAt"] {
+            codex[k] = serde_json::json!(js::iso(now));
+        }
+        let mut mains = 0;
+        for k in ["windows", "quotaWindows"] {
+            for w in codex[k].as_array_mut().into_iter().flatten().filter(|w| w["common"] == true && w["durationSeconds"] == 604_800) {
+                w["used"] = serde_json::json!(0);
+                w["resetAt"] = serde_json::json!(now + 604_800_000.0 - short_ms);
+                mains += 1;
+            }
+        }
+        assert!(mains > 0, "the snapshot's Codex account has a weekly main window");
+        std::fs::write(path, pool.to_string()).unwrap();
+        let (status, page) = get(router(&t), "/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        page.matches(">not started<").count()
+    }
+    let floating = labels("codex-window-floating", 30_000.0).await;
+    let started = labels("codex-window-started", 20.0 * 60_000.0).await;
+    assert_eq!(floating, started + 1, "a reset 20 minutes short of a full week is a started window");
+}
+
+#[tokio::test]
 async fn account_usage_lists_each_reported_window_with_its_reset() {
     let t = snapshot("account-usage-column", false);
     let path = t.dir.join("state/pool-state.json");
