@@ -19,6 +19,11 @@
 //! `~/.claude`, which on Windows happened to route through the pool and on the Linux install
 //! did not exist, so every probe there failed before reaching the pool (2026-12-09). A failed
 //! probe's reason carries the tool's own last error line (`failure_detail`).
+//!
+//! Codex's routing evidence reads the pool log's stamps in the host's own time zone
+//! (`host_local_ms`), since the proxy writes them in local time where it runs. Until 2026-12-09
+//! they were read in the dashboard's zone (UTC-6 with US daylight time), which is the host's on
+//! Windows; on the Linux host, which runs in UTC, every Codex probe found no evidence.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -31,9 +36,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::dash::fmt::Zone;
 use crate::watch::now_ms;
-use crate::writer::models::{PROMPT, Prober, local_ms};
+use crate::writer::models::{PROMPT, Prober};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(240);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -153,6 +157,17 @@ pub fn lane_env(root: &Path, provider: &str, client_key: &str, proxy_port: u16) 
     env
 }
 
+/// A pool log stamp (`YYYY-MM-DDTHH:MM:SS`, written in this host's local time) as UTC
+/// milliseconds; NaN when it does not read. In a repeated hour (daylight time ending) the
+/// earlier reading is taken.
+pub fn host_local_ms(stamp: &str) -> f64 {
+    use chrono::TimeZone;
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .and_then(|n| chrono::Local.from_local_datetime(&n).earliest())
+        .map_or(f64::NAN, |t| t.timestamp_millis() as f64)
+}
+
 /// A short account of why a tool failed, for the probe's reason: the last `Error` line it wrote
 /// to stderr (else its last stderr line), else Claude's JSON `result`; at most 200 characters.
 pub fn failure_detail(stdout: &str, stderr: &str) -> Option<String> {
@@ -192,14 +207,13 @@ type Seen = (PathBuf, u64, Option<SystemTime>);
 /// The real tools, on the live install.
 pub struct Native {
     root: PathBuf,
-    zone: Zone,
     /// Each tool's version, with the executable it was read from as it was then.
     versions: Mutex<HashMap<&'static str, (Seen, String)>>,
 }
 
 impl Native {
     pub fn new(root: PathBuf) -> Native {
-        Native { root, zone: Zone::from_env(), versions: Mutex::new(HashMap::new()) }
+        Native { root, versions: Mutex::new(HashMap::new()) }
     }
 
     /// `harnessVersion(resolveExe(name))`, read again only when the executable changed.
@@ -271,7 +285,7 @@ impl Native {
         if provider == "codex" && verdict.get("ok") == Some(&Value::Bool(true)) {
             tokio::time::sleep(FLUSH).await;
             let log = std::fs::read_to_string(self.root.join("logs/main.log")).unwrap_or_default();
-            let routed = registry::pool_routing(&log, id, start, end, |st| local_ms(self.zone, st));
+            let routed = registry::pool_routing(&log, id, start, end, host_local_ms);
             verdict = if routed.is_null() {
                 json!({ "ok": false, "reason": "no-pool-routing-evidence" })
             } else {
@@ -399,6 +413,26 @@ mod tests {
         assert_eq!(get(&claude, "ANTHROPIC_API_KEY"), Some(None));
         assert_eq!(get(&claude, "CLAUDE_CODE_OAUTH_TOKEN"), Some(None));
         assert_eq!(get(&claude, "CODEX_HOME"), None);
+    }
+
+    /// The proxy stamps its log in this host's local time: a request stamped now is found inside
+    /// a probe window around now, whatever zone the host runs in (UTC on the Linux host).
+    #[test]
+    fn routing_evidence_reads_the_log_in_the_hosts_time() {
+        let now = chrono::Local::now();
+        let at = |t: chrono::DateTime<chrono::Local>| t.format("%Y-%m-%d %H:%M:%S").to_string();
+        let log = format!(
+            "[{s}] [ab12cd34] [info ] [selector.go:1107] session-affinity: cache miss, new binding | session=codex:01... auth=codex-a.json provider=mixed model=gpt-6.2-sol\n\
+             [{s}] [ab12cd34] [info ] [gin_logger.go:103] 200 |  2.1s |  127.0.0.1 | POST \"/v1/responses\"\n",
+            s = at(now)
+        );
+        let ms = now.timestamp_millis() as f64;
+        let routed = registry::pool_routing(&log, "gpt-6.2-sol", ms - 5000.0, ms + 5000.0, host_local_ms);
+        assert_eq!(routed, json!({ "account": "codex-a.json", "requestId": "ab12cd34" }));
+        // The same lines read six hours away from the window are not evidence.
+        assert!(registry::pool_routing(&log, "gpt-6.2-sol", ms + 6.0 * 3_600_000.0, ms + 6.0 * 3_600_000.0 + 5000.0, host_local_ms).is_null());
+        assert!((host_local_ms(&at(now).replacen(' ', "T", 1)) - ms).abs() < 1000.0);
+        assert!(host_local_ms("not a stamp").is_nan());
     }
 
     /// What 2026-12-09's failures said, as their reasons now carry it.
