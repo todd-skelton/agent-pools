@@ -979,7 +979,8 @@ mod tests {
         assert_eq!(read_json(&file, None).unwrap(), first);
         assert_ne!(first["generatedAt"], old["generatedAt"]);
         assert_eq!(first["source"]["statusCheckedAt"], status["checkedAt"]);
-        assert_eq!(first["models"]["gpt-6.1-sol"]["admittedEfforts"], json!(["high"]));
+        // Stale and stand-in evidence is dropped; a tool update does not drop the `low` evidence.
+        assert_eq!(first["models"]["gpt-6.1-sol"]["admittedEfforts"], json!(["low", "high"]));
         assert_eq!(first["models"]["gpt-6.1-sol"]["usableAccountsByEffort"]["high"], json!(["test-account"]));
 
         status["accounts"][0]["disabled"] = json!(true);

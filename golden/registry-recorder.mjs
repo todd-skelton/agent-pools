@@ -39,6 +39,7 @@ export const emptyLineage = registry.emptyLineage;
 export const parseVersion = recorded("parseVersion", registry.parseVersion);
 export const compareVersions = recorded("compareVersions", registry.compareVersions);
 export const admittedEfforts = recorded("admittedEfforts", registry.admittedEfforts);
+export const verifiedEfforts = recorded("verifiedEfforts", registry.verifiedEfforts);
 export const buildRegistry = recorded("buildRegistry", registry.buildRegistry, ([o]) => [{ ...o, now: o.now ?? Date.now() }]);
 export const judgeClaude = recorded("judgeClaude", admission.judgeClaude);
 export const judgeCodex = recorded("judgeCodex", admission.judgeCodex);

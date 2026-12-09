@@ -8,7 +8,7 @@
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildRegistry, emptyLineage, admittedEfforts } from "./model-registry.mjs";
+import { buildRegistry, emptyLineage, verifiedEfforts } from "./model-registry.mjs";
 import { admit, readProbes, resolveExe, harnessVersion } from "./model-admission.mjs";
 import { fetchBenchmarks } from "./model-benchmarks.mjs";
 import { fetchArena } from "./model-arena.mjs";
@@ -45,7 +45,7 @@ export function wantedEfforts(policy, preview) {
   return out;
 }
 
-// Wanted efforts lacking fresh ok evidence, for the current model and any
+// Wanted efforts lacking fresh ok evidence on the installed harness, for the current model and any
 // newer candidate. Historical models are never probed.
 export function probePlan(registry, families, probes, harnessVersions, now, extra = {}) {
   const plan = [];
@@ -55,7 +55,7 @@ export function probePlan(registry, families, probes, harnessVersions, now, extr
     for (const id of [f.candidate, f.current].filter(Boolean)) {
       const m = registry.models[id];
       if (!m) continue;
-      const fresh = admittedEfforts(probes, id, harnessVersions[rule.provider], now);
+      const fresh = verifiedEfforts(probes, id, harnessVersions[rule.provider], now);
       const need = wanted.filter((e) => m.efforts.includes(e) && !fresh.includes(e));
       if (need.length) plan.push({ id, provider: rule.provider, efforts: need });
     }

@@ -20,7 +20,8 @@ fn call(f: &str, a: &[Value]) -> Result<Value, String> {
     Ok(match f {
         "parseVersion" => registry::parse_version(arg(0), &text(1)).map_or(Value::Null, Value::String),
         "compareVersions" => js::number_value(registry::compare_versions(&text(0), &text(1))),
-        "admittedEfforts" => efforts(registry::admitted_efforts(arg(0), &text(1), a.get(2), num(3))),
+        "admittedEfforts" => efforts(registry::admitted_efforts(arg(0), &text(1), num(2))),
+        "verifiedEfforts" => efforts(registry::verified_efforts(arg(0), &text(1), a.get(2), num(3))),
         "buildRegistry" => registry::build_registry(arg(0))?,
         "judgeClaude" => registry::judge_claude(&text(0), &text(1))?,
         "judgeCodex" => registry::judge_codex(&text(0)),

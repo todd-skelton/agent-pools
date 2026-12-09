@@ -83,9 +83,22 @@ fn efforts_of(model: &Value) -> Vec<&'static str> {
     }
 }
 
-/// `admittedEfforts(probes, id, harnessVersion, now)`: the efforts whose latest probe is ok,
-/// fresh and on the installed harness. `harness` `None` is `undefined`.
-pub fn admitted_efforts(probes: &Value, id: &str, harness: Option<&Value>, now: f64) -> Vec<&'static str> {
+/// `admittedEfforts(probes, id, now)`: the efforts whose latest probe is ok and fresh, whichever
+/// harness ran it. A nightly tool update keeps admission; the refresh re-probes on the new
+/// harness ([`verified_efforts`]) and a failure there, being the latest probe, revokes it.
+pub fn admitted_efforts(probes: &Value, id: &str, now: f64) -> Vec<&'static str> {
+    latest_ok(probes, id, None, now)
+}
+
+/// `verifiedEfforts(probes, id, harnessVersion, now)`: the admitted efforts whose latest probe
+/// also ran on the installed harness; the probe plan renews the rest. `harness` `None` is
+/// `undefined`.
+pub fn verified_efforts(probes: &Value, id: &str, harness: Option<&Value>, now: f64) -> Vec<&'static str> {
+    latest_ok(probes, id, Some(harness), now)
+}
+
+/// The efforts whose latest probe is ok and fresh, and when `harness` is given, ran on it.
+fn latest_ok(probes: &Value, id: &str, harness: Option<Option<&Value>>, now: f64) -> Vec<&'static str> {
     let mut latest: Vec<(&'static str, &Value)> = Vec::new();
     for p in js::values(Some(probes)) {
         if p.get("model").and_then(Value::as_str) != Some(id) || !is_effort(p.get("effort")) {
@@ -112,7 +125,7 @@ pub fn admitted_efforts(probes: &Value, id: &str, harness: Option<&Value>, now: 
             let Some((_, p)) = latest.iter().find(|(x, _)| x == e) else { return false };
             let age = now - js::date_parse_value(Some(js::coalesce([p.get("at")]).unwrap_or(&Value::String(String::new()))));
             p.get("ok") == Some(&Value::Bool(true))
-                && p.get("harnessVersion") == harness
+                && harness.is_none_or(|h| p.get("harnessVersion") == h)
                 && age.is_finite()
                 && (-FUTURE_SKEW_MS..=ADMISSION_TTL_MS).contains(&age)
         })
@@ -241,11 +254,10 @@ pub fn build_registry(o: &Value) -> Result<Value, String> {
         js::sort_by(&mut members, |a, b| {
             js::or_else(compare_versions(&b.1, &a.1), || js::locale_compare(&observed[a.0].id, &observed[b.0].id) as i8 as f64)
         });
-        let harness = js::coalesce([harness_versions.get(js::to_string(Some(&provider)).as_str())]).cloned().unwrap_or(Value::Null);
         for (i, version) in &members {
             let m = &mut observed[*i];
             let live_efforts: Vec<&str> = EFFORTS.into_iter().filter(|e| m.accounts.iter().any(|a| includes(a.get("efforts"), &Value::String((*e).into())))).collect();
-            let admitted: Vec<&str> = admitted_efforts(probes, &m.id, Some(&harness), now).into_iter().filter(|e| live_efforts.contains(e)).collect();
+            let admitted: Vec<&str> = admitted_efforts(probes, &m.id, now).into_iter().filter(|e| live_efforts.contains(e)).collect();
             let mut by_effort = Map::new();
             for e in &live_efforts {
                 let mut usable: Vec<String> = m
@@ -408,7 +420,7 @@ pub fn wanted_efforts(policy: Option<&Value>, preview: Option<&Value>) -> Value 
 
 /// `probePlan(registry, families, probes, harnessVersions, now, extra)`: for the current model
 /// and any newer candidate of each family, the wanted efforts it lists but lacks fresh ok
-/// evidence for. Historical models are never probed.
+/// evidence for on the installed harness. Historical models are never probed.
 pub fn probe_plan(registry: &Value, families: &Value, probes: &Value, harness_versions: &Value, now: f64, extra: &Value) -> Vec<Value> {
     let mut plan = Vec::new();
     for rule in js::values(families.get("families")) {
@@ -424,7 +436,7 @@ pub fn probe_plan(registry: &Value, families: &Value, probes: &Value, harness_ve
             let id = js::to_string(id);
             let Some(m) = js::get(registry.get("models"), &id) else { continue };
             let provider = js::to_string(rule.get("provider"));
-            let fresh = admitted_efforts(probes, &id, harness_versions.get(&provider), now);
+            let fresh = verified_efforts(probes, &id, harness_versions.get(&provider), now);
             let need: Vec<&Value> = wanted.iter().filter(|e| includes(m.get("efforts"), e) && !e.as_str().is_some_and(|e| fresh.contains(&e))).collect();
             if !need.is_empty() {
                 plan.push(json!({ "id": id, "provider": rule.get("provider"), "efforts": need }));

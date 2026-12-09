@@ -657,6 +657,11 @@ or more than five minutes ahead. Publishing does not change the model catalog ge
 because account status changed, and it does not authenticate or deliver the registry to dispatchers.
 Use `model-refresh <root> --live --registry-only` for a single publication with the same checks.
 
+An effort is admitted while its latest probe is ok and under 14 days old, whichever tool version
+ran it, so a nightly `codex` or `claude` update does not withdraw admission. Full maintenance
+still re-probes every admitted effort whose latest probe ran on another version, and a failure on
+the installed version, being the latest probe, withdraws it.
+
 Full model maintenance is separate: it runs when `pool-rs/pool-rs.json` says `"models": true` (or
 `serve-service` is given `--models`; a rehearsal never runs either live job): hourly at :15 and the recheck
 every five minutes, one at a time, as "Agent Pools - model refresh" and "- model recheck" ran

@@ -44,8 +44,15 @@ const effortsOf = (model) => {
   return Array.isArray(levels) ? EFFORTS.filter((e) => levels.includes(e)) : [];
 };
 
-// Latest probe per (model, effort) that is ok, fresh and on the installed harness.
-export function admittedEfforts(probes, id, harnessVersion, now) {
+// Latest probe per (model, effort) that is ok and fresh, whichever harness ran it: a nightly
+// tool update keeps admission, the refresh re-probes on the new harness (verifiedEfforts),
+// and a failure there, being the latest probe, revokes it.
+export function admittedEfforts(probes, id, now) { return latestOk(probes, id, now); }
+
+// The admitted efforts whose latest probe also ran on the installed harness.
+export function verifiedEfforts(probes, id, harnessVersion, now) { return latestOk(probes, id, now, { harnessVersion }); }
+
+function latestOk(probes, id, now, onHarness = null) {
   const latest = new Map();
   for (const p of probes) {
     if (p.model !== id || !EFFORTS.includes(p.effort)) continue;
@@ -59,7 +66,7 @@ export function admittedEfforts(probes, id, harnessVersion, now) {
   return EFFORTS.filter((e) => {
     const p = latest.get(e);
     const age = now - Date.parse(p?.at ?? "");
-    return p?.ok === true && p.harnessVersion === harnessVersion && Number.isFinite(age) && age >= -FUTURE_SKEW_MS && age <= ADMISSION_TTL_MS;
+    return p?.ok === true && (!onHarness || p.harnessVersion === onHarness.harnessVersion) && Number.isFinite(age) && age >= -FUTURE_SKEW_MS && age <= ADMISSION_TTL_MS;
   });
 }
 
@@ -120,10 +127,9 @@ export function buildRegistry({ liveModels, status = null, families, probes = []
       members.push({ ...entry, version });
     }
     members.sort((a, b) => compareVersions(b.version, a.version) || a.id.localeCompare(b.id));
-    const harness = harnessVersions[rule.provider] ?? null;
     for (const m of members) {
       const liveEfforts = EFFORTS.filter((e) => m.accounts.some((a) => a.efforts.includes(e)));
-      const admitted = admittedEfforts(probes, m.id, harness, now).filter((e) => liveEfforts.includes(e));
+      const admitted = admittedEfforts(probes, m.id, now).filter((e) => liveEfforts.includes(e));
       registry.models[m.id] = { family: rule.family, provider: rule.provider, version: m.version, role: null,
         efforts: liveEfforts, admittedEfforts: admitted,
         usableAccountsByEffort: Object.fromEntries(liveEfforts.map((e) => [e, m.accounts.filter((a) => a.usable && a.efforts.includes(e)).map((a) => a.account).sort()])),
