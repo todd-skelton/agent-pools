@@ -86,6 +86,23 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         catalog.validate().map_err(std::io::Error::other)?;
         cfg.model_catalog = Some(catalog);
     }
+    // Prototype opt-in: `"gptClassifier":{"defaultsFile":"<path>"}`, where the file holds the
+    // output of `claude auto-mode defaults`. Optional `"model"` and `"effort"` name a separate
+    // reviewer model; without them the proposing model reviews its own calls.
+    let gc = &c["gptClassifier"];
+    if let Some(path) = gc["defaultsFile"].as_str() {
+        let defaults = crate::live::read_json(Path::new(path))?;
+        if !["allow", "soft_deny", "hard_deny", "environment"].iter().all(|k| defaults[k].is_array()) {
+            return Err(std::io::Error::other("Invalid auto-mode defaults for gptClassifier"));
+        }
+        let mut settings = claude_split::classifier::Settings::new(defaults);
+        settings.model = gc["model"].as_str().map(String::from);
+        settings.effort = gc["effort"].as_str().map(String::from);
+        if settings.effort.is_some() && settings.model.is_none() {
+            return Err(std::io::Error::other("gptClassifier effort needs a model"));
+        }
+        cfg.gpt_classifier = Some(Arc::new(settings));
+    }
     let log_profile = profile.to_path_buf();
     let observe: claude_split::Observe = Arc::new(move |event| log(&log_profile, event));
     cfg.observe = observe.clone();
