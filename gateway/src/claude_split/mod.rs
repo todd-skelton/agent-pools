@@ -3,8 +3,11 @@
 //! Control credentials/bodies and response streams pass through unchanged. Pooled requests
 //! replace auth; the opt-in catalog also resolves explicit model/effort pairs and adds current
 //! runtime identity to the system prompt without changing signed conversation blocks.
+pub mod classifier;
 pub mod policy;
 
+use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -12,13 +15,13 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use corten::axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{FromRequestParts, Request},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use corten::{App, Middleware, Next, Relay, upgrade::Upgrade};
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use hyper_util::rt::TokioIo;
 use policy::Route;
 use serde_json::{Value, json};
@@ -52,6 +55,9 @@ pub struct Config {
     pub upstream_ca: Option<reqwest::Certificate>,
     /// Explicit opt-in: identity metadata from the sanitized pool model catalog.
     pub model_catalog: Option<crate::model_catalog::Catalog>,
+    /// Prototype opt-in: answer auto mode's server review for OpenAI-served models
+    /// (classifier.rs). Off unless set.
+    pub gpt_classifier: Option<Arc<classifier::Settings>>,
 }
 
 impl Config {
@@ -69,6 +75,7 @@ impl Config {
             observe: Arc::new(|_| {}),
             upstream_ca: None,
             model_catalog: None,
+            gpt_classifier: None,
         }
     }
 }
@@ -379,6 +386,8 @@ impl Middleware for Decrypted {
         };
         let mut identity = None;
         let mut rewritten = false;
+        // The request, kept when the splitter must answer auto mode's review itself.
+        let mut review: Option<Value> = None;
         if route == Route::Pool && parts.method == Method::POST {
             let encoding = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity");
             let mut parsed = match policy::decode(&body, encoding, s.cfg.max_body_bytes) {
@@ -396,6 +405,12 @@ impl Middleware for Decrypted {
                     body = encoded.into();
                     rewritten = true;
                 }
+            }
+            if s.cfg.gpt_classifier.is_some()
+                && parts.uri.path() == "/v1/messages"
+                && classifier::wanted(&parsed, s.cfg.model_catalog.as_ref())
+            {
+                review = Some(parsed);
             }
         }
         let mut headers = clean(&parts.headers);
@@ -415,6 +430,7 @@ impl Middleware for Decrypted {
         }
         let mut tracker = Tracker::new(s.clone(), route, policy::control_endpoint(&parts.method, parts.uri.path()));
         tracker.identity = identity;
+        let side = review.map(|request| (request, target.clone(), headers.clone()));
         // Exactly one upstream attempt. Account failover is the pool's responsibility.
         let sent = s.http.request(parts.method, target).headers(headers).body(body).send();
         let response = match tokio::time::timeout(s.cfg.header_timeout, sent).await {
@@ -441,7 +457,11 @@ impl Middleware for Decrypted {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("text/event-stream"));
         let tracker = tracker.response(status.as_u16(), sse);
-        let out = stream::unfold((response.bytes_stream(), tracker, false), |(mut upstream, mut tracker, ended)| async move {
+        let upstream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> = match side {
+            Some((request, url, headers)) if sse => Box::pin(reviewed(s.clone(), response, request, url, headers)),
+            _ => Box::pin(response.bytes_stream().map(|r| r.map_err(std::io::Error::other))),
+        };
+        let out = stream::unfold((upstream, tracker, false), |(mut upstream, mut tracker, ended)| async move {
             if ended {
                 return None;
             }
@@ -477,6 +497,57 @@ impl Middleware for Decrypted {
         });
         Relay::new(status, headers, Body::from_stream(out)).into_response()
     }
+}
+
+/// The response stream with auto mode's verdicts added to its `message_delta` (classifier.rs).
+fn reviewed(
+    s: Arc<Shared>,
+    response: reqwest::Response,
+    request: Value,
+    url: String,
+    headers: HeaderMap,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    struct State<U> {
+        upstream: U,
+        gate: classifier::Gate,
+        s: Arc<Shared>,
+        request: Value,
+        url: String,
+        headers: HeaderMap,
+    }
+    let state = State { upstream: response.bytes_stream(), gate: classifier::Gate::default(), s, request, url, headers };
+    stream::unfold(Some(state), |state| async move {
+        let mut st = state?;
+        loop {
+            match st.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    let out = st.gate.push(&chunk);
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), Some(st)));
+                    }
+                }
+                Some(Err(e)) => return Some((Err(std::io::Error::other(e)), None)),
+                None => {
+                    let mut flagged = BTreeMap::new();
+                    if st.gate.holding() {
+                        let uses = st.gate.tool_uses();
+                        let settings = st.s.cfg.gpt_classifier.clone();
+                        if let Some(settings) = settings {
+                            let o = classifier::review(&st.s.http, &st.url, st.headers.clone(), &settings, &st.request, &uses).await;
+                            // Counts and token usage only; never the request, calls or reasons.
+                            emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"toolUses":uses.len(),
+                                "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage}));
+                            flagged = o.flagged;
+                        } else {
+                            flagged = uses.iter().map(|u| (u.id.clone(), true)).collect();
+                        }
+                    }
+                    let out = st.gate.release(&flagged);
+                    return (!out.is_empty()).then(|| (Ok(Bytes::from(out)), None));
+                }
+            }
+        }
+    })
 }
 
 struct Tracker {
