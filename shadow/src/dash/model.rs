@@ -1611,8 +1611,12 @@ impl<'a> Ctx<'a> {
                 || model_wins(a).iter().any(|w| n(w.get("used")) >= 85.0))
     }
 
+    /// Read as routing reads it: a window whose use still rounds to 0% has started once its
+    /// reset stops floating a full window ahead.
     fn not_started(&self, a: &Value, w: &Value) -> bool {
-        s_eq(a.get("provider"), "codex") && n(w.get("used")) == 0.0 && ts(w.get("resetAt")) - self.now > n(w.get("durationSeconds")) * 1000.0 - 2.0 * H
+        s_eq(a.get("provider"), "codex")
+            && n(w.get("used")) == 0.0
+            && ts(w.get("resetAt")) - self.now >= n(w.get("durationSeconds")) * 1000.0 - pool_core::routing::NOT_STARTED_SLACK_MS
     }
 
     /// `statusOf(a)`
