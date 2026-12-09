@@ -91,6 +91,7 @@ struct Shared {
     connections: Arc<Semaphore>,
     active: AtomicUsize,
     instance: String,
+    reviewer_threads: classifier::Threads,
 }
 
 #[derive(Clone)]
@@ -171,6 +172,7 @@ pub fn app(cfg: Config) -> Result<(App<Proxy>, Handle), String> {
         stop,
         connections: Arc::new(Semaphore::new(128)),
         active: AtomicUsize::new(0),
+        reviewer_threads: classifier::Threads::default(),
         instance: format!("{:x}", Sha256::digest(format!("{}:{}", std::process::id(), crate::now_ms()).as_bytes())),
     });
     let decrypted = App::new(corten::Routes::new())
@@ -533,10 +535,10 @@ fn reviewed(
                         let uses = st.gate.tool_uses();
                         let settings = st.s.cfg.gpt_classifier.clone();
                         if let Some(settings) = settings {
-                            let o = classifier::review(&st.s.http, &st.url, st.headers.clone(), &settings, &st.request, &uses).await;
+                            let o = classifier::review(&st.s.http, &st.url, st.headers.clone(), &settings, &st.s.reviewer_threads, &st.request, &uses).await;
                             // Counts and token usage only; never the request, calls or reasons.
                             emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"reviewer":settings.model.as_deref().or(st.request["model"].as_str()),"toolUses":uses.len(),
-                                "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage}));
+                                "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage,"continued":o.continued}));
                             flagged = o.flagged;
                         } else {
                             flagged = uses.iter().map(|u| (u.id.clone(), true)).collect();

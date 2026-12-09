@@ -8,11 +8,13 @@
 //! request's prefix (so the provider's prompt cache serves it), whether each proposed call must
 //! be blocked, and returns the answer in the field Claude Code reads. Every failure flags every
 //! call: a call runs only on an explicit allow.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use corten::axum::http::{HeaderMap, header};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::model_catalog::Catalog;
 
@@ -221,13 +223,16 @@ fn rules(context: &Value, defaults: &Value) -> Value {
 }
 
 // Where the review goes decides what the provider's prompt cache can serve. The pooled OpenAI
-// backend reuses an earlier request's cache only where that whole request is a prefix of the
-// new one, plus a checkpoint after the system prompt and tools. So:
+// backend serves a request from cache reliably only where it continues an earlier request; a
+// shorter shared prefix is reused now and then, and the system prompt and tools nearly always.
+// So:
 // - Same model: the agent's own request, cached when it was sent, stays an exact prefix; the
 //   rules travel in the review message and are paid for each time.
 // - Separate reviewer model: nothing of the agent's is cached for it. The rules go at the end
-//   of the system prompt, inside the cached checkpoint; the conversation is paid for each
-//   time, at the reviewer's price.
+//   of the system prompt, and each review continues the reviewer's previous request (`Threads`):
+//   earlier review messages stay where they were asked and the agent's new messages follow them.
+//   Measured through the pool, a review then pays for about the agent's latest step instead of
+//   a growing share of the conversation.
 // In both, the review is a message of its own after a fixed assistant turn: text appended to
 // the conversation's last tool result was often ignored by the reviewer.
 const REVIEWER_IN_SYSTEM: &str = "\
@@ -304,9 +309,116 @@ fn review_text(request: &Value, uses: &[ToolUse], rules: Option<String>) -> Stri
     )
 }
 
-/// The side request: the proposer's request unchanged, then a fixed assistant turn and the
-/// review message (see the note above on where the rules go).
-pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings) -> Value {
+/// A separate reviewer's earlier request in the same agent thread: the messages it was sent and
+/// how many of the agent's messages they covered.
+#[derive(Clone, Debug)]
+pub struct Prior {
+    pub messages: Vec<Value>,
+    pub seen: usize,
+    review_bytes: usize,
+}
+
+struct Thread {
+    sent: Vec<Value>,
+    seen: usize,
+    digest: [u8; 32],
+    review_bytes: usize,
+    used: Instant,
+}
+
+/// Agent threads a reviewer may hold at once; the least recently used goes first.
+const MAX_THREADS: usize = 256;
+/// A thread idle this long is dropped; the provider's cache has expired by then.
+const THREAD_IDLE: Duration = Duration::from_secs(2 * 3600);
+/// Earlier review text a thread carries before it starts again (about 64K tokens), so the
+/// reviewer's context does not grow without bound.
+const MAX_REVIEW_BYTES: usize = 256 * 1024;
+
+/// What a separate reviewer was last sent for each agent thread, so the next review continues it.
+#[derive(Default)]
+pub struct Threads {
+    map: Mutex<HashMap<[u8; 32], Thread>>,
+}
+
+/// A message without Anthropic cache markers, which Claude Code moves from turn to turn and
+/// the OpenAI backend does not read.
+fn unmarked(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.iter().filter(|(k, _)| *k != "cache_control").map(|(k, v)| (k.clone(), unmarked(v))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(unmarked).collect()),
+        v => v.clone(),
+    }
+}
+
+/// A message as the backend reads it: no cache markers, and text content always as blocks
+/// (Claude Code sends the same message either way from one turn to the next).
+fn canonical(message: &Value) -> Value {
+    let mut m = unmarked(message);
+    if let Some(text) = m["content"].as_str() {
+        m["content"] = json!([{"type":"text","text":text}]);
+    }
+    m
+}
+
+fn digest<'a>(parts: impl IntoIterator<Item = &'a Value>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(serde_json::to_vec(&canonical(part)).unwrap_or_default());
+        h.update([0]);
+    }
+    h.finalize().into()
+}
+
+/// The agent thread a request belongs to: its session and first message, and the reviewer
+/// model. Not the system prompt: Claude Code's billing header in it changes every request.
+/// Two threads that share a key only start each other again; `Threads::prior` compares the
+/// conversation itself.
+fn thread_key(request: &Value, reviewer: &str) -> [u8; 32] {
+    digest([&json!(reviewer), &request["metadata"]["user_id"], &request["messages"][0]])
+}
+
+impl Threads {
+    /// The reviewer's earlier request when this request continues the conversation it covered.
+    pub fn prior(&self, request: &Value, reviewer: &str) -> Option<Prior> {
+        let messages = request["messages"].as_array()?;
+        let map = self.map.lock().ok()?;
+        let t = map.get(&thread_key(request, reviewer))?;
+        let continues = messages.len() >= t.seen
+            && digest(&messages[..t.seen]) == t.digest
+            // The stored request ends with a review message; the agent's next message answers it.
+            && messages.get(t.seen).is_none_or(|m| m["role"] == "assistant")
+            && t.review_bytes < MAX_REVIEW_BYTES;
+        continues.then(|| Prior { messages: t.sent.clone(), seen: t.seen, review_bytes: t.review_bytes })
+    }
+
+    /// Records what was sent for `request`, continuing `prior` or starting the thread again.
+    pub fn record(&self, request: &Value, reviewer: &str, sent: &Value, prior: Option<&Prior>) {
+        let (Some(messages), Some(sent)) = (request["messages"].as_array(), sent["messages"].as_array()) else { return };
+        let added: usize = sent.iter().rev().take(2).map(|m| m.to_string().len()).sum();
+        let Ok(mut map) = self.map.lock() else { return };
+        map.retain(|_, t| t.used.elapsed() < THREAD_IDLE);
+        if map.len() >= MAX_THREADS
+            && let Some(oldest) = map.iter().min_by_key(|(_, t)| t.used).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            thread_key(request, reviewer),
+            Thread {
+                sent: sent.clone(),
+                seen: messages.len(),
+                digest: digest(messages),
+                review_bytes: prior.map_or(0, |p| p.review_bytes) + added,
+                used: Instant::now(),
+            },
+        );
+    }
+}
+
+/// The side request: the proposer's request, then a fixed assistant turn and the review
+/// message (see the note above on where the rules go). A separate reviewer's `prior` request
+/// in the same thread comes first, followed by the agent's messages it did not cover.
+pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings, prior: Option<&Prior>) -> Value {
     let mut body = serde_json::Map::new();
     for key in ["model", "system", "tools", "metadata", "thinking", "output_config", "context_management"] {
         if let Some(v) = request.get(key) {
@@ -337,7 +449,13 @@ pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings) -> V
             None
         }
     };
-    let mut messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let agent = request["messages"].as_array().cloned().unwrap_or_default();
+    let mut messages = match (&settings.model, prior) {
+        // The agent's own request, exactly as its cache holds it.
+        (None, _) => agent,
+        (Some(_), Some(p)) => p.messages.iter().cloned().chain(agent.iter().skip(p.seen).map(unmarked)).collect(),
+        (Some(_), None) => agent.iter().map(unmarked).collect(),
+    };
     if messages.last().is_some_and(|m| m["role"] == "user") {
         messages.push(json!({"role":"assistant","content":[{"type":"text","text":AWAITING}]}));
     }
@@ -400,6 +518,8 @@ pub struct Outcome {
     pub elapsed_ms: u64,
     /// Token usage of each attempt.
     pub usage: Vec<Value>,
+    /// For a separate reviewer, whether the review continued the thread's earlier request.
+    pub continued: Option<bool>,
 }
 
 /// Asks the reviewer, once more when a reply has no usable verdicts (that retry repeats the
@@ -410,19 +530,29 @@ pub async fn review(
     url: &str,
     mut headers: HeaderMap,
     settings: &Settings,
+    threads: &Threads,
     request: &Value,
     uses: &[ToolUse],
 ) -> Outcome {
     let started = Instant::now();
     let all_flagged = || uses.iter().map(|u| (u.id.clone(), true)).collect::<BTreeMap<_, _>>();
     if uses.is_empty() {
-        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new() };
+        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new(), continued: None };
     }
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::CONTENT_ENCODING);
     headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
     headers.insert(header::ACCEPT, header::HeaderValue::from_static("application/json"));
-    let body = serde_json::to_vec(&side_request(request, uses, settings)).unwrap_or_default();
+    let prior = settings.model.as_deref().and_then(|m| threads.prior(request, m));
+    let continued = settings.model.as_ref().map(|_| prior.is_some());
+    let side = side_request(request, uses, settings, prior.as_ref());
+    let body = serde_json::to_vec(&side).unwrap_or_default();
+    // Once the reviewer has answered, its provider holds this request; the next review continues it.
+    let remember = || {
+        if let Some(m) = settings.model.as_deref() {
+            threads.record(request, m, &side, prior.as_ref());
+        }
+    };
     let mut usage = Vec::new();
     let mut error = "Reviewer reply is not JSON";
     for _ in 0..2 {
@@ -449,11 +579,17 @@ pub async fn review(
         };
         usage.push(reply["usage"].clone());
         match verdicts(&reply, uses) {
-            Ok(flagged) => return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage },
+            Ok(flagged) => {
+                remember();
+                return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued };
+            }
             Err(e) => error = e,
         }
     }
-    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage }
+    if !usage.is_empty() {
+        remember();
+    }
+    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage, continued }
 }
 
 #[cfg(test)]
@@ -542,7 +678,7 @@ mod tests {
     #[test]
     fn a_same_model_review_extends_the_agents_own_request() {
         let (request, defaults, uses) = fixture();
-        let body = side_request(&request, &uses, &Settings::new(defaults));
+        let body = side_request(&request, &uses, &Settings::new(defaults), None);
         // Everything the agent sent stays an exact prefix, so its cache serves the review.
         for key in ["model", "system", "tools", "metadata", "thinking"] {
             assert_eq!(body[key], request[key], "{key}");
@@ -563,7 +699,7 @@ mod tests {
         let mut settings = Settings::new(defaults);
         settings.model = Some("gpt-6-luna".into());
         settings.effort = Some("low".into());
-        let body = side_request(&request, &uses, &settings);
+        let body = side_request(&request, &uses, &settings, None);
         assert_eq!(body["model"], json!("gpt-6-luna"));
         assert_eq!(body["output_config"]["effort"], json!("low"));
         assert_eq!(body["output_config"]["format"]["schema"], verdict_schema());
@@ -577,6 +713,97 @@ mod tests {
         // The system prompt does not change as the conversation grows.
         let mut later = request.clone();
         later["messages"].as_array_mut().unwrap().extend([json!({"role":"assistant","content":"a"}), json!({"role":"user","content":"b"})]);
-        assert_eq!(side_request(&later, &uses, &settings)["system"], body["system"]);
+        assert_eq!(side_request(&later, &uses, &settings, None)["system"], body["system"]);
+    }
+
+    fn luna(defaults: Value) -> Settings {
+        let mut settings = Settings::new(defaults);
+        settings.model = Some("gpt-6-luna".into());
+        settings
+    }
+
+    /// The agent's next request: its last response and the tool's result, with Claude Code's
+    /// cache marker moved to the new last message.
+    fn next_step(request: &Value, n: usize) -> Value {
+        let mut next = request.clone();
+        let messages = next["messages"].as_array_mut().unwrap();
+        for m in messages.iter_mut() {
+            if let Some(o) = m.get_mut("content").and_then(|c| c.get_mut(0)).and_then(Value::as_object_mut) {
+                o.remove("cache_control");
+            }
+        }
+        messages.push(json!({"role":"assistant","content":[{"type":"tool_use","id":format!("t{n}"),"name":"Bash","input":{"command":"ls"}}]}));
+        messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":format!("t{n}"),"content":"out","cache_control":{"type":"ephemeral"}}]}));
+        next
+    }
+
+    #[test]
+    fn a_separate_reviewer_continues_its_previous_request() {
+        let (mut request, defaults, uses) = fixture();
+        request["messages"][0]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+        let settings = luna(defaults);
+        let threads = Threads::default();
+        assert!(threads.prior(&request, "gpt-6-luna").is_none());
+        let first = side_request(&request, &uses, &settings, None);
+        assert!(first["messages"][0]["content"][0].get("cache_control").is_none());
+        threads.record(&request, "gpt-6-luna", &first, None);
+
+        let mut second_request = next_step(&request, 1);
+        // Claude Code's billing header changes each request, and a text message may arrive as
+        // a string the next time; neither is a different conversation.
+        second_request["system"][0]["text"] = json!("sys, billing changed");
+        second_request["messages"][0]["content"] = json!("hi");
+        let prior = threads.prior(&second_request, "gpt-6-luna").expect("continues");
+        let second = side_request(&second_request, &uses, &settings, Some(&prior));
+        let (a, b) = (first["messages"].as_array().unwrap(), second["messages"].as_array().unwrap());
+        // The first review request is an exact prefix of the second, earlier review included.
+        assert_eq!(&b[..a.len()], &a[..]);
+        assert_eq!(b[a.len()], second_request["messages"][1]);
+        assert_eq!(b[a.len() + 1], unmarked(&second_request["messages"][2]));
+        assert_eq!(b[a.len() + 2]["content"][0]["text"], json!(AWAITING));
+        assert!(b[a.len() + 3]["content"][0]["text"].as_str().unwrap().starts_with("<auto-mode-review>"));
+        assert_eq!(b.len(), a.len() + 4);
+        threads.record(&second_request, "gpt-6-luna", &second, Some(&prior));
+        let third = next_step(&second_request, 2);
+        assert_eq!(threads.prior(&third, "gpt-6-luna").unwrap().messages, b.to_vec());
+    }
+
+    #[test]
+    fn a_changed_conversation_or_a_long_thread_starts_again() {
+        let (request, defaults, uses) = fixture();
+        let settings = luna(defaults);
+        let threads = Threads::default();
+        let first = side_request(&request, &uses, &settings, None);
+        threads.record(&request, "gpt-6-luna", &first, None);
+        let mut next = next_step(&next_step(&request, 1), 2);
+        assert!(threads.prior(&next, "gpt-6-luna").is_some());
+        assert!(threads.prior(&next, "gpt-6.2-sol").is_none(), "another reviewer has its own thread");
+        // Compaction or context editing rewrote a message the reviewer has seen.
+        let mut edited = next.clone();
+        edited["messages"][0]["content"][0]["text"] = json!("compacted");
+        assert!(threads.prior(&edited, "gpt-6-luna").is_none());
+        // Same first message, but the stored part of the conversation changed.
+        let mut other = request.clone();
+        other["messages"].as_array_mut().unwrap().push(json!({"role":"assistant","content":"x"}));
+        threads.record(&other, "gpt-6-luna", &side_request(&other, &uses, &settings, None), None);
+        next["messages"][1]["content"] = json!("y");
+        assert!(threads.prior(&next, "gpt-6-luna").is_none());
+        // Enough earlier review text: start again rather than grow the reviewer's context.
+        let later = next_step(&other, 3);
+        assert!(threads.prior(&later, "gpt-6-luna").is_some());
+        let key = thread_key(&other, "gpt-6-luna");
+        threads.map.lock().unwrap().get_mut(&key).unwrap().review_bytes = MAX_REVIEW_BYTES;
+        assert!(threads.prior(&later, "gpt-6-luna").is_none());
+    }
+
+    #[test]
+    fn a_same_model_review_never_uses_a_thread() {
+        let (request, defaults, uses) = fixture();
+        let settings = Settings::new(defaults);
+        let threads = Threads::default();
+        let prior = Prior { messages: vec![json!({"role":"user","content":"old"})], seen: 0, review_bytes: 0 };
+        // Even with a prior request, the agent's own request stays the exact prefix.
+        assert_eq!(side_request(&request, &uses, &settings, Some(&prior))["messages"][0], request["messages"][0]);
+        assert!(threads.prior(&request, "gpt-6.2-sol").is_none());
     }
 }
