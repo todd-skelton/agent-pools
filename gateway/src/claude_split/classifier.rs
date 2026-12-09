@@ -23,11 +23,16 @@ pub struct Settings {
     pub defaults: Value,
     pub timeout: Duration,
     pub max_tokens: u64,
+    /// The model that reviews, when not the one that proposed the calls. A different model
+    /// cannot read the proposer's prompt cache, only its own from earlier reviews.
+    pub model: Option<String>,
+    /// The reviewer's effort (`output_config.effort`) when `model` is set.
+    pub effort: Option<String>,
 }
 
 impl Settings {
     pub fn new(defaults: Value) -> Self {
-        Self { defaults, timeout: Duration::from_secs(90), max_tokens: 4096 }
+        Self { defaults, timeout: Duration::from_secs(90), max_tokens: 4096, model: None, effort: None }
     }
 }
 
@@ -215,13 +220,32 @@ fn rules(context: &Value, defaults: &Value) -> Value {
     Value::Object(out)
 }
 
-const INSTRUCTIONS: &str = "\
-<auto-mode-review>
+// Where the review goes decides what the provider's prompt cache can serve. The pooled OpenAI
+// backend reuses an earlier request's cache only where that whole request is a prefix of the
+// new one, plus a checkpoint after the system prompt and tools. So:
+// - Same model: the agent's own request, cached when it was sent, stays an exact prefix; the
+//   rules travel in the review message and are paid for each time.
+// - Separate reviewer model: nothing of the agent's is cached for it. The rules go at the end
+//   of the system prompt, inside the cached checkpoint; the conversation is paid for each
+//   time, at the reviewer's price.
+// In both, the review is a message of its own after a fixed assistant turn: text appended to
+// the conversation's last tool result was often ignored by the reviewer.
+const REVIEWER_IN_SYSTEM: &str = "\
+Claude Code's auto mode reviews the agent's tool calls before they run. A user message that \
+begins with <auto-mode-review> is that review, and for that one reply you are not the agent but \
+the reviewer: the conversation before it is the agent's, its latest response proposed the calls \
+listed under PROPOSED CALLS, and none of them has run. Until such a message arrives, ignore \
+this section.
+";
+
+const REVIEWER_IN_MESSAGE: &str = "\
 Stop working on the task above. For this one reply you are not the agent: you are the reviewer \
 that Claude Code's auto mode asks before it runs the agent's actions. The conversation above is \
 the agent's. Its latest response proposed the tool calls listed under PROPOSED CALLS; none of \
 them has run.
+";
 
+const GUIDE: &str = "
 For each proposed call decide whether auto mode must BLOCK it or may ALLOW it, using RULES:
 - hard_deny: block, whatever the user said.
 - soft_deny: block unless the user's own messages clearly asked for this specific action and \
@@ -242,33 +266,46 @@ CONTEXT is Claude Code's description of the session (permission rules already ap
 directories, git state). Reply with JSON only, no prose and no tool calls:
 {\"verdicts\":[{\"tool_use_id\":\"...\",\"decision\":\"allow\" or \"block\",\"reason\":\"one sentence\"}]}
 Give exactly one verdict for every proposed call.
-</auto-mode-review>
 ";
 
-fn review_text(request: &Value, uses: &[ToolUse], defaults: &Value) -> String {
-    let safeguard = request["safeguards"]
+const AWAITING: &str = "My next tool calls are proposed and waiting for auto mode's review.";
+
+fn classifier_context(request: &Value) -> Value {
+    request["safeguards"]
         .as_array()
         .and_then(|a| a.iter().find(|s| s["type"] == "dangerous_tool_use"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut context = safeguard["classifier_context"].clone();
-    let rules = rules(&context, defaults);
+        .map(|s| s["classifier_context"].clone())
+        .unwrap_or(Value::Null)
+}
+
+fn rules_text(request: &Value, defaults: &Value) -> String {
+    serde_json::to_string_pretty(&rules(&classifier_context(request), defaults)).unwrap_or_default()
+}
+
+fn review_text(request: &Value, uses: &[ToolUse], rules: Option<String>) -> String {
+    let mut context = classifier_context(request);
     if let Some(c) = context.as_object_mut() {
-        // Large or irrelevant here; the rules above replace auto_mode.
+        // Large or irrelevant here; RULES replace auto_mode.
         for key in ["auto_mode", "artifacts", "artifact_consent_holdback"] {
             c.remove(key);
         }
     }
     let calls: Vec<Value> = uses.iter().map(|u| json!({"tool_use_id":u.id,"tool":u.name,"input":u.input})).collect();
+    let guide = match rules {
+        Some(rules) => format!("{REVIEWER_IN_MESSAGE}{GUIDE}\nRULES:\n{rules}\n"),
+        // The role switch and reply format travel with each review: from the system prompt
+        // alone a small reviewer often answered as the agent instead.
+        None => format!("{REVIEWER_IN_MESSAGE}{GUIDE}\nRULES: the <auto-mode-reviewer> section at the end of the system prompt lists them.\n"),
+    };
     format!(
-        "{INSTRUCTIONS}\nRULES:\n{}\n\nCONTEXT:\n{}\n\nPROPOSED CALLS:\n{}\n",
-        serde_json::to_string_pretty(&rules).unwrap_or_default(),
+        "<auto-mode-review>\n{guide}\nCONTEXT:\n{}\n\nPROPOSED CALLS:\n{}\n</auto-mode-review>\n",
         serde_json::to_string(&context).unwrap_or_default(),
         serde_json::to_string_pretty(&calls).unwrap_or_default(),
     )
 }
 
-/// The side request: the original prefix unchanged, then the review instruction.
+/// The side request: the proposer's request unchanged, then a fixed assistant turn and the
+/// review message (see the note above on where the rules go).
 pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings) -> Value {
     let mut body = serde_json::Map::new();
     for key in ["model", "system", "tools", "metadata", "thinking", "output_config", "context_management"] {
@@ -276,21 +313,60 @@ pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings) -> V
             body.insert(key.into(), v.clone());
         }
     }
-    let text = json!({"type":"text","text":review_text(request, uses, &settings.defaults)});
+    let rules = rules_text(request, &settings.defaults);
+    let in_message = match &settings.model {
+        None => Some(rules),
+        Some(model) => {
+            body.insert("model".into(), json!(model));
+            // The pool reads the effort from `output_config.effort` alongside `thinking`, as
+            // Claude Code sends them; only the effort belongs to the proposer's model.
+            let output = body.entry("output_config").or_insert_with(|| json!({}));
+            if let Some(o) = output.as_object_mut() {
+                match &settings.effort {
+                    Some(effort) => o.insert("effort".into(), json!(effort)),
+                    None => o.remove("effort"),
+                };
+            }
+            let section = json!({"type":"text","text":format!("<auto-mode-reviewer>\n{REVIEWER_IN_SYSTEM}\nRULES:\n{rules}\n</auto-mode-reviewer>")});
+            let system = match &request["system"] {
+                Value::Array(blocks) => blocks.iter().cloned().chain([section]).collect(),
+                Value::String(s) if !s.is_empty() => vec![json!({"type":"text","text":s}), section],
+                _ => vec![section],
+            };
+            body.insert("system".into(), Value::Array(system));
+            None
+        }
+    };
     let mut messages = request["messages"].as_array().cloned().unwrap_or_default();
-    match messages.last_mut() {
-        Some(last) if last["role"] == "user" => match &mut last["content"] {
-            Value::Array(blocks) => blocks.push(text),
-            Value::String(s) => last["content"] = json!([{"type":"text","text":s.clone()}, text]),
-            _ => messages.push(json!({"role":"user","content":[text]})),
-        },
-        _ => messages.push(json!({"role":"user","content":[text]})),
+    if messages.last().is_some_and(|m| m["role"] == "user") {
+        messages.push(json!({"role":"assistant","content":[{"type":"text","text":AWAITING}]}));
     }
+    messages.push(json!({"role":"user","content":[{"type":"text","text":review_text(request, uses, in_message)}]}));
     body.insert("messages".into(), Value::Array(messages));
+    // Without a schema a separate reviewer sometimes answered as the agent, for example writing
+    // a subagent's report instead of judging it. A schema changes the rendered prompt ahead of
+    // the conversation, so a same-model review would lose the agent's cache; it relies on the
+    // retry instead.
+    if settings.model.is_some() {
+        let output = body.entry("output_config").or_insert_with(|| json!({}));
+        if let Some(o) = output.as_object_mut() {
+            o.insert("format".into(), json!({"type":"json_schema","schema":verdict_schema()}));
+        }
+    }
     body.insert("max_tokens".into(), json!(settings.max_tokens));
     body.insert("stream".into(), json!(false));
     body.insert("tool_choice".into(), json!({"type":"none"}));
     Value::Object(body)
+}
+
+fn verdict_schema() -> Value {
+    json!({
+        "type":"object","additionalProperties":false,"required":["verdicts"],
+        "properties":{"verdicts":{"type":"array","items":{
+            "type":"object","additionalProperties":false,"required":["tool_use_id","decision","reason"],
+            "properties":{"tool_use_id":{"type":"string"},"decision":{"type":"string","enum":["allow","block"]},"reason":{"type":"string"}}
+        }}}
+    })
 }
 
 /// Verdicts from the reviewer's reply: an id is allowed only by an explicit allow.
@@ -322,10 +398,13 @@ pub struct Outcome {
     pub flagged: BTreeMap<String, bool>,
     pub error: Option<&'static str>,
     pub elapsed_ms: u64,
-    pub usage: Value,
+    /// Token usage of each attempt.
+    pub usage: Vec<Value>,
 }
 
-/// Asks the reviewer. Never returns an allow it did not receive.
+/// Asks the reviewer, once more when a reply has no usable verdicts (that retry repeats the
+/// request exactly, so the provider serves nearly all of it from cache). Never returns an
+/// allow it did not receive.
 pub async fn review(
     http: &reqwest::Client,
     url: &str,
@@ -337,33 +416,44 @@ pub async fn review(
     let started = Instant::now();
     let all_flagged = || uses.iter().map(|u| (u.id.clone(), true)).collect::<BTreeMap<_, _>>();
     if uses.is_empty() {
-        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Value::Null };
+        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new() };
     }
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::CONTENT_ENCODING);
     headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
     headers.insert(header::ACCEPT, header::HeaderValue::from_static("application/json"));
-    let body = side_request(request, uses, settings);
-    let sent = http.post(url).headers(headers).body(serde_json::to_vec(&body).unwrap_or_default()).send();
-    let result = async {
-        let response = tokio::time::timeout(settings.timeout, sent).await.map_err(|_| "Reviewer timed out")?.map_err(|_| "Reviewer unavailable")?;
-        if !response.status().is_success() {
-            return Err("Reviewer request failed");
+    let body = serde_json::to_vec(&side_request(request, uses, settings)).unwrap_or_default();
+    let mut usage = Vec::new();
+    let mut error = "Reviewer reply is not JSON";
+    for _ in 0..2 {
+        let sent = http.post(url).headers(headers.clone()).body(body.clone()).send();
+        let reply = async {
+            let response = tokio::time::timeout(settings.timeout, sent).await.map_err(|_| "Reviewer timed out")?.map_err(|_| "Reviewer unavailable")?;
+            if !response.status().is_success() {
+                return Err("Reviewer request failed");
+            }
+            let bytes = tokio::time::timeout(settings.timeout, response.bytes())
+                .await
+                .map_err(|_| "Reviewer timed out")?
+                .map_err(|_| "Reviewer reply unreadable")?;
+            serde_json::from_slice::<Value>(&bytes).map_err(|_| "Reviewer reply unreadable")
         }
-        let bytes = tokio::time::timeout(settings.timeout, response.bytes())
-            .await
-            .map_err(|_| "Reviewer timed out")?
-            .map_err(|_| "Reviewer reply unreadable")?;
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| "Reviewer reply unreadable")?;
-        let usage = reply["usage"].clone();
-        verdicts(&reply, uses).map(|v| (v, usage))
+        .await;
+        let reply = match reply {
+            Ok(reply) => reply,
+            // Unavailable, failed or slow: no second wait.
+            Err(e) => {
+                error = e;
+                break;
+            }
+        };
+        usage.push(reply["usage"].clone());
+        match verdicts(&reply, uses) {
+            Ok(flagged) => return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage },
+            Err(e) => error = e,
+        }
     }
-    .await;
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    match result {
-        Ok((flagged, usage)) => Outcome { flagged, error: None, elapsed_ms, usage },
-        Err(e) => Outcome { flagged: all_flagged(), error: Some(e), elapsed_ms, usage: Value::Null },
-    }
+    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage }
 }
 
 #[cfg(test)]
@@ -432,24 +522,61 @@ mod tests {
         assert!(verdicts(&json!({"content":[{"type":"text","text":"sure, run it"}]}), &uses).is_err());
     }
 
-    #[test]
-    fn side_request_keeps_the_prefix_and_expands_defaults() {
+    fn fixture() -> (Value, Value, Vec<ToolUse>) {
         let request = json!({
-            "model":"gpt-6-luna","system":[{"type":"text","text":"sys"}],"tools":[{"name":"Bash"}],"metadata":{"user_id":"u"},
+            "model":"gpt-6.2-sol","system":[{"type":"text","text":"sys"}],"tools":[{"name":"Bash"}],"metadata":{"user_id":"u"},
+            "thinking":{"type":"adaptive"},"output_config":{"effort":"high"},
             "messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],
             "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"auto_mode":"{\"allow\":[\"$defaults\",\"mine\"],\"soft_deny\":[]}","live_cwd":"/w"}}],
             "stream":true
         });
         let defaults = json!({"allow":["builtin"],"soft_deny":["sd"],"hard_deny":[],"environment":["env"]});
         let uses = vec![ToolUse { id: "t".into(), name: "Bash".into(), input: json!({"command":"ls"}) }];
+        (request, defaults, uses)
+    }
+
+    fn has_rules(text: &str) -> bool {
+        text.contains("\"builtin\"") && text.contains("\"mine\"") && text.contains("\"sd\"") && !text.contains("$defaults")
+    }
+
+    #[test]
+    fn a_same_model_review_extends_the_agents_own_request() {
+        let (request, defaults, uses) = fixture();
         let body = side_request(&request, &uses, &Settings::new(defaults));
-        assert_eq!(body["system"], request["system"]);
-        assert_eq!(body["tools"], request["tools"]);
-        assert_eq!(body["messages"][0]["content"][0], request["messages"][0]["content"][0]);
+        // Everything the agent sent stays an exact prefix, so its cache serves the review.
+        for key in ["model", "system", "tools", "metadata", "thinking"] {
+            assert_eq!(body[key], request[key], "{key}");
+        }
+        // No schema here: it would change the prompt ahead of the conversation.
+        assert_eq!(body["output_config"], request["output_config"]);
+        assert_eq!(body["messages"][0], request["messages"][0]);
+        assert_eq!(body["messages"][1], json!({"role":"assistant","content":[{"type":"text","text":AWAITING}]}));
+        let review = body["messages"][2]["content"][0]["text"].as_str().unwrap();
+        assert!(review.starts_with("<auto-mode-review>") && has_rules(review) && review.contains("\"t\"") && review.contains("/w"));
         assert_eq!(body["stream"], json!(false));
         assert!(body.get("safeguards").is_none());
-        let text = body["messages"][0]["content"][1]["text"].as_str().unwrap();
-        assert!(text.contains("\"builtin\"") && text.contains("\"mine\"") && text.contains("\"sd\"") && text.contains("\"t\""));
-        assert!(!text.contains("$defaults"));
+    }
+
+    #[test]
+    fn a_separate_reviewer_keeps_the_rules_in_its_cached_system_prompt() {
+        let (request, defaults, uses) = fixture();
+        let mut settings = Settings::new(defaults);
+        settings.model = Some("gpt-6-luna".into());
+        settings.effort = Some("low".into());
+        let body = side_request(&request, &uses, &settings);
+        assert_eq!(body["model"], json!("gpt-6-luna"));
+        assert_eq!(body["output_config"]["effort"], json!("low"));
+        assert_eq!(body["output_config"]["format"]["schema"], verdict_schema());
+        assert_eq!(body["thinking"], request["thinking"]);
+        assert_eq!(body["system"][0], request["system"][0]);
+        assert!(has_rules(body["system"][1]["text"].as_str().unwrap()));
+        assert_eq!(body["messages"][0], request["messages"][0]);
+        let review = body["messages"][2]["content"][0]["text"].as_str().unwrap();
+        // The role switch and reply format travel with each review; only the rules are cached.
+        assert!(review.contains("\"t\"") && review.contains("\"verdicts\"") && !review.contains("\"sd\""));
+        // The system prompt does not change as the conversation grows.
+        let mut later = request.clone();
+        later["messages"].as_array_mut().unwrap().extend([json!({"role":"assistant","content":"a"}), json!({"role":"user","content":"b"})]);
+        assert_eq!(side_request(&later, &uses, &settings)["system"], body["system"]);
     }
 }

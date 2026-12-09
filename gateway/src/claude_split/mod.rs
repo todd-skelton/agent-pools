@@ -535,7 +535,7 @@ fn reviewed(
                         if let Some(settings) = settings {
                             let o = classifier::review(&st.s.http, &st.url, st.headers.clone(), &settings, &st.request, &uses).await;
                             // Counts and token usage only; never the request, calls or reasons.
-                            emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"toolUses":uses.len(),
+                            emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"reviewer":settings.model.as_deref().or(st.request["model"].as_str()),"toolUses":uses.len(),
                                 "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage}));
                             flagged = o.flagged;
                         } else {
