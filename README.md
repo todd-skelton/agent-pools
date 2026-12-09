@@ -672,7 +672,9 @@ it missed rather than drifting. The parts that were not ported for the copy are 
 - admission probes with the real tools (`live::admission::Native`, model-admission.mjs): the
   first `codex.exe`/`claude.exe` on `PATH`, no shell, the prompt on stdin, 240 s each, in a
   directory of its own under the temp directory that is removed after; Codex's verdict needs
-  the pool's routing line in `logs/main.log`. Each probe gets the environment
+  the pool's routing line in `logs/main.log`, whose stamps are read in the host's own time zone
+  (the proxy writes local time; the dashboard's UTC-6 zone found nothing on the UTC Linux host
+  until 2026-12-09). Each probe gets the environment
   `ops/Invoke-PooledLane.ps1` gives a lane: `CODEX_HOME` or `CLAUDE_CONFIG_DIR` set to the
   install's `profiles/codex` or `profiles/claude`, the pool's `clientKey` (and for Claude
   `ANTHROPIC_BASE_URL` at the proxy), the caller's own keys and Codex session variables removed.
