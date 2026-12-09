@@ -672,7 +672,14 @@ it missed rather than drifting. The parts that were not ported for the copy are 
 - admission probes with the real tools (`live::admission::Native`, model-admission.mjs): the
   first `codex.exe`/`claude.exe` on `PATH`, no shell, the prompt on stdin, 240 s each, in a
   directory of its own under the temp directory that is removed after; Codex's verdict needs
-  the pool's routing line in `logs/main.log`. Probing waits while a
+  the pool's routing line in `logs/main.log`. Each probe gets the environment
+  `ops/Invoke-PooledLane.ps1` gives a lane: `CODEX_HOME` or `CLAUDE_CONFIG_DIR` set to the
+  install's `profiles/codex` or `profiles/claude`, the pool's `clientKey` (and for Claude
+  `ANTHROPIC_BASE_URL` at the proxy), the caller's own keys and Codex session variables removed.
+  So `profiles/codex/config.toml` must hold the `account_pool` provider and paths that exist on
+  the host. Node's probes inherited the user's own `~/.codex` and `~/.claude`; on the Linux host
+  those did not exist and every probe failed before reaching the pool (2026-12-09). A failed
+  probe's reason ends with the tool's last `Error` line (or Claude's `result`). Probing waits while a
   `controller-release-battery.ps1` runs (found with the process list, not CIM). A tool's
   `--version` is read again only when its executable changes, with a 90 s limit: Node read it
   every run with 30 s, and its timing out failed the whole refresh about 13 times since 10-19;

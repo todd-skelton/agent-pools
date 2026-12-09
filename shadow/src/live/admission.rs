@@ -8,10 +8,17 @@
 //! (`models::admit`). Each probe runs in a directory of its own under the temp directory,
 //! removed after.
 //!
-//! One difference: a tool's version (`--version`) is read again only when its executable
+//! Differences: a tool's version (`--version`) is read again only when its executable
 //! changes (path, size, modification time). model-admission.mjs read it every run with a 30 s
 //! limit, and `--version` timing out failed the whole refresh (13 runs since 2026-10-19); here
 //! the limit is 90 s and most runs read nothing.
+//!
+//! A probe also gets the environment ops/Invoke-PooledLane.ps1 gives a lane (`lane_env`): the
+//! install's `profiles/codex` or `profiles/claude`, the pool's client key, and for Claude the
+//! proxy as its base URL. model-admission.mjs inherited the user's own `~/.codex` and
+//! `~/.claude`, which on Windows happened to route through the pool and on the Linux install
+//! did not exist, so every probe there failed before reaching the pool (2026-12-09). A failed
+//! probe's reason carries the tool's own last error line (`failure_detail`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -69,17 +76,27 @@ pub fn version_of(printed: &str) -> String {
 pub struct Ran {
     pub code: Option<i32>,
     pub stdout: String,
+    pub stderr: String,
 }
 
-/// `run(exe, args, cwd, input)`: no shell, no window, `input` on stdin, ended after `limit`. A
-/// child that does not start is code -1.
-pub async fn run(exe: &Path, args: &[String], cwd: &Path, input: &str, limit: Duration) -> Ran {
+/// Environment changes for a child: a value sets the variable, `None` removes it.
+pub type EnvChanges = Vec<(&'static str, Option<String>)>;
+
+/// `run(exe, args, cwd, input)`: no shell, no window, `input` on stdin, `env` applied over the
+/// inherited environment, ended after `limit`. A child that does not start is code -1.
+pub async fn run(exe: &Path, args: &[String], cwd: &Path, input: &str, limit: Duration, env: &EnvChanges) -> Ran {
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args).current_dir(cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    for (name, value) in env {
+        match value {
+            Some(v) => cmd.env(name, v),
+            None => cmd.env_remove(name),
+        };
+    }
     super::machine::hide_window(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => return Ran { code: Some(-1), stdout: String::new() },
+        Err(e) => return Ran { code: Some(-1), stdout: String::new(), stderr: e.to_string() },
     };
     if let Some(mut stdin) = child.stdin.take() {
         let input = input.to_string();
@@ -101,13 +118,50 @@ pub async fn run(exe: &Path, args: &[String], cwd: &Path, input: &str, limit: Du
             }
         };
         tokio::join!(read_out, read_err);
-        (o, child.wait().await)
+        (o, e, child.wait().await)
     };
     match tokio::time::timeout(limit, read).await {
-        Ok((o, status)) => Ran { code: status.ok().and_then(|s| s.code()), stdout: String::from_utf8_lossy(&o).into_owned() },
+        Ok((o, e, status)) => Ran {
+            code: status.ok().and_then(|s| s.code()),
+            stdout: String::from_utf8_lossy(&o).into_owned(),
+            stderr: String::from_utf8_lossy(&e).into_owned(),
+        },
         // Dropping the read ends the child (kill_on_drop), as Node's child.kill() did.
-        Err(_) => Ran { code: None, stdout: String::new() },
+        Err(_) => Ran { code: None, stdout: String::new(), stderr: String::new() },
     }
+}
+
+/// What ops/Invoke-PooledLane.ps1 changes for a lane of `provider`, so a probe runs on the
+/// launch path lanes use rather than on whatever the service user's own config says.
+pub fn lane_env(root: &Path, provider: &str, client_key: &str, proxy_port: u16) -> EnvChanges {
+    let mut env: EnvChanges = vec![("AGENT_POOL_API_KEY", Some(client_key.to_string()))];
+    for name in ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_SESSION_ID", "CODEX_THREAD_ID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_CI", "CODEX_PERMISSION_PROFILE"] {
+        env.push((name, None));
+    }
+    let profile = |name: &str| Some(root.join("profiles").join(name).to_string_lossy().into_owned());
+    if provider == "claude" {
+        env.extend([
+            ("CLAUDE_CONFIG_DIR", profile("claude")),
+            ("ANTHROPIC_BASE_URL", Some(format!("http://127.0.0.1:{proxy_port}"))),
+            ("ANTHROPIC_AUTH_TOKEN", Some(client_key.to_string())),
+            ("ANTHROPIC_API_KEY", None),
+            ("CLAUDE_CODE_OAUTH_TOKEN", None),
+        ]);
+    } else {
+        env.extend([("CODEX_HOME", profile("codex")), ("OPENAI_API_KEY", None), ("CODEX_ACCESS_TOKEN", None)]);
+    }
+    env
+}
+
+/// A short account of why a tool failed, for the probe's reason: the last `Error` line it wrote
+/// to stderr (else its last stderr line), else Claude's JSON `result`; at most 200 characters.
+pub fn failure_detail(stdout: &str, stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines.iter().rev().find(|l| l.starts_with("Error")).or(lines.last()).map(|l| l.to_string()).or_else(|| {
+        let doc: Value = serde_json::from_str(stdout.trim().lines().last()?).ok()?;
+        doc.get("result").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string())
+    })?;
+    Some(line.chars().take(200).collect())
 }
 
 /// A probe's own working directory under the temp directory (mkdtemp's `model-admission-`),
@@ -159,7 +213,7 @@ impl Native {
             return Ok(v.clone());
         }
         let cwd = std::env::temp_dir();
-        let ran = run(&exe, &["--version".to_string()], &cwd, "", VERSION_TIMEOUT).await;
+        let ran = run(&exe, &["--version".to_string()], &cwd, "", VERSION_TIMEOUT, &Vec::new()).await;
         match ran.code {
             Some(0) => {}
             Some(code) => return Err(format!("{} --version: exit {code}", exe.display())),
@@ -170,9 +224,23 @@ impl Native {
         Ok(v)
     }
 
+    /// `lane_env` for this install: the client key from `state/secrets.json` (read each probe, so
+    /// a rotation applies at once) and `proxyPort` from `state/install.json`.
+    fn lane_env(&self, provider: &str) -> Result<EnvChanges, String> {
+        let secrets = super::read_json(&self.root.join("state/secrets.json")).map_err(|e| format!("state/secrets.json: {e}"))?;
+        let key = secrets.get("clientKey").and_then(Value::as_str).filter(|k| !k.is_empty()).ok_or("state/secrets.json has no clientKey")?;
+        let install = super::read_json(&self.root.join("state/install.json")).unwrap_or_default();
+        let port = install.get("proxyPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(8317);
+        Ok(lane_env(&self.root, provider, key, port))
+    }
+
     async fn probe_now(&self, provider: &str, id: &str, effort: &str) -> Value {
         let start = now_ms();
         let exe = match resolve_exe(provider) {
+            Ok(e) => e,
+            Err(e) => return json!({ "ok": false, "reason": e, "durationMs": 0 }),
+        };
+        let env = match self.lane_env(provider) {
             Ok(e) => e,
             Err(e) => return json!({ "ok": false, "reason": e, "durationMs": 0 }),
         };
@@ -181,15 +249,22 @@ impl Native {
             Err(e) => return json!({ "ok": false, "reason": format!("temp directory: {e}"), "durationMs": 0 }),
         };
         let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let failed = |code: Option<i32>| json!({ "ok": false, "reason": format!("exit {}", code.map_or("null".into(), |c| c.to_string())) });
+        let failed = |r: &Ran| {
+            let code = r.code.map_or("null".into(), |c| c.to_string());
+            let reason = match failure_detail(&r.stdout, &r.stderr) {
+                Some(detail) => format!("exit {code}: {detail}"),
+                None => format!("exit {code}"),
+            };
+            json!({ "ok": false, "reason": reason })
+        };
         let mut verdict = if provider == "claude" {
-            let r = run(&exe, &s(&["--model", id, "--effort", effort, "--print", "--output-format", "json"]), &scratch.0, PROMPT, PROBE_TIMEOUT).await;
-            if r.code == Some(0) { registry::judge_claude(id, &r.stdout).unwrap_or_else(|e| json!({ "ok": false, "reason": e })) } else { failed(r.code) }
+            let r = run(&exe, &s(&["--model", id, "--effort", effort, "--print", "--output-format", "json"]), &scratch.0, PROMPT, PROBE_TIMEOUT, &env).await;
+            if r.code == Some(0) { registry::judge_claude(id, &r.stdout).unwrap_or_else(|e| json!({ "ok": false, "reason": e })) } else { failed(&r) }
         } else {
             let effort_arg = format!("model_reasoning_effort={effort}");
             let args = s(&["exec", "--skip-git-repo-check", "-m", id, "-c", "model_provider=account_pool", "-c", &effort_arg, "-c", "features.apps=false", "--json", "-"]);
-            let r = run(&exe, &args, &scratch.0, PROMPT, PROBE_TIMEOUT).await;
-            if r.code == Some(0) { registry::judge_codex(&r.stdout) } else { failed(r.code) }
+            let r = run(&exe, &args, &scratch.0, PROMPT, PROBE_TIMEOUT, &env).await;
+            if r.code == Some(0) { registry::judge_codex(&r.stdout) } else { failed(&r) }
         };
         let end = now_ms();
         drop(scratch);
@@ -265,16 +340,77 @@ mod tests {
         );
         #[cfg(not(windows))]
         let (cmd, echo, exit3, slow) = (PathBuf::from("/bin/sh"), s(&["-c", "cat"]), s(&["-c", "exit 3"]), s(&["-c", "sleep 30"]));
-        let echoed = run(&cmd, &echo, &cwd, "Reply with exactly: OK", Duration::from_secs(20)).await;
+        let none = Vec::new();
+        let echoed = run(&cmd, &echo, &cwd, "Reply with exactly: OK", Duration::from_secs(20), &none).await;
         assert_eq!((echoed.code, echoed.stdout.trim()), (Some(0), "Reply with exactly: OK"));
-        let failed = run(&cmd, &exit3, &cwd, "", Duration::from_secs(20)).await;
+        let failed = run(&cmd, &exit3, &cwd, "", Duration::from_secs(20), &none).await;
         assert_eq!(failed.code, Some(3));
         let started = std::time::Instant::now();
-        let slow = run(&cmd, &slow, &cwd, "", Duration::from_millis(500)).await;
+        let slow = run(&cmd, &slow, &cwd, "", Duration::from_millis(500), &none).await;
         assert_eq!(slow.code, None);
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
-        let missing = run(&cwd.join("no-such-tool.exe"), &[], &cwd, "", Duration::from_secs(5)).await;
+        let missing = run(&cwd.join("no-such-tool.exe"), &[], &cwd, "", Duration::from_secs(5), &none).await;
         assert_eq!(missing.code, Some(-1));
+    }
+
+    /// The changes reach the child: a value is set, `None` is removed though the parent has it,
+    /// and stderr is kept apart from stdout.
+    #[tokio::test]
+    async fn a_child_gets_the_environment_changes_and_its_stderr_is_kept() {
+        let cwd = std::env::temp_dir();
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // A variable the parent always has, removed: PATH on Windows; HOME on Unix, where sh
+        // would supply a default PATH of its own.
+        #[cfg(windows)]
+        let (cmd, args, removed) = (
+            PathBuf::from(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into())),
+            s(&["/d", "/c", "echo [%ADMISSION_TEST_SET%][%PATH%]& echo Error: on stderr 1>&2"]),
+            "PATH",
+        );
+        #[cfg(not(windows))]
+        let (cmd, args, removed) = (PathBuf::from("/bin/sh"), s(&["-c", "echo \"[$ADMISSION_TEST_SET][${HOME-unset}]\"; echo 'Error: on stderr' >&2"]), "HOME");
+        let env: EnvChanges = vec![("ADMISSION_TEST_SET", Some("given".into())), (removed, None)];
+        let r = run(&cmd, &args, &cwd, "", Duration::from_secs(20), &env).await;
+        assert_eq!(r.code, Some(0));
+        #[cfg(windows)]
+        assert_eq!(r.stdout.trim(), "[given][%PATH%]");
+        #[cfg(not(windows))]
+        assert_eq!(r.stdout.trim(), "[given][unset]");
+        assert_eq!(r.stderr.trim(), "Error: on stderr");
+    }
+
+    /// A probe runs as a lane does: the install's profile, the client key, nothing of the
+    /// caller's own session or credentials.
+    #[test]
+    fn a_probe_gets_the_lane_environment() {
+        let root = Path::new("/srv/pool");
+        let get = |env: &EnvChanges, name: &str| env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+        let codex = lane_env(root, "codex", "client-key", 8317);
+        assert_eq!(get(&codex, "CODEX_HOME"), Some(Some(root.join("profiles").join("codex").to_string_lossy().into_owned())));
+        assert_eq!(get(&codex, "AGENT_POOL_API_KEY"), Some(Some("client-key".into())));
+        for cleared in ["OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_THREAD_ID", "CODEX_SESSION_ID"] {
+            assert_eq!(get(&codex, cleared), Some(None), "{cleared}");
+        }
+        assert_eq!(get(&codex, "ANTHROPIC_BASE_URL"), None);
+        let claude = lane_env(root, "claude", "client-key", 9001);
+        assert_eq!(get(&claude, "CLAUDE_CONFIG_DIR"), Some(Some(root.join("profiles").join("claude").to_string_lossy().into_owned())));
+        assert_eq!(get(&claude, "ANTHROPIC_BASE_URL"), Some(Some("http://127.0.0.1:9001".into())));
+        assert_eq!(get(&claude, "ANTHROPIC_AUTH_TOKEN"), Some(Some("client-key".into())));
+        assert_eq!(get(&claude, "ANTHROPIC_API_KEY"), Some(None));
+        assert_eq!(get(&claude, "CLAUDE_CODE_OAUTH_TOKEN"), Some(None));
+        assert_eq!(get(&claude, "CODEX_HOME"), None);
+    }
+
+    /// What 2026-12-09's failures said, as their reasons now carry it.
+    #[test]
+    fn a_failure_says_what_the_tool_said() {
+        assert_eq!(failure_detail("", "Error: Model provider `account_pool` not found\n").as_deref(), Some("Error: Model provider `account_pool` not found"));
+        assert_eq!(failure_detail("", "warning: one\nError: the cause\nhint: try again\n").as_deref(), Some("Error: the cause"));
+        assert_eq!(failure_detail("", "\nsomething broke\n\n").as_deref(), Some("something broke"));
+        let claude = r#"{"type":"result","is_error":true,"api_error":"no_credential","result":"Not logged in · Please run /login"}"#;
+        assert_eq!(failure_detail(claude, "").as_deref(), Some("Not logged in · Please run /login"));
+        assert_eq!(failure_detail("not json", ""), None);
+        assert_eq!(failure_detail("", &"x".repeat(500)).map(|d| d.chars().count()), Some(200));
     }
 
     #[cfg(windows)]
