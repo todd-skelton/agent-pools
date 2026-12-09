@@ -91,7 +91,8 @@ fn restatus(shadow: &Shared, d: &mut Data) {
 }
 
 /// Each part of the dashboard as the live page fills its containers (`#attention`,
-/// `#prov-claude`, ...), for `pools-shadow render-dash`, which sets them beside the JavaScript's.
+/// `#prov-claude`, ...), for the dashboard tests.
+#[cfg(test)]
 pub fn fragments(d: &Data, filter: Option<&str>, open: Option<&str>) -> serde_json::Map<String, Value> {
     fn html(r: impl Render) -> Value {
         let mut out = String::new();

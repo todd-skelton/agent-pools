@@ -4,7 +4,7 @@
 //!
 //! Accounts are read as the service holds them (JSON, after `currentAccount`), so the port reads
 //! them as loosely as the JavaScript does. Held to every call in Agent Pools' pool-usage tests
-//! (`golden/usage-hook.mjs`, `tests/pool_usage.rs`).
+//! (`golden/outputs/pool-usage/cases.json`, `tests/pool_usage.rs`).
 //!
 //! Where the JavaScript would throw a `TypeError` (a `null` in `additional_rate_limits`, a window
 //! with no `id`), the port skips the entry or reads the id as empty; the relay fails open on a

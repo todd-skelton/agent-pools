@@ -1,8 +1,8 @@
 //! The model registry (model-registry.mjs): live model lists, pool readiness and admission probes
 //! turned into one authority generation; the hourly refresh's planning (model-refresh.mjs
 //! `wantedEfforts`, `probePlan`, `fairBatch`, `degraded`); and the admission judges
-//! (model-admission.mjs `judgeClaude`, `judgeCodex`, `poolRouting`). Held to every call Agent
-//! Pools' own model-registry.test.mjs makes (`golden/registry-hook.mjs`).
+//! (model-admission.mjs `judgeClaude`, `judgeCodex`, `poolRouting`). Held to every call the
+//! retired JavaScript's model-registry tests made (`golden/outputs/registry/cases.json`).
 //!
 //! Each function takes the documents as JSON and answers as `JSON.stringify` would write the
 //! JavaScript's result. A case where the JavaScript throws is an `Err` with its message where a

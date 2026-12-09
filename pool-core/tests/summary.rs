@@ -1,4 +1,4 @@
-//! `GET /api/summary` against `golden/outputs/summary` (golden/capture.mjs, section 3).
+//! `GET /api/summary` against `golden/outputs/summary` (recorded from the retired JavaScript).
 
 mod common;
 

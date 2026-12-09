@@ -1,5 +1,5 @@
 //! The capacity forecast against `golden/outputs/forecast`: the document for the snapshot's
-//! `now`, and the 72-hour replay from no memory (golden/capture.mjs, section 1).
+//! `now`, and the 72-hour replay from no memory (recorded from the retired JavaScript).
 
 mod common;
 

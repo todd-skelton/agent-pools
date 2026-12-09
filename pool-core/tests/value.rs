@@ -1,4 +1,4 @@
-//! The usage value report against `golden/outputs/value` (golden/capture.mjs, section 2): the
+//! The usage value report against `golden/outputs/value` (recorded from the retired JavaScript): the
 //! deployed settings, their session usage document, and short windows with 6-hour buckets.
 
 mod common;

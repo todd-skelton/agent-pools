@@ -3,8 +3,8 @@
 //! With `scores` and `arenaScore` from model-calibrate.mjs. Pure over the documents it is given;
 //! availability is the controller's.
 //!
-//! Held to every call Agent Pools' own routing-ladder.test.mjs makes
-//! (`golden/ladder-hook.mjs`, `tests/ladder.rs`).
+//! Held to every call the retired JavaScript's routing-ladder tests made
+//! (`golden/outputs/ladders/cases.json`, `tests/ladder.rs`).
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};

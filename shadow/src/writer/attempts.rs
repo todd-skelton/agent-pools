@@ -481,7 +481,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Every case Agent Pools' own `buildRoutingAttempts` answered (golden/routing-attempts.mjs):
+    /// Every case Agent Pools' own `buildRoutingAttempts` answered (recorded from the retired JavaScript):
     /// no root, an empty one, a fixture orchestrator with dispatches in and out of the window,
     /// unreadable and unnamed transcripts, and a directory with no dispatch log.
     #[test]
