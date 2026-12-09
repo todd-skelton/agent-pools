@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, writeFileSync, readFileSync as rf } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildRegistry, compareVersions, parseVersion, emptyLineage, admittedEfforts } from "./model-registry.mjs";
+import { buildRegistry, compareVersions, parseVersion, emptyLineage, admittedEfforts, verifiedEfforts } from "./model-registry.mjs";
 import { judgeClaude, judgeCodex, poolRouting } from "./model-admission.mjs";
 import { matchRow, snapshot, effortFromName } from "./model-benchmarks.mjs";
 import { probePlan, fairBatch, wantedEfforts, degraded, recheck } from "./model-refresh.mjs";
@@ -52,11 +52,22 @@ test("F3: admission at only some required efforts does not promote", () => {
   assert.deepEqual(registry.notices.find((n) => n.family === "sol").missingEfforts, ["high", "xhigh"]);
 });
 
-test("F3: stale, failed or other-harness evidence does not count", () => {
+test("F3: stale or failed evidence does not count", () => {
   const p = [...probes("gpt-6.1-sol", ["medium"], { at: "2026-09-01T00:00:00Z" }),
-    ...probes("gpt-6.1-sol", ["high"], { harnessVersion: "0.158.0" }),
     ...probes("gpt-6.1-sol", ["xhigh"]), { ...probes("gpt-6.1-sol", ["xhigh"])[0], ok: false, at: "2026-09-29T19:00:00Z" }];
-  assert.deepEqual(admittedEfforts(p, "gpt-6.1-sol", HV.codex, NOW), []);
+  assert.deepEqual(admittedEfforts(p, "gpt-6.1-sol", NOW), []);
+});
+
+test("a tool update keeps admission until the new harness fails a probe, and plans its re-probe", () => {
+  const p = [...probes("gpt-6.1-sol", ["medium", "high", "xhigh"], { harnessVersion: "0.158.0" }),
+    { ...probes("gpt-6.1-sol", ["xhigh"])[0], ok: false, at: "2026-09-29T19:00:00Z" }];
+  assert.deepEqual(admittedEfforts(p, "gpt-6.1-sol", NOW), ["medium", "high"], "earlier-harness evidence carries over");
+  assert.deepEqual(verifiedEfforts(p, "gpt-6.1-sol", HV.codex, NOW), [], "none of it ran on the installed harness");
+  const { registry } = build({ lineage: { ...emptyLineage(), generation: 1, families: { sol: { current: "gpt-6.1-sol" } },
+      identities: { "gpt-6.1-sol": { family: "sol", provider: "codex", version: "6.1" } } },
+    probes: p, liveModels: live({ a: ["codex", [m("gpt-6.1-sol")]] }) });
+  assert.deepEqual(registry.models["gpt-6.1-sol"].admittedEfforts, ["medium", "high"]);
+  assert.deepEqual(probePlan(registry, families, p, HV, NOW), [{ id: "gpt-6.1-sol", provider: "codex", efforts: ["medium", "high", "xhigh"] }]);
 });
 
 test("F4: efforts and usability are per account; stale lists and blocked routing are unusable", () => {
@@ -79,8 +90,8 @@ test("review r3: usability fails closed on missing status and future timestamps"
   assert.deepEqual(usable({ status: { accounts: [{ id: "a", routingModels: {} }, { id: "b" }] } }), [], "unknown per-model routing is not usable");
   const future = live({ a: ["codex", [m("gpt-6.1-sol")]] }, "2099-01-01T00:00:00Z");
   assert.deepEqual(build({ liveModels: future, probes: probes("gpt-6.1-sol", SOL) }).registry.models["gpt-6.1-sol"].usableAccountsByEffort.high, [], "future list is stale");
-  assert.deepEqual(admittedEfforts(probes("gpt-6.1-sol", SOL, { at: "2099-01-01T00:00:00Z" }), "gpt-6.1-sol", HV.codex, NOW), [], "future probe is not evidence");
-  assert.deepEqual(admittedEfforts(probes("gpt-6.1-sol", SOL, { at: "2026-09-29T20:04:00Z" }), "gpt-6.1-sol", HV.codex, NOW), SOL, "small clock skew is tolerated");
+  assert.deepEqual(admittedEfforts(probes("gpt-6.1-sol", SOL, { at: "2099-01-01T00:00:00Z" }), "gpt-6.1-sol", NOW), [], "future probe is not evidence");
+  assert.deepEqual(admittedEfforts(probes("gpt-6.1-sol", SOL, { at: "2026-09-29T20:04:00Z" }), "gpt-6.1-sol", NOW), SOL, "small clock skew is tolerated");
 });
 
 test("F5: promotion is monotonic and identities survive delisting", () => {
@@ -194,7 +205,7 @@ test("review r4: concurrent takeover of a stale lock yields one owner at a time"
 
 test("review r4: a future-dated probe cannot hide later valid probes or park its target", () => {
   const p = [...probes("gpt-6.1-sol", ["high"], { at: "2099-01-01T00:00:00Z", ok: true }), ...probes("gpt-6.1-sol", ["high"], { at: "2026-09-29T19:00:00Z" })];
-  assert.deepEqual(admittedEfforts(p, "gpt-6.1-sol", HV.codex, NOW), ["high"]);
+  assert.deepEqual(admittedEfforts(p, "gpt-6.1-sol", NOW), ["high"]);
   const plan = [{ id: "gpt-6.1-sol", provider: "codex", efforts: ["high"] }, { id: "claude-opus-5-5", provider: "claude", efforts: ["low"] }];
   const tried = [{ model: "gpt-6.1-sol", effort: "high", at: "2099-01-01T00:00:00Z" }, { model: "claude-opus-5-5", effort: "low", at: "2026-09-29T19:00:00Z" }];
   assert.deepEqual(fairBatch(plan, tried, 1, NOW).map((t) => t.id), ["gpt-6.1-sol"], "the future row counts as never attempted");
