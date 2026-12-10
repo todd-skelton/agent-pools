@@ -2312,7 +2312,7 @@ index 0000000000000000000000000000000000000000..b8b805b755cf6e545bb447bc7efe1dc6
 +	}
 +}
 diff --git a/internal/runtime/executor/claude_executor_cloaking.go b/internal/runtime/executor/claude_executor_cloaking.go
-index 7a2168e33c21005b4014bedeb745696bc7a61e0d..91e37843530a14f3c49138172c1eb96dc3ffb865 100644
+index 7a2168e33c21005b4014bedeb745696bc7a61e0d..04d0b1132f77917764752fecdaa7844dfa13c0b4 100644
 --- a/internal/runtime/executor/claude_executor_cloaking.go
 +++ b/internal/runtime/executor/claude_executor_cloaking.go
 @@ -299,7 +299,7 @@ const claudeCodeFableReportingOutcomes = `# Reporting outcomes
@@ -2324,6 +2324,56 @@ index 7a2168e33c21005b4014bedeb745696bc7a61e0d..91e37843530a14f3c49138172c1eb96d
  }
  
  // checkSystemInstructionsWithSigningMode keeps the top-level system in Claude
+@@ -420,39 +420,8 @@ func relocateClaudeSystemPromptForCountTokens(payload []byte, strictMode bool) [
+ 	return insertClaudeMidConversationSystemMessages(payload, forwardedSystemBlocks)
+ }
+ 
+-// claudeLegacySystemReminderModels lists the official Anthropic model IDs and
+-// aliases that reject a mid-conversation role=system message. Entries mirror the
+-// "claude" provider in internal/registry/models/models.json plus Anthropic's own
+-// bare and "-latest" aliases. Other providers' synthetic IDs do not belong here.
+-var claudeLegacySystemReminderModels = map[string]struct{}{
+-	"claude-3-5-haiku-20241022":  {},
+-	"claude-3-5-haiku-latest":    {},
+-	"claude-3-7-sonnet-20250219": {},
+-	"claude-3-7-sonnet-latest":   {},
+-	"claude-haiku-4-5":           {},
+-	"claude-haiku-4-5-20251001":  {},
+-	"claude-opus-4":              {},
+-	"claude-opus-4-20250514":     {},
+-	"claude-opus-4-1":            {},
+-	"claude-opus-4-1-20250805":   {},
+-	"claude-opus-4-5":            {},
+-	"claude-opus-4-5-20251101":   {},
+-	"claude-opus-4-6":            {},
+-	"claude-opus-4-7":            {},
+-	"claude-sonnet-4":            {},
+-	"claude-sonnet-4-20250514":   {},
+-	"claude-sonnet-4-5":          {},
+-	"claude-sonnet-4-5-20250929": {},
+-	"claude-sonnet-4-6":          {},
+-}
+-
+ func claudeUsesLegacySystemReminder(payload []byte) bool {
+-	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
+-	if slash := strings.LastIndexByte(model, '/'); slash >= 0 {
+-		model = model[slash+1:]
+-	}
+-	_, legacy := claudeLegacySystemReminderModels[model]
+-	return legacy
++	return util.ClaudeModelRejectsMidSystemMessage(gjson.GetBytes(payload, "model").String())
+ }
+ 
+ // claudeCallerSystemBlockError reports a caller system block that Claude cannot
+@@ -521,7 +490,7 @@ func newClaudeMidSystemMessageModelError(model string) error {
+ // mid-conversation-system-2026-04-07 for these IDs. In 314 captured native
+ // requests the turn appears only on claude-opus-5 and claude-sonnet-5, and on
+ // none of the 43 requests addressed to a model in
+-// claudeLegacySystemReminderModels.
++// util.ClaudeModelRejectsMidSystemMessage.
+ //
+ // Three conditions keep the check inside the evidence that produced it:
+ //
 diff --git a/internal/runtime/executor/claude_executor_diagnostics_test.go b/internal/runtime/executor/claude_executor_diagnostics_test.go
 index b58fb7827810dbd1699e1f2b687db415043860bd..dd57aa0171cc0f8dc1f7d76b8c58ad6344529bd6 100644
 --- a/internal/runtime/executor/claude_executor_diagnostics_test.go
@@ -4321,6 +4371,99 @@ index 3416ed4c5eb7c88e7d09f6e04ceaa272bd4d01e0..797972b387bf251a4c37a61789359afe
 +		t.Errorf("claude_executor_search_provenance.go sends through doClaudeUpstreamRequest %d times, want 2 (first attempt and resend)", got)
 +	}
  }
+diff --git a/internal/runtime/executor/claude_mid_system_cache_test.go b/internal/runtime/executor/claude_mid_system_cache_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..36ec5985e4f8b1b49f31d298e04cd95190fc3093
+--- /dev/null
++++ b/internal/runtime/executor/claude_mid_system_cache_test.go
+@@ -0,0 +1,74 @@
++package executor
++
++import (
++	"regexp"
++	"strings"
++	"testing"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v7/sdk/translator"
++	"github.com/tidwall/gjson"
++)
++
++var midSystemCacheMarker = regexp.MustCompile(`,"cache_control":\{[^}]*\}`)
++
++// A Codex thread on a Claude model gains a developer message whenever a
++// background command starts or exits. Each request must still extend the one
++// before it, up to the cache markers, or every request rewrites the prompt cache
++// from where the developer messages were placed.
++func TestTranslatedResponsesMidDeveloperMessageKeepsEarlierRequestAsPrefix(t *testing.T) {
++	const model = "claude-opus-5-5"
++	items := []string{
++		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"permissions"}]}`,
++		`{"type":"message","role":"user","content":[{"type":"input_text","text":"run the build"}]}`,
++		`{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"make\"}"}`,
++		`{"type":"function_call_output","call_id":"call_1","output":"started session 7"}`,
++		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"<command_sessions>7 Running</command_sessions>"}]}`,
++		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"waiting"}]}`,
++		`{"type":"function_call","call_id":"call_2","name":"write_stdin","arguments":"{\"session_id\":7}"}`,
++		`{"type":"function_call_output","call_id":"call_2","output":"done"}`,
++		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"<command_sessions>7 Exited</command_sessions>"}]}`,
++	}
++	send := func(n int) gjson.Result {
++		t.Helper()
++		upstream := &midSystemUpstream{}
++		ex := NewClaudeExecutor(midSystemConfig())
++		payload := `{"model":"` + model + `","instructions":"Top rule","input":[` + strings.Join(items[:n], ",") + `]}`
++		if _, err := ex.Execute(upstream.context(t, nil), midSystemAuth(), cliproxyexecutor.Request{
++			Model: model, Payload: []byte(payload),
++		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}); err != nil {
++			t.Fatalf("Execute() error = %v", err)
++		}
++		if !upstream.called {
++			t.Fatal("expected the request to reach the upstream")
++		}
++		return gjson.ParseBytes(upstream.body)
++	}
++	first, second := send(5), send(len(items))
++
++	before, after := first.Get("messages").Array(), second.Get("messages").Array()
++	if len(after) <= len(before) {
++		t.Fatalf("second request has %d messages, want more than %d", len(after), len(before))
++	}
++	for i := range before {
++		a, b := midSystemCacheMarker.ReplaceAllString(before[i].Raw, ""), midSystemCacheMarker.ReplaceAllString(after[i].Raw, "")
++		if a != b {
++			t.Fatalf("messages[%d] changed between requests:\n%s\n%s", i, a, b)
++		}
++	}
++	// The leading developer message is placed by cloaking; the later ones stay
++	// where they arrived.
++	var systemTexts []string
++	for _, message := range after {
++		if message.Get("role").String() == "system" {
++			systemTexts = append(systemTexts, message.Get("content.0.text").String())
++		}
++	}
++	want := []string{"Top rule", "permissions", "<command_sessions>7 Running</command_sessions>", "<command_sessions>7 Exited</command_sessions>"}
++	if strings.Join(systemTexts, "|") != strings.Join(want, "|") {
++		t.Fatalf("system messages = %q, want %q; messages=%s", systemTexts, want, second.Get("messages").Raw)
++	}
++	if got := after[len(after)-1].Get("role").String(); got != "system" {
++		t.Fatalf("last message role = %q, want the trailing developer message kept last", got)
++	}
++}
+diff --git a/internal/runtime/executor/claude_mid_system_model_test.go b/internal/runtime/executor/claude_mid_system_model_test.go
+index 14f0feb6781cdff931632a95b8e30e3f8909f69a..eeca04fba6007b98e1a7cb2c18b622ae159d2f26 100644
+--- a/internal/runtime/executor/claude_mid_system_model_test.go
++++ b/internal/runtime/executor/claude_mid_system_model_test.go
+@@ -321,7 +321,7 @@ func TestClaudeExecutor_LegacyMidSystemMessageForwardedToThirdPartyGateway(t *te
+ 	}
+ }
+ 
+-// A model outside claudeLegacySystemReminderModels stays optimistic, matching
++// A model outside util.ClaudeModelRejectsMidSystemMessage stays optimistic, matching
+ // how checkSystemInstructions treats unknown and future IDs.
+ func TestClaudeExecutor_SupportedModelMidSystemMessageForwarded(t *testing.T) {
+ 	for _, model := range []string{"claude-sonnet-5", "claude-sonnet-9"} {
 diff --git a/internal/runtime/executor/codex_executor_execute.go b/internal/runtime/executor/codex_executor_execute.go
 index c68757d6366bfb4b5e9c215a7222650529486e90..bffb9147996d061de7d7400b2a9f320cec3a2117 100644
 --- a/internal/runtime/executor/codex_executor_execute.go
@@ -9359,6 +9502,135 @@ index 0000000000000000000000000000000000000000..965dea3e17cb06d9995ac8bb52303532
 +		t.Fatal("missing checkpoint")
 +	}
 +}
+diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_mid_system_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_mid_system_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ae1c0a6b5d42fe07cafc03da65977f816c38fc5
+--- /dev/null
++++ b/internal/translator/claude/openai/responses/claude_openai-responses_mid_system_test.go
+@@ -0,0 +1,123 @@
++package responses
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/tidwall/gjson"
++)
++
++// Codex adds a developer message whenever a background command starts or exits.
++const (
++	midDev0  = `{"type":"message","role":"developer","content":[{"type":"input_text","text":"permissions"}]}`
++	midUser1 = `{"type":"message","role":"user","content":[{"type":"input_text","text":"run the build"}]}`
++	midCall1 = `{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"make\"}"}`
++	midOut1  = `{"type":"function_call_output","call_id":"call_1","output":"started session 7"}`
++	midDev1  = `{"type":"message","role":"developer","content":[{"type":"input_text","text":"<command_sessions>7 Running</command_sessions>"}]}`
++	midCall2 = `{"type":"function_call","call_id":"call_2","name":"write_stdin","arguments":"{\"session_id\":7}"}`
++	midOut2  = `{"type":"function_call_output","call_id":"call_2","output":"done"}`
++	midDev2  = `{"type":"message","role":"developer","content":[{"type":"input_text","text":"<command_sessions>7 Exited</command_sessions>"}]}`
++)
++
++func midSystemConvert(model string, items ...string) gjson.Result {
++	raw := `{"model":"gpt-6.2-sol","instructions":"base","input":[` + strings.Join(items, ",") + `]}`
++	return gjson.ParseBytes(ConvertOpenAIResponsesRequestToClaude(model, []byte(raw), false))
++}
++
++func midSystemRoles(root gjson.Result) string {
++	var roles []string
++	for _, role := range root.Get("messages.#.role").Array() {
++		roles = append(roles, role.String())
++	}
++	return strings.Join(roles, ",")
++}
++
++func midSystemTexts(root gjson.Result) string {
++	var texts []string
++	for _, text := range root.Get("system.#.text").Array() {
++		texts = append(texts, text.String())
++	}
++	return strings.Join(texts, "|")
++}
++
++func midSystemInvariantProblems(root gjson.Result) []string {
++	var messages [][]byte
++	for _, message := range root.Get("messages").Array() {
++		messages = append(messages, []byte(message.Raw))
++	}
++	return claudeMessageInvariantProblems(messages)
++}
++
++func TestConvertOpenAIResponsesRequestToClaude_MidConversationDeveloperMessageStaysInPlace(t *testing.T) {
++	root := midSystemConvert("claude-opus-5-5", midDev0, midUser1, midCall1, midOut1, midDev1)
++
++	if got := midSystemTexts(root); got != "base|permissions" {
++		t.Fatalf("system = %q, want only the instructions and the leading developer message", got)
++	}
++	if got := midSystemRoles(root); got != "user,assistant,user,system" {
++		t.Fatalf("roles = %q, want the developer message where it arrived; messages=%s", got, root.Get("messages").Raw)
++	}
++	if got := root.Get("messages.3.content.0.text").String(); got != "<command_sessions>7 Running</command_sessions>" {
++		t.Fatalf("system message text = %q", got)
++	}
++	if problems := midSystemInvariantProblems(root); len(problems) > 0 {
++		t.Fatalf("invariant problems: %v", problems)
++	}
++}
++
++// The next request of the same thread must extend the previous one, so the
++// prompt cache written for it is read back instead of rewritten.
++func TestConvertOpenAIResponsesRequestToClaude_NewDeveloperMessageKeepsEarlierRequestAsPrefix(t *testing.T) {
++	first := midSystemConvert("claude-opus-5-5", midDev0, midUser1, midCall1, midOut1, midDev1)
++	second := midSystemConvert("claude-opus-5-5", midDev0, midUser1, midCall1, midOut1, midDev1, midCall2, midOut2, midDev2)
++
++	if first.Get("system").Raw != second.Get("system").Raw {
++		t.Fatalf("system changed between requests:\n%s\n%s", first.Get("system").Raw, second.Get("system").Raw)
++	}
++	before, after := first.Get("messages").Array(), second.Get("messages").Array()
++	if len(after) <= len(before) {
++		t.Fatalf("second request has %d messages, want more than %d", len(after), len(before))
++	}
++	for i := range before {
++		if before[i].Raw != after[i].Raw {
++			t.Fatalf("messages[%d] changed between requests:\n%s\n%s", i, before[i].Raw, after[i].Raw)
++		}
++	}
++}
++
++func TestConvertOpenAIResponsesRequestToClaude_DeveloperMessageWaitsForPendingToolResults(t *testing.T) {
++	root := midSystemConvert("claude-opus-5-5", midDev0, midUser1, midCall1, midDev1, midOut1)
++
++	if got := midSystemRoles(root); got != "user,assistant,user,system" {
++		t.Fatalf("roles = %q, want the developer message after the tool result; messages=%s", got, root.Get("messages").Raw)
++	}
++	if got := root.Get("messages.2.content.0.type").String(); got != "tool_result" {
++		t.Fatalf("messages[2].content[0].type = %q, want the tool_result right after its tool_use", got)
++	}
++	if problems := midSystemInvariantProblems(root); len(problems) > 0 {
++		t.Fatalf("invariant problems: %v", problems)
++	}
++}
++
++func TestConvertOpenAIResponsesRequestToClaude_LegacyModelHoistsMidConversationDeveloperMessage(t *testing.T) {
++	root := midSystemConvert("claude-sonnet-4-5", midDev0, midUser1, midCall1, midOut1, midDev1)
++
++	if got := midSystemTexts(root); got != "base|permissions|<command_sessions>7 Running</command_sessions>" {
++		t.Fatalf("system = %q, want every developer message hoisted for a model without mid-conversation system turns", got)
++	}
++	if strings.Contains(root.Get("messages").Raw, `"role":"system"`) {
++		t.Fatalf("legacy model must not get a role=system message: %s", root.Get("messages").Raw)
++	}
++}
++
++func TestConvertOpenAIResponsesRequestToClaude_NonTextMidConversationDeveloperMessageIsHoisted(t *testing.T) {
++	image := `{"type":"message","role":"developer","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}`
++	root := midSystemConvert("claude-opus-5-5", midDev0, midUser1, image)
++
++	if strings.Contains(root.Get("messages").Raw, `"role":"system"`) {
++		t.Fatalf("a role=system message cannot carry an image, so it must stay top-level: %s", root.Get("messages").Raw)
++	}
++	if got := root.Get("system.#.type").Raw; got != `["text","text","text","input_image"]` {
++		t.Fatalf("system types = %s, want the typed marker the executor rejects", got)
++	}
++}
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_phase_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_phase_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..6779dfac3814720029472ef6e23705f2a6a03c70
@@ -9473,28 +9745,165 @@ index 0000000000000000000000000000000000000000..6779dfac3814720029472ef6e23705f2
 +	}
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_request.go b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
-index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d101234082e33b5f 100644
+index 83cb854478556bf8f75d4dc0dd81dca489817de9..602a9f8f1bb0c1bf9e0f4c84c13198b5164b1d23 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_request.go
 +++ b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
-@@ -133,7 +133,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -132,51 +132,38 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 	messageCapacity := root.Get("input.#").Int()
  	messageBlocks := common.NewRawArrayItems(messageCapacity)
  	systemBlocks := make([][]byte, 0, 4)
- 	appendSystemText := func(text string, cacheSource gjson.Result) {
+-	appendSystemText := func(text string, cacheSource gjson.Result) {
 -		if text == "" {
-+		if isBlankClaudeText(text) {
- 			return
+-			return
+-		}
+-		block := []byte(`{"type":"text","text":""}`)
+-		block, _ = sjson.SetBytes(block, "text", text)
+-		if cacheSource.Exists() {
+-			block = common.AttachCacheControl(block, cacheSource)
+-		}
+-		systemBlocks = append(systemBlocks, block)
+-	}
+ 	if instr := root.Get("instructions"); instr.Type == gjson.String {
+-		appendSystemText(instr.String(), gjson.Result{})
++		systemBlocks = append(systemBlocks, responsesSystemTextBlocks(instr.String(), gjson.Result{})...)
+ 	}
+-	if input := root.Get("input"); input.IsArray() {
+-		input.ForEach(func(_, item gjson.Result) bool {
+-			if !isResponsesSystemLevelRole(item.Get("role").String()) {
+-				return true
+-			}
+-			startIdx := len(systemBlocks)
+-			content := item.Get("content")
+-			if content.Type == gjson.String {
+-				appendSystemText(content.String(), gjson.Result{})
+-			} else if content.IsArray() {
+-				content.ForEach(func(_, part gjson.Result) bool {
+-					switch part.Get("type").String() {
+-					case "input_text", "output_text", "text":
+-						appendSystemText(part.Get("text").String(), part)
+-					default:
+-						if block := responsesSystemUnsupportedBlock(part); len(block) > 0 {
+-							systemBlocks = append(systemBlocks, block)
+-						}
+-					}
+-					return true
+-				})
+-			}
+-			// Item-level cache_control applies to the last block this item produced.
+-			if item.Get("cache_control").Exists() && len(systemBlocks) > startIdx {
+-				lastIdx := len(systemBlocks) - 1
+-				if !gjson.GetBytes(systemBlocks[lastIdx], "cache_control").Exists() {
+-					systemBlocks[lastIdx] = common.AttachCacheControl(systemBlocks[lastIdx], item)
+-				}
+-			}
+-			return true
+-		})
++
++	var inputItems []gjson.Result
++	if input := root.Get("input"); input.Exists() && input.IsArray() {
++		inputItems = common.NormalizeResponsesToolCallOutputs(input.Array())
++	}
++
++	// A system-level item that arrives after the conversation has started (Codex
++	// adds one whenever a background command starts or exits) stays where it is,
++	// as a role=system message, on models that accept one there. Hoisting it into
++	// the top-level system, which the executor places after the first user turn,
++	// would shift every later message and invalidate the prompt cache from there
++	// on every request that adds one. Leading items, models that reject a
++	// mid-conversation system turn, and items with non-text content keep the
++	// top-level placement.
++	keepMidSystemInPlace := !util.ClaudeModelRejectsMidSystemMessage(modelName)
++	inPlaceSystem := map[int][]byte{}
++	conversationStarted := false
++	for idx, item := range inputItems {
++		if !isResponsesSystemLevelRole(item.Get("role").String()) {
++			conversationStarted = true
++			continue
++		}
++		blocks := responsesSystemItemBlocks(item)
++		if keepMidSystemInPlace && conversationStarted && len(blocks) > 0 && allClaudeTextBlocks(blocks) {
++			msg, _ := sjson.SetRawBytes([]byte(`{"role":"system","content":[]}`), "content", common.JoinRawArray(blocks))
++			inPlaceSystem[idx] = msg
++			continue
++		}
++		systemBlocks = append(systemBlocks, blocks...)
+ 	}
+ 
+ 	formatResult := root.Get("text.format")
+@@ -184,15 +171,25 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 		formatResult = root.Get("response_format")
+ 	}
+ 	if formatInstruction := common.BuildClaudeStructuredOutputInstruction(formatResult); formatInstruction != "" {
+-		appendSystemText(formatInstruction, gjson.Result{})
++		systemBlocks = append(systemBlocks, responsesSystemTextBlocks(formatInstruction, gjson.Result{})...)
+ 	}
+ 
+ 	// input array processing
+ 	var pendingRole string
+ 	var pendingParts [][]byte
+ 	var pendingToolUseParts [][]byte
++	// A system message that arrives while tool calls still wait for their
++	// results is held until the user message carrying them: Claude takes a
++	// tool_result only in the message right after its tool_use.
++	var heldSystemMessages [][]byte
++	awaitingToolResults := false
+ 	appendMessage := func(msg []byte) {
+ 		messageBlocks = append(messageBlocks, msg)
++		if gjson.GetBytes(msg, "role").String() == "user" {
++			awaitingToolResults = false
++			messageBlocks = append(messageBlocks, heldSystemMessages...)
++			heldSystemMessages = nil
++		}
+ 	}
+ 	flushPendingMessage := func() {
+ 		if pendingRole == "" {
+@@ -245,6 +242,15 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  		}
- 		block := []byte(`{"type":"text","text":""}`)
-@@ -289,6 +289,8 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 		pendingRole = "assistant"
+ 		pendingToolUseParts = append(pendingToolUseParts, toolUse)
++		awaitingToolResults = true
++	}
++	appendSystemMessage := func(msg []byte) {
++		if awaitingToolResults {
++			heldSystemMessages = append(heldSystemMessages, msg)
++			return
++		}
++		flushPendingMessage()
++		messageBlocks = append(messageBlocks, msg)
+ 	}
+ 	appendReasoning := func(reasoningPart []byte) {
+ 		if len(reasoningPart) == 0 {
+@@ -273,11 +279,6 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 		pendingParts = append(pendingParts, reasoningPart)
+ 	}
+ 
+-	var inputItems []gjson.Result
+-	if input := root.Get("input"); input.Exists() && input.IsArray() {
+-		inputItems = common.NormalizeResponsesToolCallOutputs(input.Array())
+-	}
+-
+ 	lastToolResult := map[string]gjson.Result{}
+ 	for _, item := range inputItems {
+ 		switch item.Get("type").String() {
+@@ -289,10 +290,15 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  		}
  	}
  	emittedToolResults := map[string]struct{}{}
 +	emittedToolUses := map[string]struct{}{}
 +	unmappedItemTypes := map[string]int{}
  
- 	for _, item := range inputItems {
- 		// System-level items already became top-level system blocks.
-@@ -309,7 +311,10 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+-	for _, item := range inputItems {
+-		// System-level items already became top-level system blocks.
++	for idx, item := range inputItems {
+ 		if isResponsesSystemLevelRole(item.Get("role").String()) {
++			// Kept in place (see inPlaceSystem); the rest became top-level system blocks.
++			if msg, ok := inPlaceSystem[idx]; ok {
++				appendSystemMessage(msg)
++			}
+ 			continue
+ 		}
+ 		typ := item.Get("type").String()
+@@ -309,7 +315,10 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					ptype := part.Get("type").String()
  					switch ptype {
  					case "input_text", "output_text":
@@ -9506,7 +9915,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  							txt := t.String()
  							contentPart := []byte(`{"type":"text","text":""}`)
  							contentPart, _ = sjson.SetBytes(contentPart, "text", txt)
-@@ -393,7 +398,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -393,7 +402,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					}
  					return true
  				})
@@ -9515,7 +9924,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  				contentPart := []byte(`{"type":"text","text":""}`)
  				contentPart, _ = sjson.SetBytes(contentPart, "text", parts.String())
  				partsJSON = append(partsJSON, contentPart)
-@@ -446,6 +451,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -446,6 +455,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  			toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
  			toolUse, _ = sjson.SetBytes(toolUse, "id", callID)
  			toolUse, _ = sjson.SetBytes(toolUse, "name", name)
@@ -9523,7 +9932,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  			if isCustomToolCall {
  				toolUse, _ = sjson.SetBytes(toolUse, "input.input", item.Get("input").String())
  			} else {
-@@ -463,7 +469,6 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -463,7 +473,6 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  		case "function_call_output", "custom_tool_call_output":
  			// Map to user tool_result
  			rawID := common.ExtractResponsesCallID(item)
@@ -9531,7 +9940,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  			if rawID != "" {
  				if _, exists := emittedToolResults[rawID]; exists {
  					continue
-@@ -476,6 +481,18 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -476,6 +485,18 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					output = lastItem.Get("output")
  				}
  			}
@@ -9550,7 +9959,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  			toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
  			toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", callID)
  			toolResult = applyResponsesToolResultContent(toolResult, output)
-@@ -488,16 +505,23 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -488,16 +509,24 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  			// whose Claude counterpart still has to be decided, so make the gap
  			// visible instead of dropping the turn content in silence.
  			if typ := item.Get("type").String(); typ != "" {
@@ -9560,6 +9969,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  		}
  	}
  	flushPendingMessage()
++	messageBlocks = append(messageBlocks, heldSystemMessages...)
 +	if len(unmappedItemTypes) > 0 {
 +		log.Warnf("responses->claude: dropped input items of unmapped types %v (model=%s)", unmappedItemTypes, modelName)
 +	}
@@ -9575,7 +9985,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  	// Preserve a minimal conversational turn for system-only inputs or when messages became empty
  	// so downstream validation still sees a Claude-shaped request.
  	if len(messageBlocks) == 0 && (len(systemBlocks) > 0 || hadMessages) {
-@@ -587,15 +611,21 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -587,15 +616,21 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  	return out
  }
  
@@ -9603,7 +10013,67 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d1012340
  }
  
  // isResponsesSystemLevelRole reports whether an input item carries system-level
-@@ -819,11 +849,291 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
+@@ -707,6 +742,59 @@ func responsesSystemUnsupportedBlock(part gjson.Result) []byte {
+ 	return block
+ }
+ 
++// responsesSystemTextBlocks is one Claude system text block, or none for blank
++// text; cacheSource's cache_control, if any, is carried over.
++func responsesSystemTextBlocks(text string, cacheSource gjson.Result) [][]byte {
++	if isBlankClaudeText(text) {
++		return nil
++	}
++	block := []byte(`{"type":"text","text":""}`)
++	block, _ = sjson.SetBytes(block, "text", text)
++	if cacheSource.Exists() {
++		block = common.AttachCacheControl(block, cacheSource)
++	}
++	return [][]byte{block}
++}
++
++// responsesSystemItemBlocks converts one system or developer input item into
++// Claude system blocks, one per source part. Item-level cache_control applies to
++// the last block the item produced.
++func responsesSystemItemBlocks(item gjson.Result) [][]byte {
++	var blocks [][]byte
++	content := item.Get("content")
++	if content.Type == gjson.String {
++		blocks = append(blocks, responsesSystemTextBlocks(content.String(), gjson.Result{})...)
++	} else if content.IsArray() {
++		content.ForEach(func(_, part gjson.Result) bool {
++			switch part.Get("type").String() {
++			case "input_text", "output_text", "text":
++				blocks = append(blocks, responsesSystemTextBlocks(part.Get("text").String(), part)...)
++			default:
++				if block := responsesSystemUnsupportedBlock(part); len(block) > 0 {
++					blocks = append(blocks, block)
++				}
++			}
++			return true
++		})
++	}
++	if item.Get("cache_control").Exists() && len(blocks) > 0 {
++		lastIdx := len(blocks) - 1
++		if !gjson.GetBytes(blocks[lastIdx], "cache_control").Exists() {
++			blocks[lastIdx] = common.AttachCacheControl(blocks[lastIdx], item)
++		}
++	}
++	return blocks
++}
++
++func allClaudeTextBlocks(blocks [][]byte) bool {
++	for _, block := range blocks {
++		if gjson.GetBytes(block, "type").String() != "text" {
++			return false
++		}
++	}
++	return true
++}
++
+ // convertResponsesReasoningToClaudeThinking rebuilds one Claude thinking block
+ // from a Responses reasoning item so a replayed conversation keeps its chain of
+ // thought. Anthropic requires a signature on every thinking block and rejects an
+@@ -819,11 +907,291 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
  	return toolResult
  }
  
@@ -10660,6 +11130,52 @@ index 0000000000000000000000000000000000000000..4683b4f2a51a743bf0573a7fb321ea76
 +		}
 +	}
 +	return served
++}
+diff --git a/internal/util/claude_model.go b/internal/util/claude_model.go
+index 1534f02c46eaae79d2135e520b5929184b01d781..67ba2471eb18559b7cb87e04fe73ea89675e0bfb 100644
+--- a/internal/util/claude_model.go
++++ b/internal/util/claude_model.go
+@@ -8,3 +8,41 @@ func IsClaudeThinkingModel(model string) bool {
+ 	lower := strings.ToLower(model)
+ 	return strings.Contains(lower, "claude") && strings.Contains(lower, "thinking")
+ }
++
++// claudeModelsRejectingMidSystemMessage lists the official Anthropic model IDs and
++// aliases that reject a mid-conversation role=system message. Entries mirror the
++// "claude" provider in internal/registry/models/models.json plus Anthropic's own
++// bare and "-latest" aliases. Other providers' synthetic IDs do not belong here.
++var claudeModelsRejectingMidSystemMessage = map[string]struct{}{
++	"claude-3-5-haiku-20241022":  {},
++	"claude-3-5-haiku-latest":    {},
++	"claude-3-7-sonnet-20250219": {},
++	"claude-3-7-sonnet-latest":   {},
++	"claude-haiku-4-5":           {},
++	"claude-haiku-4-5-20251001":  {},
++	"claude-opus-4":              {},
++	"claude-opus-4-20250514":     {},
++	"claude-opus-4-1":            {},
++	"claude-opus-4-1-20250805":   {},
++	"claude-opus-4-5":            {},
++	"claude-opus-4-5-20251101":   {},
++	"claude-opus-4-6":            {},
++	"claude-opus-4-7":            {},
++	"claude-sonnet-4":            {},
++	"claude-sonnet-4-20250514":   {},
++	"claude-sonnet-4-5":          {},
++	"claude-sonnet-4-5-20250929": {},
++	"claude-sonnet-4-6":          {},
++}
++
++// ClaudeModelRejectsMidSystemMessage reports whether model (optionally prefixed
++// with a provider path such as "anthropic/") rejects a role=system message inside
++// messages, so system instructions must reach it some other way.
++func ClaudeModelRejectsMidSystemMessage(model string) bool {
++	model = strings.ToLower(strings.TrimSpace(model))
++	if slash := strings.LastIndexByte(model, '/'); slash >= 0 {
++		model = model[slash+1:]
++	}
++	_, legacy := claudeModelsRejectingMidSystemMessage[model]
++	return legacy
 +}
 diff --git a/internal/watcher/dispatcher.go b/internal/watcher/dispatcher.go
 index 89b4aae5d316f722fe786fdb296ac2da0b1be212..1aa1f0839f6603a1b1932fb0ca8eebe31c86f14b 100644
