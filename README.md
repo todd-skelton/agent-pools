@@ -1004,6 +1004,16 @@ llvm-mingw (`<install>\build`).
    Claude was refused with 400 on that turn and every later one. Such a result now becomes text
    naming its call where it arrived, and the call is answered with an error result that says
    its output came later.
+   7.2.158-pool.58 (2026-12-10, rolled back after a minute) kept a Codex developer message
+   that arrives mid-thread (a `<command_sessions>` update whenever a background command starts
+   or exits) where it arrived, as a `role=system` turn, instead of moving it into the top-level
+   system, which cloaking places after the first user turn. Moved there, each new one shifted
+   every later message, so a thread running background commands on Opus rewrote its prompt
+   cache from that point on almost every request. Anthropic takes a system turn only right
+   before an assistant message or at the end, so pool.58's turns followed by a user message got
+   400s. 7.2.158-pool.59 (2026-12-10) puts each such turn right before the next assistant
+   message, or last; leading developer messages, non-text ones, and models that reject a
+   mid-conversation system turn keep the top-level placement.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
