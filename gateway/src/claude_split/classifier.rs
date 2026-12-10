@@ -9,7 +9,7 @@
 //! be blocked, and returns the answer in the field Claude Code reads. Every failure flags every
 //! call: a call runs only on an explicit allow.
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use corten::axum::http::{HeaderMap, header};
@@ -20,9 +20,10 @@ use crate::model_catalog::Catalog;
 
 /// Built-in auto-mode rules come from the local Claude Code (`claude auto-mode defaults`),
 /// the same lists its `$defaults` entries stand for; they are not stored in this repository.
-#[derive(Clone, Debug)]
+/// The splitter replaces them when Claude Code updates.
+#[derive(Debug)]
 pub struct Settings {
-    pub defaults: Value,
+    defaults: RwLock<Arc<Value>>,
     pub timeout: Duration,
     pub max_tokens: u64,
     /// The model that reviews, when not the one that proposed the calls. A different model
@@ -34,8 +35,27 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(defaults: Value) -> Self {
-        Self { defaults, timeout: Duration::from_secs(90), max_tokens: 4096, model: None, effort: None }
+        Self { defaults: RwLock::new(Arc::new(defaults)), timeout: Duration::from_secs(90), max_tokens: 4096, model: None, effort: None }
     }
+
+    pub fn defaults(&self) -> Arc<Value> {
+        self.defaults.read().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    /// Replaces the built-in rules; whether they changed.
+    pub fn set_defaults(&self, defaults: Value) -> bool {
+        let Ok(mut current) = self.defaults.write() else { return false };
+        let changed = **current != defaults;
+        if changed {
+            *current = Arc::new(defaults);
+        }
+        changed
+    }
+}
+
+/// Output of `claude auto-mode defaults` that has every list the rules need.
+pub fn valid_defaults(defaults: &Value) -> bool {
+    ["allow", "soft_deny", "hard_deny", "environment"].iter().all(|k| defaults[k].is_array())
 }
 
 /// A request Claude Code sent for server review, to a model the pool serves from OpenAI.
@@ -425,7 +445,7 @@ pub fn side_request(request: &Value, uses: &[ToolUse], settings: &Settings, prio
             body.insert(key.into(), v.clone());
         }
     }
-    let rules = rules_text(request, &settings.defaults);
+    let rules = rules_text(request, &settings.defaults());
     let in_message = match &settings.model {
         None => Some(rules),
         Some(model) => {
@@ -794,6 +814,19 @@ mod tests {
         let key = thread_key(&other, "gpt-6-luna");
         threads.map.lock().unwrap().get_mut(&key).unwrap().review_bytes = MAX_REVIEW_BYTES;
         assert!(threads.prior(&later, "gpt-6-luna").is_none());
+    }
+
+    #[test]
+    fn the_rules_can_be_replaced_while_running() {
+        let (request, defaults, uses) = fixture();
+        let settings = Settings::new(defaults.clone());
+        assert!(valid_defaults(&defaults) && !valid_defaults(&json!({"allow":[]})));
+        assert!(!settings.set_defaults(defaults.clone()), "the same rules are no change");
+        let mut updated = defaults;
+        updated["soft_deny"] = json!(["newer"]);
+        assert!(settings.set_defaults(updated));
+        let review = side_request(&request, &uses, &settings, None)["messages"][2]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(review.contains("\"newer\"") && !review.contains("\"sd\""));
     }
 
     #[test]

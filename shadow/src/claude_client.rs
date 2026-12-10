@@ -10,7 +10,11 @@ pub mod models;
 use base64::Engine;
 use pools_gateway::claude_split;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 struct Shutdown(claude_split::Handle);
 impl Drop for Shutdown {
@@ -52,6 +56,53 @@ fn log(profile: &Path, details: Value) {
     let _ = crate::writer::io::append_event(&path, "claude-split", details);
 }
 
+/// The built-in auto-mode rules of the Claude Code installed now (`claude auto-mode defaults`).
+async fn current_rules(claude: &str) -> Result<Value, &'static str> {
+    let mut cmd = tokio::process::Command::new(claude);
+    cmd.args(["auto-mode", "defaults"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    crate::live::machine::hide_window(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(|_| "claude auto-mode defaults timed out")?
+        .map_err(|_| "claude could not be started")?;
+    if !out.status.success() {
+        return Err("claude auto-mode defaults failed");
+    }
+    let rules: Value = serde_json::from_slice(&out.stdout).map_err(|_| "claude auto-mode defaults is not JSON")?;
+    claude_split::classifier::valid_defaults(&rules).then_some(rules).ok_or("claude auto-mode defaults has no rule lists")
+}
+
+fn rule_counts(rules: &Value) -> Value {
+    ["allow", "soft_deny", "hard_deny", "environment"].iter().map(|k| (k.to_string(), json!(rules[k].as_array().map_or(0, Vec::len)))).collect()
+}
+
+/// Where the reviewer's rules come from: the installed Claude Code, read again each hour so an
+/// update reaches the reviewer, and the last good copy for when Claude Code cannot answer.
+struct Rules {
+    settings: Arc<claude_split::classifier::Settings>,
+    claude: String,
+    copy: PathBuf,
+}
+
+impl Rules {
+    async fn refresh(&self, profile: &Path) {
+        match current_rules(&self.claude).await {
+            Ok(rules) => {
+                let counts = rule_counts(&rules);
+                let text = serde_json::to_vec_pretty(&rules).unwrap_or_default();
+                if self.settings.set_defaults(rules) {
+                    let saved = private::write(&self.copy, &text).is_ok();
+                    log(profile, json!({"route":"gpt-classifier-rules","source":"claude","changed":true,"saved":saved,"counts":counts}));
+                }
+            }
+            Err(error) => log(profile, json!({"route":"gpt-classifier-rules","error":error})),
+        }
+    }
+}
+
 pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     if command == "init-claude-split" {
         private::directory(profile)?;
@@ -86,22 +137,48 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         catalog.validate().map_err(std::io::Error::other)?;
         cfg.model_catalog = Some(catalog);
     }
-    // Prototype opt-in: `"gptClassifier":{"defaultsFile":"<path>"}`, where the file holds the
-    // output of `claude auto-mode defaults`. Optional `"model"` and `"effort"` name a separate
-    // reviewer model; without them the proposing model reviews its own calls.
+    // Opt-in: `"gptClassifier":{}`. Optional `"model"` and `"effort"` name a separate reviewer
+    // model; without them the proposing model reviews its own calls. The rules come from
+    // `claude auto-mode defaults` (optional `"claude"`: the program, else `claude` on PATH); the
+    // last good copy is kept in `"defaultsFile"` (else auto-mode-defaults.json in the profile).
     let gc = &c["gptClassifier"];
-    if let Some(path) = gc["defaultsFile"].as_str() {
-        let defaults = crate::live::read_json(Path::new(path))?;
-        if !["allow", "soft_deny", "hard_deny", "environment"].iter().all(|k| defaults[k].is_array()) {
-            return Err(std::io::Error::other("Invalid auto-mode defaults for gptClassifier"));
-        }
-        let mut settings = claude_split::classifier::Settings::new(defaults);
-        settings.model = gc["model"].as_str().map(String::from);
-        settings.effort = gc["effort"].as_str().map(String::from);
-        if settings.effort.is_some() && settings.model.is_none() {
+    let mut rules = None;
+    if gc.is_object() {
+        let model = gc["model"].as_str().map(String::from);
+        let effort = gc["effort"].as_str().map(String::from);
+        if effort.is_some() && model.is_none() {
             return Err(std::io::Error::other("gptClassifier effort needs a model"));
         }
-        cfg.gpt_classifier = Some(Arc::new(settings));
+        let claude = gc["claude"].as_str().unwrap_or("claude").to_string();
+        let copy = gc["defaultsFile"].as_str().map_or_else(|| profile.join("auto-mode-defaults.json"), PathBuf::from);
+        // Start on the saved copy when there is one (the hourly refresh reads Claude Code at
+        // once); otherwise wait for Claude Code.
+        let saved = crate::live::read_json(&copy).ok().filter(claude_split::classifier::valid_defaults);
+        let initial = match saved {
+            Some(saved) => Some(saved),
+            None => match current_rules(&claude).await {
+                Ok(current) => {
+                    let _ = private::write(&copy, &serde_json::to_vec_pretty(&current).unwrap_or_default());
+                    Some(current)
+                }
+                Err(error) => {
+                    log(profile, json!({"route":"gpt-classifier-rules","error":error}));
+                    None
+                }
+            },
+        };
+        // Without rules there is no review: Claude Code then uses its own classifier.
+        match initial {
+            Some(initial) => {
+                let mut settings = claude_split::classifier::Settings::new(initial);
+                settings.model = model;
+                settings.effort = effort;
+                let settings = Arc::new(settings);
+                cfg.gpt_classifier = Some(settings.clone());
+                rules = Some(Rules { settings, claude, copy });
+            }
+            None => log(profile, json!({"route":"gpt-classifier-unavailable","error":"No auto-mode rules"})),
+        }
     }
     let log_profile = profile.to_path_buf();
     let observe: claude_split::Observe = Arc::new(move |event| log(&log_profile, event));
@@ -160,10 +237,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             }
         }
     };
+    let refresh_rules = async {
+        let Some(rules) = &rules else { return std::future::pending().await };
+        loop {
+            rules.refresh(profile).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    };
     let result = tokio::select! {
         r = corten::serve_on(vec![listener], app) => r,
         _ = handle.stopped() => Ok(()),
         _ = renew => Ok(()),
+        _ = refresh_rules => Ok(()),
     };
     handle.shutdown();
     if crate::live::read_json(&state_path).is_ok_and(|s| s["instanceId"] == handle.instance_id()) {
