@@ -9473,7 +9473,7 @@ index 0000000000000000000000000000000000000000..6779dfac3814720029472ef6e23705f2
 +	}
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_request.go b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
-index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a4b889dce 100644
+index 83cb854478556bf8f75d4dc0dd81dca489817de9..38897fa6b24500df209841e9d101234082e33b5f 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_request.go
 +++ b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
 @@ -133,7 +133,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
@@ -9603,7 +9603,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a
  }
  
  // isResponsesSystemLevelRole reports whether an input item carries system-level
-@@ -819,11 +849,200 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
+@@ -819,11 +849,291 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
  	return toolResult
  }
  
@@ -9681,14 +9681,18 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a
 +
 +// repairClaudeToolPairing enforces the Anthropic invariant that every
 +// assistant tool_use is answered by a tool_result at the start of the very
-+// next user message. Two histories break it in practice: a session that died
-+// while a tool was running (tool_use with no output at all) and standalone
-+// context injected ahead of a real tool output (text before tool_result).
-+// Missing results are synthesized as errors so the model can carry on.
++// next user message. Three histories break it in practice: a session that died
++// while a tool was running (tool_use with no output at all), standalone
++// context injected ahead of a real tool output (text before tool_result), and
++// a message that arrived while tools were still running, which leaves their
++// outputs one or more turns after the calls. Late outputs become text where
++// they arrived, and missing results are synthesized as errors so the model
++// can carry on.
 +func repairClaudeToolPairing(messages [][]byte) [][]byte {
 +	if len(messages) == 0 {
 +		return messages
 +	}
++	late := convertSeparatedClaudeToolResultsToText(messages)
 +	out := make([][]byte, 0, len(messages)+1)
 +	for i := 0; i < len(messages); i++ {
 +		msg := messages[i]
@@ -9744,6 +9748,9 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a
 +				continue
 +			}
 +			part := []byte(`{"type":"tool_result","tool_use_id":"","is_error":true,"content":"Tool call was interrupted before any output was recorded."}`)
++			if _, ok := late[id]; ok {
++				part = []byte(`{"type":"tool_result","tool_use_id":"","is_error":true,"content":"The output of this tool call arrived later in the conversation and is included there as text."}`)
++			}
 +			part, _ = sjson.SetBytes(part, "tool_use_id", id)
 +			synthesized = append(synthesized, part)
 +		}
@@ -9764,6 +9771,90 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a
 +		}
 +	}
 +	return out
++}
++
++// convertSeparatedClaudeToolResultsToText rewrites, in place, every tool_result
++// whose tool_use is not in the message right before it as text blocks naming
++// the call, and returns the IDs it rewrote.
++func convertSeparatedClaudeToolResultsToText(messages [][]byte) map[string]struct{} {
++	late := map[string]struct{}{}
++	for i, msg := range messages {
++		if gjson.GetBytes(msg, "role").String() != "user" {
++			continue
++		}
++		content := gjson.GetBytes(msg, "content")
++		if !content.IsArray() {
++			continue
++		}
++		previousToolUses := map[string]struct{}{}
++		if i > 0 && gjson.GetBytes(messages[i-1], "role").String() == "assistant" {
++			gjson.GetBytes(messages[i-1], "content").ForEach(func(_, block gjson.Result) bool {
++				if block.Get("type").String() == "tool_use" {
++					previousToolUses[block.Get("id").String()] = struct{}{}
++				}
++				return true
++			})
++		}
++		changed := false
++		var parts [][]byte
++		content.ForEach(func(_, block gjson.Result) bool {
++			if block.Get("type").String() == "tool_result" {
++				id := block.Get("tool_use_id").String()
++				if _, ok := previousToolUses[id]; !ok {
++					changed = true
++					late[id] = struct{}{}
++					parts = append(parts, claudeToolResultAsText(block)...)
++					return true
++				}
++			}
++			parts = append(parts, []byte(block.Raw))
++			return true
++		})
++		if changed {
++			messages[i], _ = sjson.SetRawBytes(msg, "content", common.JoinRawArray(parts))
++		}
++	}
++	return late
++}
++
++// claudeToolResultAsText renders a tool_result as user content blocks led by a
++// line naming its call, keeping the block's cache breakpoint on the last one.
++func claudeToolResultAsText(block gjson.Result) [][]byte {
++	header := "Output of tool call " + block.Get("tool_use_id").String() + ", which arrived after the conversation moved on:"
++	if block.Get("is_error").Bool() {
++		header = "Error output of tool call " + block.Get("tool_use_id").String() + ", which arrived after the conversation moved on:"
++	}
++	content := block.Get("content")
++	var parts [][]byte
++	if content.IsArray() {
++		headerPart, _ := sjson.SetBytes([]byte(`{"type":"text","text":""}`), "text", header)
++		parts = append(parts, headerPart)
++		content.ForEach(func(_, part gjson.Result) bool {
++			switch part.Get("type").String() {
++			case "text":
++				if !isBlankClaudeText(part.Get("text").String()) {
++					parts = append(parts, []byte(part.Raw))
++				}
++			case "image", "document", "search_result":
++				parts = append(parts, []byte(part.Raw))
++			}
++			return true
++		})
++	} else {
++		text := header
++		if output := content.String(); !isBlankClaudeText(output) {
++			text += "\n" + output
++		}
++		textPart, _ := sjson.SetBytes([]byte(`{"type":"text","text":""}`), "text", text)
++		parts = append(parts, textPart)
++	}
++	if cacheControl := block.Get("cache_control"); cacheControl.Exists() {
++		last := len(parts) - 1
++		if !gjson.GetBytes(parts[last], "cache_control").Exists() {
++			parts[last], _ = sjson.SetRawBytes(parts[last], "cache_control", []byte(cacheControl.Raw))
++		}
++	}
++	return parts
 +}
 +
 +// convertResponsesStandaloneToolOutputToClaudeText renders a tool output that
@@ -9806,7 +9897,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..85948332431b36c09729f4a34fd9948a
  			contentPart, _ = sjson.SetBytes(contentPart, "text", t.String())
  			return contentPart
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go
-index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c847cab1f58 100644
+index 24b77674d329db57fc26b6100a2c9b94ae7acf04..40ffd2e24c4abfc2021ef4a415269a41d1056e0d 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go
 +++ b/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go
 @@ -3,9 +3,11 @@ package responses
@@ -9894,17 +9985,6 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c84
 +		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("test-claude-live-limit-raise") })
 +		if got := maxTokens(t, model, `{"model":"`+model+`","input":"hello"}`); got != 100000 {
 +			t.Fatalf("max_tokens = %d, want 100000", got)
-+		}
-+	})
-+
-+	t.Run("a live registered limit lowers the default", func(t *testing.T) {
-+		const model = "claude-test-live-limit-lower"
-+		registry.GetGlobalRegistry().RegisterClient("test-claude-live-limit-lower", "claude", []*registry.ModelInfo{
-+			{ID: model, Type: "claude", MaxCompletionTokens: 16000},
-+		})
-+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("test-claude-live-limit-lower") })
-+		if got := maxTokens(t, model, `{"model":"`+model+`","input":"hello"}`); got != 16000 {
-+			t.Fatalf("max_tokens = %d, want 16000", got)
  		}
  	})
  
@@ -9916,6 +9996,17 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c84
 -		)
 -		if got := gjson.GetBytes(out, "max_tokens").Int(); got != 64000 {
 -			t.Fatalf("max_tokens = %d, want 64000; output=%s", got, out)
++	t.Run("a live registered limit lowers the default", func(t *testing.T) {
++		const model = "claude-test-live-limit-lower"
++		registry.GetGlobalRegistry().RegisterClient("test-claude-live-limit-lower", "claude", []*registry.ModelInfo{
++			{ID: model, Type: "claude", MaxCompletionTokens: 16000},
++		})
++		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("test-claude-live-limit-lower") })
++		if got := maxTokens(t, model, `{"model":"`+model+`","input":"hello"}`); got != 16000 {
++			t.Fatalf("max_tokens = %d, want 16000", got)
++		}
++	})
++
 +	t.Run("unregistered models fall back to 32k", func(t *testing.T) {
 +		if got := maxTokens(t, "claude-test-unregistered", `{"model":"claude-test-unregistered","input":"hello"}`); got != 32000 {
 +			t.Fatalf("max_tokens = %d, want 32000", got)
@@ -10026,7 +10117,7 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c84
  func TestConvertOpenAIResponsesRequestToClaude_FunctionCallOutputPreservesInputImage(t *testing.T) {
  	const imageB64 = "iVBORw0KGgo="
  	dataURL := "data:image/png;base64," + imageB64
-@@ -572,6 +671,179 @@ func TestConvertOpenAIResponsesRequestToClaude_FunctionCallOutputPreservesInputI
+@@ -572,6 +671,240 @@ func TestConvertOpenAIResponsesRequestToClaude_FunctionCallOutputPreservesInputI
  	}
  }
  
@@ -10174,6 +10265,67 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c84
 +	}
 +}
 +
++func TestConvertOpenAIResponsesRequestToClaude_SeparatedToolResultsBecomeText(t *testing.T) {
++	// A message that lands while a parallel batch is still running separates
++	// the calls from their outputs: tool_use, user text, assistant text, then
++	// the outputs. Anthropic only accepts a tool_result right after its
++	// tool_use, so the late outputs are kept as text and the calls are answered
++	// in place.
++	raw := []byte(`{
++		"model":"claude-test",
++		"input":[
++			{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the checks."}]},
++			{"type":"function_call","call_id":"toolu_a","name":"exec","arguments":"{\"cmd\":\"a\"}"},
++			{"type":"function_call","call_id":"toolu_b","name":"exec","arguments":"{\"cmd\":\"b\"}"},
++			{"type":"message","role":"user","content":[{"type":"input_text","text":"Switching models."}]},
++			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Waiting on the checks."}]},
++			{"type":"function_call_output","call_id":"toolu_a","output":"A_OUTPUT"},
++			{"type":"function_call_output","call_id":"toolu_b","output":[{"type":"input_text","text":"B_OUTPUT"}]},
++			{"type":"message","role":"user","content":[{"type":"input_text","text":"Continue."}]}
++		]
++	}`)
++
++	out := ConvertOpenAIResponsesRequestToClaude("claude-test", raw, false)
++	root := gjson.ParseBytes(out)
++
++	var messages [][]byte
++	for _, msg := range root.Get("messages").Array() {
++		messages = append(messages, []byte(msg.Raw))
++	}
++	if problems := claudeMessageInvariantProblems(messages); len(problems) != 0 {
++		t.Fatalf("invariant problems %v. Output: %s", problems, string(out))
++	}
++	if got := root.Get("messages.#").Int(); got != 5 {
++		t.Fatalf("message count = %d, want 5. Output: %s", got, string(out))
++	}
++	for i, id := range []string{"toolu_a", "toolu_b"} {
++		block := root.Get("messages.2.content." + strconv.Itoa(i))
++		if block.Get("type").String() != "tool_result" || block.Get("tool_use_id").String() != id || !block.Get("is_error").Bool() {
++			t.Fatalf("messages[2].content[%d] = %s, want an error tool_result for %s. Output: %s", i, block.Raw, id, string(out))
++		}
++		if !strings.Contains(block.Get("content").String(), "arrived later") {
++			t.Fatalf("messages[2].content[%d] should point at the late output, got %q", i, block.Get("content").String())
++		}
++	}
++	last := root.Get("messages.4.content").Array()
++	var text []string
++	for _, block := range last {
++		if block.Get("type").String() != "text" {
++			t.Fatalf("messages[4] has a %s block, want text only. Output: %s", block.Get("type").String(), string(out))
++		}
++		text = append(text, block.Get("text").String())
++	}
++	joined := strings.Join(text, "\n")
++	for _, want := range []string{"toolu_a", "A_OUTPUT", "toolu_b", "B_OUTPUT"} {
++		if !strings.Contains(joined, want) {
++			t.Fatalf("messages[4] text %q lacks %q. Output: %s", joined, want, string(out))
++		}
++	}
++	if !strings.HasSuffix(joined, "Continue.") {
++		t.Fatalf("messages[4] should end with the user's text, got %q", joined)
++	}
++}
++
 +func TestClaudeMessageInvariantProblems(t *testing.T) {
 +	msg := func(raw string) []byte { return []byte(raw) }
 +	clean := [][]byte{
@@ -10206,7 +10358,7 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..4bfe20554517121794b7344c82d89c84
  func TestConvertOpenAIResponsesRequestToClaude_KeepsToolUseAdjacentToToolResult(t *testing.T) {
  	raw := []byte(`{
  		"model":"claude-test",
-@@ -1295,27 +1567,33 @@ func TestConvertOpenAIResponsesRequestToClaude_DeduplicatesToolOutputs(t *testin
+@@ -1295,27 +1628,33 @@ func TestConvertOpenAIResponsesRequestToClaude_DeduplicatesToolOutputs(t *testin
  		t.Fatalf("messages[3].content.1.id = %q, want toolu_parallel", got)
  	}
  
