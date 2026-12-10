@@ -536,9 +536,11 @@ fn reviewed(
                         let settings = st.s.cfg.gpt_classifier.clone();
                         if let Some(settings) = settings {
                             let o = classifier::review(&st.s.http, &st.url, st.headers.clone(), &settings, &st.s.reviewer_threads, &st.request, &uses).await;
-                            // Counts and token usage only; never the request, calls or reasons.
+                            // Counts, token usage, each call's id and verdict, the reviewer's reason for a
+                            // flagged call, and content-free fingerprints; never the request or the calls.
                             emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"reviewer":settings.model.as_deref().or(st.request["model"].as_str()),"toolUses":uses.len(),
-                                "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage,"continued":o.continued}));
+                                "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage,"continued":o.continued,
+                                "verdicts":o.flagged,"reasons":o.reasons,"shape":o.shape}));
                             flagged = o.flagged;
                         } else {
                             flagged = uses.iter().map(|u| (u.id.clone(), true)).collect();
