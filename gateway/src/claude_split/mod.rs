@@ -540,7 +540,7 @@ fn reviewed(
                             // flagged call, and content-free fingerprints; never the request or the calls.
                             emit(&st.s, json!({"route":"gpt-classifier","model":st.request["model"],"reviewer":settings.model.as_deref().or(st.request["model"].as_str()),"toolUses":uses.len(),
                                 "flagged":o.flagged.values().filter(|f| **f).count(),"elapsedMs":o.elapsed_ms,"error":o.error,"usage":o.usage,"continued":o.continued,
-                                "verdicts":o.flagged,"reasons":o.reasons,"shape":o.shape}));
+                                "verdicts":o.flagged,"reasons":o.reasons,"shape":o.shape,"mode":classifier::permission_mode(&st.request),"skipped":o.skipped}));
                             flagged = o.flagged;
                         } else {
                             flagged = uses.iter().map(|u| (u.id.clone(), true)).collect();
