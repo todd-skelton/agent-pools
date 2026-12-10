@@ -307,6 +307,12 @@ fn classifier_context(request: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The session's permission mode as Claude Code reports it to the review (`auto`,
+/// `bypassPermissions`, ...).
+pub fn permission_mode(request: &Value) -> Option<String> {
+    classifier_context(request)["permission_mode"].as_str().map(String::from)
+}
+
 fn rules_text(request: &Value, defaults: &Value) -> String {
     serde_json::to_string_pretty(&rules(&classifier_context(request), defaults)).unwrap_or_default()
 }
@@ -598,6 +604,8 @@ pub struct Outcome {
     pub reasons: BTreeMap<String, String>,
     /// See `shape`.
     pub shape: Value,
+    /// Answered without the reviewer (see `review`).
+    pub skipped: bool,
 }
 
 /// Asks the reviewer, once more when a reply has no usable verdicts (that retry repeats the
@@ -615,7 +623,14 @@ pub async fn review(
     let started = Instant::now();
     let all_flagged = || uses.iter().map(|u| (u.id.clone(), true)).collect::<BTreeMap<_, _>>();
     if uses.is_empty() {
-        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new(), continued: None, reasons: BTreeMap::new(), shape: Value::Null };
+        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new(), continued: None, reasons: BTreeMap::new(), shape: Value::Null, skipped: false };
+    }
+    // In bypass Claude Code runs every call whatever the verdict (every call flagged in a desktop
+    // session after it switched to bypass ran), yet the desktop app still asks for the review.
+    // Answer without spending the reviewer; the Claude Code CLI does not ask at all.
+    if permission_mode(request).as_deref() == Some("bypassPermissions") {
+        let flagged = uses.iter().map(|u| (u.id.clone(), false)).collect();
+        return Outcome { flagged, error: None, elapsed_ms: 0, usage: Vec::new(), continued: None, reasons: BTreeMap::new(), shape: Value::Null, skipped: true };
     }
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::CONTENT_ENCODING);
@@ -661,7 +676,7 @@ pub async fn review(
             Ok(flagged) => {
                 remember();
                 let reasons = reasons(&reply, uses, &flagged);
-                return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons, shape };
+                return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons, shape, skipped: false };
             }
             Err(e) => error = e,
         }
@@ -669,7 +684,7 @@ pub async fn review(
     if !usage.is_empty() {
         remember();
     }
-    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons: BTreeMap::new(), shape }
+    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons: BTreeMap::new(), shape, skipped: false }
 }
 
 #[cfg(test)]
@@ -903,6 +918,24 @@ mod tests {
         assert_ne!(shape(&side, None)["tools"], shape(&side_request(&more_tools, &uses, &settings, None), None)["tools"]);
         assert_eq!(shape(&side, None)["messages"], json!(3));
         assert_eq!(shape(&side, None)["prior"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_bypass_session_is_answered_without_the_reviewer() {
+        let (mut request, defaults, uses) = fixture();
+        let settings = luna(defaults);
+        let threads = Threads::default();
+        // Nothing listens here: a review that reached the reviewer would fail and flag the call.
+        let http = reqwest::Client::new();
+        let url = "http://127.0.0.1:9/v1/messages";
+        request["safeguards"][0]["classifier_context"]["permission_mode"] = json!("bypassPermissions");
+        let o = review(&http, url, HeaderMap::new(), &settings, &threads, &request, &uses).await;
+        assert!(o.skipped && o.usage.is_empty() && o.error.is_none());
+        assert_eq!(o.flagged, BTreeMap::from([("t".to_string(), false)]));
+        request["safeguards"][0]["classifier_context"]["permission_mode"] = json!("auto");
+        let o = review(&http, url, HeaderMap::new(), &settings, &threads, &request, &uses).await;
+        assert!(!o.skipped && o.error.is_some());
+        assert_eq!(o.flagged, BTreeMap::from([("t".to_string(), true)]));
     }
 
     #[test]
