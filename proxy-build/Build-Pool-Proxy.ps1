@@ -51,7 +51,7 @@ try {
   # Claude Code side queries (the auto-mode classifier) uncloaked so they can read cache, and
   # pool.55 extends that to the desktop app's own Claude Code build (another patch release);
   # pool.56 confirms any Claude Code version and forwards the one it was sent with.
-  & $poolGo test ./internal/runtime/executor -run 'SearchProvenance|ForeignSearchProvenance|TranslatedResponsesHistoryRecovers|DoesNotResendOnOtherBadRequests|ResendsAtMostOnce|SingleUpstreamSendBoundary|InStreamOverload|HandshakeBuffer|BootstrapBuffering|ToolThreads|RemapOAuthToolNames|FableOnly|FableRetryDuration|SharedOrAmbiguousRejection|AuthManager_|RateLimit_|HonorsAnthropicRateLimitHeaders|RealRateLimitStaysCredentialScoped|DesktopSideQuery' -count=1 -timeout 300s
+  & $poolGo test ./internal/runtime/executor -run 'SearchProvenance|ForeignSearchProvenance|TranslatedResponsesHistoryRecovers|DoesNotResendOnOtherBadRequests|ResendsAtMostOnce|SingleUpstreamSendBoundary|InStreamOverload|HandshakeBuffer|BootstrapBuffering|ToolThreads|RemapOAuthToolNames|FableOnly|FableRetryDuration|SharedOrAmbiguousRejection|AuthManager_|RateLimit_|HonorsAnthropicRateLimitHeaders|RealRateLimitStaysCredentialScoped|DesktopSideQuery|MidSystem|MidDeveloperMessage' -count=1 -timeout 300s
   if ($LASTEXITCODE -ne 0) { throw 'Proxy executor tests failed' }
   $poolBuiltAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
   & $poolGo build -ldflags "-s -w -X main.Version=$Version -X main.Commit=5b278561+pool-recovery -X main.BuildDate=$poolBuiltAt" -o $Output ./cmd/server
