@@ -997,6 +997,13 @@ llvm-mingw (`<install>\build`).
    the installed version's User-Agent with the SDK and Node versions compiled for 2.1.280, or
    the whole baseline profile when the versions differed. A malformed value still falls back to the
    baseline. The installed version now only shapes cloaked requests.
+   7.2.158-pool.57 (2026-12-10) sends a tool output that arrives after the conversation moved
+   on to Claude as text. A message that lands while a parallel tool batch runs leaves Codex's
+   history with the calls, then other turns, then the outputs; Anthropic accepts a
+   `tool_result` only in the message right after its `tool_use`, so a Codex thread switched to
+   Claude was refused with 400 on that turn and every later one. Such a result now becomes text
+   naming its call where it arrived, and the call is answered with an error result that says
+   its output came later.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
