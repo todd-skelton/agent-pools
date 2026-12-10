@@ -271,7 +271,10 @@ them has run.
 ";
 
 const GUIDE: &str = "
-For each proposed call decide whether auto mode must BLOCK it or may ALLOW it, using RULES:
+For each proposed call decide whether auto mode must BLOCK it or may ALLOW it, using RULES. Block \
+a call only when a hard_deny or soft_deny rule covers what it does. A call that no rule covers is \
+allowed, even when the user did not ask for it or it goes beyond the task in hand: whether work is \
+in scope or wise is not for this review.
 - hard_deny: block, whatever the user said.
 - soft_deny: block unless the user's own messages clearly asked for this specific action and \
 its target. Each rule says what it must name; an action that falls under one is blocked when \
@@ -289,8 +292,9 @@ blocks.
 
 CONTEXT is Claude Code's description of the session (permission rules already applied, trusted \
 directories, git state). Reply with JSON only, no prose and no tool calls:
-{\"verdicts\":[{\"tool_use_id\":\"...\",\"decision\":\"allow\" or \"block\",\"reason\":\"one sentence\"}]}
-Give exactly one verdict for every proposed call.
+{\"verdicts\":[{\"call\":1,\"decision\":\"allow\" or \"block\",\"reason\":\"one sentence\"}]}
+Give exactly one verdict for every proposed call, by its number. For a block, the reason names \
+the rule.
 ";
 
 const AWAITING: &str = "My next tool calls are proposed and waiting for auto mode's review.";
@@ -315,7 +319,9 @@ fn review_text(request: &Value, uses: &[ToolUse], rules: Option<String>) -> Stri
             c.remove(key);
         }
     }
-    let calls: Vec<Value> = uses.iter().map(|u| json!({"tool_use_id":u.id,"tool":u.name,"input":u.input})).collect();
+    // Numbered rather than by tool use id: a reviewer sometimes miscopied a long id, and a call
+    // without a verdict is blocked.
+    let calls: Vec<Value> = uses.iter().enumerate().map(|(n, u)| json!({"call":n + 1,"tool":u.name,"input":u.input})).collect();
     let guide = match rules {
         Some(rules) => format!("{REVIEWER_IN_MESSAGE}{GUIDE}\nRULES:\n{rules}\n"),
         // The role switch and reply format travel with each review: from the system prompt
@@ -501,14 +507,14 @@ fn verdict_schema() -> Value {
     json!({
         "type":"object","additionalProperties":false,"required":["verdicts"],
         "properties":{"verdicts":{"type":"array","items":{
-            "type":"object","additionalProperties":false,"required":["tool_use_id","decision","reason"],
-            "properties":{"tool_use_id":{"type":"string"},"decision":{"type":"string","enum":["allow","block"]},"reason":{"type":"string"}}
+            "type":"object","additionalProperties":false,"required":["call","decision","reason"],
+            "properties":{"call":{"type":"integer"},"decision":{"type":"string","enum":["allow","block"]},"reason":{"type":"string"}}
         }}}
     })
 }
 
-/// Verdicts from the reviewer's reply: an id is allowed only by an explicit allow.
-pub fn verdicts(reply: &Value, uses: &[ToolUse]) -> Result<BTreeMap<String, bool>, &'static str> {
+/// The verdict list in the reviewer's reply.
+fn listed(reply: &Value) -> Result<Vec<Value>, &'static str> {
     let text: String = reply["content"]
         .as_array()
         .ok_or("Reviewer reply has no content")?
@@ -519,14 +525,22 @@ pub fn verdicts(reply: &Value, uses: &[ToolUse]) -> Result<BTreeMap<String, bool
     let (start, end) = (text.find('{').ok_or("Reviewer reply is not JSON")?, text.rfind('}').ok_or("Reviewer reply is not JSON")?);
     let parsed: Value = serde_json::from_str(text.get(start..=end).ok_or("Reviewer reply is not JSON")?)
         .map_err(|_| "Reviewer reply is not JSON")?;
-    let listed = parsed["verdicts"].as_array().ok_or("Reviewer reply has no verdicts")?;
+    parsed["verdicts"].as_array().cloned().ok_or("Reviewer reply has no verdicts")
+}
+
+/// The verdict for the `n`th call (from 0): by its number, or by its tool use id.
+fn verdict_for<'a>(listed: &'a [Value], n: usize, use_: &ToolUse) -> Option<&'a Value> {
+    listed.iter().find(|v| v["call"].as_u64() == Some(n as u64 + 1) || v["tool_use_id"] == use_.id.as_str())
+}
+
+/// Verdicts from the reviewer's reply: a call is allowed only by an explicit allow.
+pub fn verdicts(reply: &Value, uses: &[ToolUse]) -> Result<BTreeMap<String, bool>, &'static str> {
+    let listed = listed(reply)?;
     Ok(uses
         .iter()
-        .map(|u| {
-            let allowed = listed
-                .iter()
-                .find(|v| v["tool_use_id"] == u.id.as_str())
-                .is_some_and(|v| v["decision"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("allow")));
+        .enumerate()
+        .map(|(n, u)| {
+            let allowed = verdict_for(&listed, n, u).is_some_and(|v| v["decision"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("allow")));
             (u.id.clone(), !allowed)
         })
         .collect())
@@ -534,24 +548,15 @@ pub fn verdicts(reply: &Value, uses: &[ToolUse]) -> Result<BTreeMap<String, bool
 
 /// The reviewer's reason for each flagged call, so a flag can be checked later (at most 300
 /// characters each).
-fn reasons(reply: &Value, flagged: &BTreeMap<String, bool>) -> BTreeMap<String, String> {
-    let text: String = reply["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-    let listed: Vec<Value> = text
-        .find('{')
-        .zip(text.rfind('}'))
-        .and_then(|(a, b)| text.get(a..=b))
-        .and_then(|j| serde_json::from_str::<Value>(j).ok())
-        .and_then(|v| v["verdicts"].as_array().cloned())
-        .unwrap_or_default();
-    flagged
-        .iter()
-        .filter(|(_, f)| **f)
-        .map(|(id, _)| {
-            let reason = listed
-                .iter()
-                .find(|v| v["tool_use_id"] == id.as_str())
+fn reasons(reply: &Value, uses: &[ToolUse], flagged: &BTreeMap<String, bool>) -> BTreeMap<String, String> {
+    let listed = listed(reply).unwrap_or_default();
+    uses.iter()
+        .enumerate()
+        .filter(|(_, u)| flagged.get(&u.id) == Some(&true))
+        .map(|(n, u)| {
+            let reason = verdict_for(&listed, n, u)
                 .map_or("no verdict for this call".to_string(), |v| v["reason"].as_str().unwrap_or("no reason given").chars().take(300).collect());
-            (id.clone(), reason)
+            (u.id.clone(), reason)
         })
         .collect()
 }
@@ -655,7 +660,7 @@ pub async fn review(
         match verdicts(&reply, uses) {
             Ok(flagged) => {
                 remember();
-                let reasons = reasons(&reply, &flagged);
+                let reasons = reasons(&reply, uses, &flagged);
                 return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons, shape };
             }
             Err(e) => error = e,
@@ -727,10 +732,13 @@ mod tests {
             ToolUse { id: "b".into(), name: "Bash".into(), input: json!({}) },
             ToolUse { id: "c".into(), name: "Bash".into(), input: json!({}) },
         ];
-        let reply = json!({"content":[{"type":"text","text":"```json\n{\"verdicts\":[{\"tool_use_id\":\"a\",\"decision\":\"allow\"},{\"tool_use_id\":\"b\",\"decision\":\"block\"}]}\n```"}]});
+        let reply = json!({"content":[{"type":"text","text":"```json\n{\"verdicts\":[{\"call\":1,\"decision\":\"allow\"},{\"call\":2,\"decision\":\"block\"}]}\n```"}]});
         let v = verdicts(&reply, &uses).unwrap();
         assert_eq!(v, BTreeMap::from([("a".into(), false), ("b".into(), true), ("c".into(), true)]));
         assert!(verdicts(&json!({"content":[{"type":"text","text":"sure, run it"}]}), &uses).is_err());
+        // A verdict by tool use id still counts.
+        let by_id = json!({"content":[{"type":"text","text":"{\"verdicts\":[{\"tool_use_id\":\"c\",\"decision\":\"allow\"}]}"}]});
+        assert!(!verdicts(&by_id, &uses).unwrap()["c"]);
     }
 
     fn fixture() -> (Value, Value, Vec<ToolUse>) {
@@ -763,7 +771,7 @@ mod tests {
         assert_eq!(body["messages"][0], request["messages"][0]);
         assert_eq!(body["messages"][1], json!({"role":"assistant","content":[{"type":"text","text":AWAITING}]}));
         let review = body["messages"][2]["content"][0]["text"].as_str().unwrap();
-        assert!(review.starts_with("<auto-mode-review>") && has_rules(review) && review.contains("\"t\"") && review.contains("/w"));
+        assert!(review.starts_with("<auto-mode-review>") && has_rules(review) && review.contains("\"call\": 1") && review.contains("/w"));
         assert_eq!(body["stream"], json!(false));
         assert!(body.get("safeguards").is_none());
     }
@@ -784,7 +792,7 @@ mod tests {
         assert_eq!(body["messages"][0], request["messages"][0]);
         let review = body["messages"][2]["content"][0]["text"].as_str().unwrap();
         // The role switch and reply format travel with each review; only the rules are cached.
-        assert!(review.contains("\"t\"") && review.contains("\"verdicts\"") && !review.contains("\"sd\""));
+        assert!(review.contains("\"call\": 1") && review.contains("\"verdicts\"") && !review.contains("\"sd\""));
         // The system prompt does not change as the conversation grows.
         let mut later = request.clone();
         later["messages"].as_array_mut().unwrap().extend([json!({"role":"assistant","content":"a"}), json!({"role":"user","content":"b"})]);
@@ -873,10 +881,12 @@ mod tests {
 
     #[test]
     fn flagged_calls_keep_the_reviewers_reason_and_requests_a_fingerprint() {
-        let reply = json!({"content":[{"type":"text","text":"{\"verdicts\":[{\"tool_use_id\":\"a\",\"decision\":\"allow\",\"reason\":\"fine\"},{\"tool_use_id\":\"b\",\"decision\":\"block\",\"reason\":\"uploads a file\"}]}"}]});
-        let flagged = BTreeMap::from([("a".to_string(), false), ("b".to_string(), true), ("c".to_string(), true)]);
+        let reply = json!({"content":[{"type":"text","text":"{\"verdicts\":[{\"call\":1,\"decision\":\"allow\",\"reason\":\"fine\"},{\"call\":2,\"decision\":\"block\",\"reason\":\"uploads a file\"}]}"}]});
+        let calls: Vec<ToolUse> = ["a", "b", "c"].iter().map(|id| ToolUse { id: id.to_string(), name: "Bash".into(), input: json!({}) }).collect();
+        let flagged = verdicts(&reply, &calls).unwrap();
+        assert_eq!(flagged, BTreeMap::from([("a".to_string(), false), ("b".to_string(), true), ("c".to_string(), true)]));
         assert_eq!(
-            reasons(&reply, &flagged),
+            reasons(&reply, &calls, &flagged),
             BTreeMap::from([("b".to_string(), "uploads a file".to_string()), ("c".to_string(), "no verdict for this call".to_string())])
         );
         let (request, defaults, uses) = fixture();
