@@ -532,6 +532,55 @@ pub fn verdicts(reply: &Value, uses: &[ToolUse]) -> Result<BTreeMap<String, bool
         .collect())
 }
 
+/// The reviewer's reason for each flagged call, so a flag can be checked later (at most 300
+/// characters each).
+fn reasons(reply: &Value, flagged: &BTreeMap<String, bool>) -> BTreeMap<String, String> {
+    let text: String = reply["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let listed: Vec<Value> = text
+        .find('{')
+        .zip(text.rfind('}'))
+        .and_then(|(a, b)| text.get(a..=b))
+        .and_then(|j| serde_json::from_str::<Value>(j).ok())
+        .and_then(|v| v["verdicts"].as_array().cloned())
+        .unwrap_or_default();
+    flagged
+        .iter()
+        .filter(|(_, f)| **f)
+        .map(|(id, _)| {
+            let reason = listed
+                .iter()
+                .find(|v| v["tool_use_id"] == id.as_str())
+                .map_or("no verdict for this call".to_string(), |v| v["reason"].as_str().unwrap_or("no reason given").chars().take(300).collect());
+            (id.clone(), reason)
+        })
+        .collect()
+}
+
+fn short_hash(v: &Value) -> String {
+    let d = Sha256::digest(serde_json::to_vec(v).unwrap_or_default());
+    d[..4].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Content-free fingerprints of a side request, to tell from the event log which part changed
+/// when the provider's cache missed: the tools, the system prompt (without Claude Code's
+/// billing header, which changes every request), the other settings, and the message counts.
+fn shape(side: &Value, prior: Option<&Prior>) -> Value {
+    let system: Vec<Value> = side["system"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| !b["text"].as_str().is_some_and(|t| t.starts_with("x-anthropic-billing-header")))
+        .cloned()
+        .collect();
+    json!({
+        "tools": short_hash(&side["tools"]),
+        "system": short_hash(&Value::Array(system)),
+        "settings": short_hash(&json!([side["model"], side["thinking"], side["output_config"], side["context_management"], side["metadata"]])),
+        "messages": side["messages"].as_array().map_or(0, Vec::len),
+        "prior": prior.map(|p| p.messages.len()),
+    })
+}
+
 pub struct Outcome {
     pub flagged: BTreeMap<String, bool>,
     pub error: Option<&'static str>,
@@ -540,6 +589,10 @@ pub struct Outcome {
     pub usage: Vec<Value>,
     /// For a separate reviewer, whether the review continued the thread's earlier request.
     pub continued: Option<bool>,
+    /// The reviewer's reason for each flagged call it answered.
+    pub reasons: BTreeMap<String, String>,
+    /// See `shape`.
+    pub shape: Value,
 }
 
 /// Asks the reviewer, once more when a reply has no usable verdicts (that retry repeats the
@@ -557,7 +610,7 @@ pub async fn review(
     let started = Instant::now();
     let all_flagged = || uses.iter().map(|u| (u.id.clone(), true)).collect::<BTreeMap<_, _>>();
     if uses.is_empty() {
-        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new(), continued: None };
+        return Outcome { flagged: BTreeMap::new(), error: None, elapsed_ms: 0, usage: Vec::new(), continued: None, reasons: BTreeMap::new(), shape: Value::Null };
     }
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::CONTENT_ENCODING);
@@ -567,6 +620,7 @@ pub async fn review(
     let continued = settings.model.as_ref().map(|_| prior.is_some());
     let side = side_request(request, uses, settings, prior.as_ref());
     let body = serde_json::to_vec(&side).unwrap_or_default();
+    let shape = shape(&side, prior.as_ref());
     // Once the reviewer has answered, its provider holds this request; the next review continues it.
     let remember = || {
         if let Some(m) = settings.model.as_deref() {
@@ -601,7 +655,8 @@ pub async fn review(
         match verdicts(&reply, uses) {
             Ok(flagged) => {
                 remember();
-                return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued };
+                let reasons = reasons(&reply, &flagged);
+                return Outcome { flagged, error: None, elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons, shape };
             }
             Err(e) => error = e,
         }
@@ -609,7 +664,7 @@ pub async fn review(
     if !usage.is_empty() {
         remember();
     }
-    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage, continued }
+    Outcome { flagged: all_flagged(), error: Some(error), elapsed_ms: started.elapsed().as_millis() as u64, usage, continued, reasons: BTreeMap::new(), shape }
 }
 
 #[cfg(test)]
@@ -814,6 +869,30 @@ mod tests {
         let key = thread_key(&other, "gpt-6-luna");
         threads.map.lock().unwrap().get_mut(&key).unwrap().review_bytes = MAX_REVIEW_BYTES;
         assert!(threads.prior(&later, "gpt-6-luna").is_none());
+    }
+
+    #[test]
+    fn flagged_calls_keep_the_reviewers_reason_and_requests_a_fingerprint() {
+        let reply = json!({"content":[{"type":"text","text":"{\"verdicts\":[{\"tool_use_id\":\"a\",\"decision\":\"allow\",\"reason\":\"fine\"},{\"tool_use_id\":\"b\",\"decision\":\"block\",\"reason\":\"uploads a file\"}]}"}]});
+        let flagged = BTreeMap::from([("a".to_string(), false), ("b".to_string(), true), ("c".to_string(), true)]);
+        assert_eq!(
+            reasons(&reply, &flagged),
+            BTreeMap::from([("b".to_string(), "uploads a file".to_string()), ("c".to_string(), "no verdict for this call".to_string())])
+        );
+        let (request, defaults, uses) = fixture();
+        let settings = luna(defaults);
+        let side = side_request(&request, &uses, &settings, None);
+        let mut billed = request.clone();
+        billed["system"] = json!([{"type":"text","text":"x-anthropic-billing-header: cch=1"},{"type":"text","text":"sys"}]);
+        let mut rebilled = billed.clone();
+        rebilled["system"][0]["text"] = json!("x-anthropic-billing-header: cch=2");
+        // The billing header changes every request and is left out; the tools are not.
+        assert_eq!(shape(&side_request(&billed, &uses, &settings, None), None)["system"], shape(&side_request(&rebilled, &uses, &settings, None), None)["system"]);
+        let mut more_tools = request.clone();
+        more_tools["tools"] = json!([{"name":"Bash"},{"name":"Read"}]);
+        assert_ne!(shape(&side, None)["tools"], shape(&side_request(&more_tools, &uses, &settings, None), None)["tools"]);
+        assert_eq!(shape(&side, None)["messages"], json!(3));
+        assert_eq!(shape(&side, None)["prior"], Value::Null);
     }
 
     #[test]
