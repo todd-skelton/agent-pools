@@ -45,6 +45,10 @@ pub struct FreshId;
 #[derive(Id)]
 pub struct ConfigId;
 
+/// The prompt cache card on the usage page.
+#[derive(Id)]
+pub struct CacheId;
+
 /// The sign-in banner under the top bar (`#finish`).
 #[derive(Id)]
 pub struct FinishId;
@@ -207,6 +211,8 @@ pub fn Action<'a>(a: &'a Act, sm: bool) -> impl Render {
             Act::Credits { text, open: None } => <Button variant={look(false)} size={size}><a href={url::Accounts { filter: Some("credits"), open: None }}>{text}</a></Button>,
             Act::Go { text, view: View::Overview, anchor: Some(_) } => <Button variant={look(false)} size={size}><a href={url::Overview.at(TlAnchorId)}>{text}</a></Button>,
             Act::Go { text, view: View::Policy, anchor: Some(_) } => <Button variant={look(false)} size={size}><a href={url::Policy.at(ConfigId)}>{text}</a></Button>,
+            Act::Go { text, view: View::Usage, anchor: Some(_) } => <Button variant={look(false)} size={size}><a href={url::Usage.at(CacheId)}>{text}</a></Button>,
+            Act::Go { text, view: View::Usage, anchor: None } => <Button variant={look(false)} size={size}><a href={url::Usage}>{text}</a></Button>,
             Act::Go { text, view: View::Overview, anchor: None } => <Button variant={look(false)} size={size}><a href={url::Overview}>{text}</a></Button>,
             Act::Go { text, view: View::Policy, anchor: None } => <Button variant={look(false)} size={size}><a href={url::Policy}>{text}</a></Button>,
             Act::Live { text, primary, writable: false, .. } => <Button variant={look(*primary)} size={size}><button type="button" disabled title={READ_ONLY}>{text}</button></Button>,
@@ -649,6 +655,35 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                             </table>
                         </Table>
                     </Card>
+                    if let Some(c) = &u.cache {
+                        <Card>
+                            <CardHeader><h2 id={CacheId}>"Prompt cache"</h2><CardAction>"input read from cache · "{&u.since}</CardAction></CardHeader>
+                            <CardContent><ul class={CacheTotals}>for t in &c.totals { <li><ProviderDot provider={&t.provider} size={DotSize::Sm} title={None} /><span>{&t.text}</span></li> }</ul></CardContent>
+                            <Table>
+                                <table class={Costs}>
+                                    <colgroup><col class={ModelCol}><col class={HideSm}><col><col><col><col class={HideSm}><col></colgroup>
+                                    <thead><tr><th>"Model"</th><th class={HideSm}>"Client"</th><th class={Num}>"Requests"</th><th class={Num} title="Share of input tokens read from the prompt cache">"Hit rate"</th><th class={Num}>{&c.recent}</th><th class={(Num, HideSm)} title="Requests with enough input to cache that read none">"Cold"</th><th class={Num}>"Uncached / request"</th></tr></thead>
+                                    <tbody>
+                                        for p in &c.pairs {
+                                            <tr class={p.flagged.then_some(Flagged)}>
+                                                <td title={&p.model}><ProviderDot provider={&p.provider} size={DotSize::Sm} title={None} />" "{&p.model}if p.flagged { <div class={Sub}>"flagged"</div> }</td>
+                                                <td class={(HideSm, Dim)}>{&p.client}</td>
+                                                <td class={Num}>{&p.requests}</td>
+                                                <td class={Num}>{&p.hit}</td>
+                                                <td class={Num} title={&p.recent_title}>{&p.recent_hit}</td>
+                                                <td class={(Num, HideSm, Dim)}>{&p.cold}</td>
+                                                <td class={Num}>{&p.uncached}</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </Table>
+                            <CardContent>
+                                if !c.hidden.is_empty() { <p class={Fine}>{&c.hidden}" not listed."</p> }
+                                <p class={Fine}>{&c.note}</p>
+                            </CardContent>
+                        </Card>
+                    }
                     <Card>
                         <CardHeader><h2>"By account"</h2><CardAction>{&u.since}</CardAction></CardHeader>
                         <Table>

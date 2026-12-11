@@ -14,6 +14,7 @@ pub use crate::design::Tone;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Overview,
+    Usage,
     Policy,
 }
 
@@ -815,6 +816,7 @@ impl<'a> Ctx<'a> {
                 ));
             }
         }
+        items.extend(self.cache_items());
         let le = get(get(self.sv(), "usageLedger"), "lastError");
         if truthy(le) {
             items.push(Item::new(Tone::Warn, None, "Usage ledger is not writing".into(), text(le), vec![]));
@@ -2129,6 +2131,8 @@ pub struct Ends {
 
 pub struct UsageView {
     pub kpis: Vec<Kpi>,
+    /// The prompt cache card; `None` for a report from before the value report had one.
+    pub cache: Option<Box<CacheView>>,
     pub fits: Vec<(String, String)>,
     pub models: Vec<ModelCost>,
     pub totals: Vec<ProviderCost>,
@@ -2446,6 +2450,7 @@ impl<'a> Ctx<'a> {
         );
         Ok(UsageView {
             kpis,
+            cache: self.cache_view().map(Box::new),
             fits,
             models,
             totals,
@@ -2457,6 +2462,220 @@ impl<'a> Ctx<'a> {
             projected: format!("Projected to expire unused in the next 14 days: {}.", if projected.is_empty() { "unknown".to_string() } else { projected.join(", ") }),
             footnote,
         })
+    }
+}
+
+// ---------------------------------------------------------------- Prompt cache
+
+/// One provider's line over the cache table.
+pub struct CacheTotal {
+    pub provider: String,
+    pub text: String,
+}
+
+/// A client and model's row in the cache table (the value report's `cache.pairs`).
+pub struct CachePair {
+    pub provider: String,
+    pub client: String,
+    pub model: String,
+    pub requests: String,
+    pub hit: String,
+    pub recent_hit: String,
+    pub recent_title: String,
+    pub cold: String,
+    pub uncached: String,
+    pub flagged: bool,
+}
+
+pub struct CacheView {
+    pub totals: Vec<CacheTotal>,
+    pub pairs: Vec<CachePair>,
+    /// How many pairs were too small to list, as words; empty when none.
+    pub hidden: String,
+    pub recent: String,
+    pub note: String,
+}
+
+/// Pairs listed in the cache table, largest uncached input first.
+const CACHE_ROWS: usize = 12;
+
+fn share_pct(v: Option<&Value>) -> String {
+    if js::nullish(v) { DASH.into() } else { format!("{}%", num(n(v) * 100.0, 1)) }
+}
+
+fn pct(part: f64, whole: f64) -> String {
+    if whole > 0.0 { format!("{}%", num(part / whole * 100.0, 1)) } else { DASH.into() }
+}
+
+/// A window's share of input read from cache, from its token counts (its `hitRate` is
+/// rounded, and rounding that again can move the last digit).
+fn hit_pct(w: Option<&Value>) -> String {
+    let read = n(get(w, "cacheReadTokens"));
+    pct(read, read + n(get(w, "uncachedTokens")))
+}
+
+fn cold_pct(w: Option<&Value>) -> String {
+    pct(n(get(w, "coldRequests")), n(get(w, "requests")))
+}
+
+/// `plural`, with the count grouped (`3,081 requests`).
+fn count(x: f64, w: &str) -> String {
+    format!("{} {w}{}", fmt::locale(x, 0, 0), if x == 1.0 { "" } else { "s" })
+}
+
+/// A token total, in millions from a million up (`199.6M`).
+fn tokens_total(v: Option<&Value>) -> String {
+    let x = n(v);
+    if x >= 1e6 { format!("{}M", num(x / 1e6, 1)) } else { fmt::locale(js::round(x), 0, 0) }
+}
+
+fn tokens_text(v: Option<&Value>) -> String {
+    if js::nullish(v) { DASH.into() } else { fmt::locale(js::round(n(v)), 0, 0) }
+}
+
+impl<'a> Ctx<'a> {
+    fn cache(&self) -> Option<&'a Value> {
+        self.v.and_then(|v| v.get("cache")).filter(|c| c.is_object())
+    }
+
+    /// The Usage tab's prompt cache card.
+    pub fn cache_view(&self) -> Option<CacheView> {
+        let c = Some(self.cache()?);
+        let hours = num_v(get(c, "recentHours"), 1);
+        let totals = arr(get(c, "providers"))
+            .iter()
+            .filter(|p| n(get(p.get("window"), "requests")) > 0.0)
+            .map(|p| {
+                let w = p.get("window");
+                let r = p.get("recent");
+                let recent = if n(get(r, "requests")) > 0.0 { format!("; last {hours} h {}", hit_pct(r)) } else { String::new() };
+                CacheTotal {
+                    provider: text(p.get("provider")),
+                    text: format!(
+                        "{}: {} of input read from cache{recent}. {} uncached tokens per request, {} cold.",
+                        self.pname(&text(p.get("provider"))),
+                        hit_pct(w),
+                        tokens_text(get(w, "uncachedPerRequest")),
+                        cold_pct(w),
+                    ),
+                }
+            })
+            .collect();
+        let all = arr(get(c, "pairs"));
+        let listed: Vec<&Value> = all
+            .iter()
+            .filter(|p| truthy(p.get("flagged")) || n(get(p.get("window"), "requests")) >= 20.0)
+            .take(CACHE_ROWS)
+            .collect();
+        let pairs = listed
+            .iter()
+            .map(|p| {
+                let r = p.get("recent");
+                let b = p.get("baseline");
+                let recent_requests = n(get(r, "requests"));
+                CachePair {
+                    provider: text(p.get("provider")),
+                    client: text(p.get("client")),
+                    model: text(p.get("model")),
+                    requests: fmt::locale(n(get(p.get("window"), "requests")), 0, 3),
+                    hit: hit_pct(p.get("window")),
+                    recent_hit: if recent_requests > 0.0 { hit_pct(r) } else { DASH.into() },
+                    recent_title: format!(
+                        "Last {hours} h: {} over {}, {} uncached tokens per request. Before: {} over {}, {} per request.",
+                        hit_pct(r),
+                        count(recent_requests, "request"),
+                        tokens_text(get(r, "uncachedPerRequest")),
+                        hit_pct(b),
+                        count(n(get(b, "requests")), "request"),
+                        tokens_text(get(b, "uncachedPerRequest")),
+                    ),
+                    cold: cold_pct(p.get("window")),
+                    uncached: tokens_text(get(p.get("window"), "uncachedPerRequest")),
+                    flagged: truthy(p.get("flagged")),
+                }
+            })
+            .collect();
+        let t = get(c, "thresholds");
+        Some(CacheView {
+            totals,
+            pairs,
+            hidden: match all.len() - listed.len() {
+                0 => String::new(),
+                1 => "1 smaller client and model pair".into(),
+                k => format!("{k} smaller client and model pairs"),
+            },
+            recent: format!("last {hours} h"),
+            note: format!(
+                "Hit rate is the share of input tokens read from the provider's prompt cache; the rest was written to it or sent uncached. A cold request had at least {} input tokens and read none. A client and model are flagged when, over the last {hours} hours with at least {} requests and {} of the provider's uncached input, under {} of input was read from cache, over {} of requests were cold, or the hit rate fell {} points below its earlier level while uncached tokens per request grew {}x. On Claude, cache writes count toward quota and cache reads barely do, so a flagged pair is spending quota.",
+                tokens_text(get(t, "coldMinTokens")),
+                cat(get(t, "minRequests")),
+                share_pct(get(t, "minShareOfUncached")),
+                share_pct(get(t, "minHitRate")),
+                share_pct(get(t, "maxColdShare")),
+                num(n(get(t, "regressionHitDrop")) * 100.0, 1),
+                num_v(get(t, "regressionUncachedRatio"), 1),
+            ),
+        })
+    }
+
+    /// An attention item for each client and model whose prompt cache regressed.
+    fn cache_items(&self) -> Vec<Item> {
+        let Some(c) = self.cache() else { return Vec::new() };
+        let hours = num_v(c.get("recentHours"), 1);
+        arr(c.get("alerts"))
+            .iter()
+            .map(|a| {
+                let p = text(a.get("provider"));
+                let r = a.get("recent");
+                let b = a.get("baseline");
+                let before = if n(get(b, "requests")) > 0.0 {
+                    format!(" (before: {}, {} per request)", hit_pct(b), tokens_text(get(b, "uncachedPerRequest")))
+                } else {
+                    String::new()
+                };
+                let sessions: Vec<String> = arr(a.get("sessions"))
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} ({} cold of {}, {} uncached tokens)",
+                            text(s.get("sid")).chars().take(8).collect::<String>(),
+                            fmt::locale(n(s.get("coldRequests")), 0, 0),
+                            count(n(s.get("requests")), "request"),
+                            tokens_total(s.get("uncachedTokens")),
+                        )
+                    })
+                    .collect();
+                let regressed = arr(a.get("reasons")).iter().any(|x| x.as_str() == Some("regressed"));
+                let reasons: Vec<&str> = arr(a.get("reasons"))
+                    .iter()
+                    .filter_map(|x| match x.as_str() {
+                        Some("lowHitRate") => Some("low hit rate"),
+                        Some("coldRequests") => Some("many cold requests"),
+                        Some("regressed") => Some("below its earlier level"),
+                        _ => None,
+                    })
+                    .collect();
+                Item::new(
+                    Tone::Warn,
+                    Some(&p),
+                    format!(
+                        "{}: {} from {}",
+                        if regressed { "Prompt cache regressed" } else { "Prompt cache hit rate low" },
+                        text(a.get("model")),
+                        text(a.get("client"))
+                    ),
+                    format!(
+                        "Last {hours} h: {} of input read from cache, {} uncached tokens per request{before}, over {}.",
+                        hit_pct(r),
+                        tokens_text(get(r, "uncachedPerRequest")),
+                        count(n(get(r, "requests")), "request"),
+                    ),
+                    vec![Act::Go { text: "Prompt cache".into(), view: View::Usage, anchor: Some("cache") }],
+                )
+                .why(format!("Flagged for {}. Requests that should share a cached prompt prefix are sending or writing it again, and on Claude each cache write counts toward quota.", reasons.join(", ")))
+                .more(if sessions.is_empty() { String::new() } else { format!("Largest sessions: {}.", sessions.join("; ")) })
+            })
+            .collect()
     }
 }
 

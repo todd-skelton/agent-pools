@@ -270,6 +270,46 @@ fn usage_compares_priced_requests_with_full_plan_spend() {
     assert!(usage.contains("Est. quota share"));
 }
 
+#[test]
+fn usage_shows_prompt_cache_and_flags_a_regressed_pair() {
+    let value = read("outputs/value/deployed.json");
+    let render = |value: Value| {
+        let data = crate::dash::Data {
+            s: std::sync::Arc::new(read("inputs/pool-state.json")),
+            now: pool_core::js::date_parse_value(value.get("generatedAt")),
+            v: Some(std::sync::Arc::new(value)),
+            z: crate::dash::fmt::Zone::from_env(),
+            writable: false,
+            signin: None,
+            service: false,
+        };
+        crate::dash::fragments(&data, None, None)
+    };
+    let fragments = render(value.clone());
+    let usage = fragments["usage"].as_str().unwrap();
+    assert!(usage.contains(">Prompt cache<"), "the card is on the usage tab");
+    let row = usage.split("</tr>").find(|r| r.contains("usage-tab__flagged")).expect("a flagged row");
+    assert!(row.contains("claude-opus-5-5") && row.contains("claude-cli") && row.contains(">87.5%<"), "{row}");
+    let line = usage.split("cache-totals").nth(1).unwrap_or("").chars().take(600).collect::<String>();
+    assert!(usage.contains(": 96.6% of input read from cache; last 6 h 91.4%. 6,440 uncached tokens per request, 0.8% cold."), "the provider line: {line}");
+    let attention = fragments["attention"].as_str().unwrap();
+    assert!(attention.contains("Prompt cache regressed: claude-opus-5-5 from claude-cli"));
+    assert!(attention.contains("Last 6 h: 87.5% of input read from cache"));
+    assert!(attention.contains("over 4,503 requests."), "a grouped count: {attention}");
+    assert!(attention.contains("f70ad3f8 (28 cold of 700 requests, 42.1M uncached tokens)"), "the largest session");
+    assert!(attention.contains("href=\"/usage#"), "the item links to the card");
+    // A report from before the cache section shows neither.
+    let mut old = value.clone();
+    old.as_object_mut().unwrap().remove("cache");
+    // A pair flagged only for its rate is not called a regression.
+    let mut low = value.clone();
+    low["cache"]["alerts"][0]["reasons"] = serde_json::json!(["lowHitRate"]);
+    assert!(render(low)["attention"].as_str().unwrap().contains("Prompt cache hit rate low: claude-opus-5-5 from claude-cli"));
+    let fragments = render(old);
+    assert!(!fragments["usage"].as_str().unwrap().contains("Prompt cache"));
+    assert!(!fragments["attention"].as_str().unwrap().contains("Prompt cache"));
+}
+
 async fn get(app: corten::axum::Router, path: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .uri(path)

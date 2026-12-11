@@ -398,6 +398,26 @@ effort). Otherwise the field is null and the ladders leave the attempt out. `/ap
 stay keyed by the declared configuration: what dispatching it cost, switches included. `attribution` divides the usage window between
 declared projects and undeclared use (interactive threads, orchestrators, projects that do
 not declare). Units are the forecast's baseline weekly allowances.
+
+#### Prompt cache
+
+The value report's `cache` section (`pool_core::cache`) measures how much of each request's
+input the provider served from its prompt cache, from the ledger's `in`, `cr` and `cw`, per
+provider and per provider, client and model (`pairs`). Each has three windows: the value window
+(`window`), its last six hours (`recent`) and the rest (`baseline`). `hitRate` is cache reads
+over all input; `uncachedTokens` is uncached input plus cache writes; a cold request had at
+least 4,096 input tokens and read nothing. Failed requests and rows without tokens are left out.
+
+A pair is flagged (`alerts`, with its three largest recent sessions) when its recent window has
+at least 200 requests and at least 10% of its provider's recent uncached input, and either
+under 90% of its input was read from cache, over 10% of its requests were cold, or its hit rate
+fell 3 points below its baseline while its uncached tokens per request at least doubled. The
+share condition keeps Claude Code's Haiku helper calls, cold by design and small, from being
+flagged. On Claude, cache writes and output drive quota (the value report's per-token-type fit
+gives cache reads no weight), so a regression spends quota without any error: two in December
+2026 (desktop Claude Code cloaked, and Codex developer messages moved into the system prompt,
+under the proxy's pool.54 to pool.59 below) were found by hand days later. The Usage page shows
+the hit rates as a "Prompt cache" card, and each alert is an attention item that links to it.
 ### The design system
 
 The dashboard is drawn with Corten's UI kit (`corten ui`, copied into the app as source) themed

@@ -7,11 +7,14 @@
 .fits { margin: 0; padding-left: 18px; font-size: 13px; color: var(--muted-foreground); }
 .fits > li { margin: 4px 0; }
 .fits b { color: var(--foreground); }
+.cache-totals { list-style: none; margin: 0; padding: 0; font-size: 13px; color: var(--muted-foreground); }
+.cache-totals > li { display: flex; gap: 8px; align-items: baseline; margin: 4px 0; }
 .costs { table-layout: fixed; }
 .model-col { width: 26%; }
 .account-col { width: 22%; }
 .costs .num { text-align: right; font-variant-numeric: tabular-nums; }
 .dim { color: var(--subtle-foreground); }
+.flagged > td { background: color-mix(in oklab, var(--warning) 12%, transparent); }
 .quiet { color: var(--muted-foreground); }
 .sub { margin-top: 3px; font-size: 11px; color: var(--subtle-foreground); }
 .pair { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 16px; }

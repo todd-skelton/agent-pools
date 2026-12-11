@@ -38,6 +38,7 @@
 //!    model's row. The proxy writes `prov` on every row (all 250,238 recorded rows have it).
 
 pub mod banks;
+pub mod cache;
 pub mod forecast;
 pub mod js;
 pub mod ladder;
