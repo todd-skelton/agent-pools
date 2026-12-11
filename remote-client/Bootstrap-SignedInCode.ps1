@@ -10,10 +10,11 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
 
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\remote-client\Bootstrap-SignedInCode.ps1
 
-1. Reads the pool URL and this machine's pool key from that gateway entry
-   (%LOCALAPPDATA%\Claude-3p\configLibrary). The key is never printed; it goes straight into
-   the client's DPAPI store. Without the entry, pass -Url; the key is then prompted for
-   (hidden input), so run it in a terminal. A client that is already installed keeps its key.
+1. Reads the pool URL and this machine's pool key from the gateway entry Desktop has applied
+   (%LOCALAPPDATA%\Claude-3p\configLibrary), and checks the key with one request to the pool
+   before installing anything. The key is never printed (only the start of its SHA-256); it
+   goes into the client's DPAPI store, replacing a stored one. Without an entry, an installed
+   client's key is used, or the key is prompted for (hidden input, so run it in a terminal).
 2. Downloads pools-rs.exe and its .sha256 from the GitHub release (-Release, default the
    latest) and refuses a file whose hash does not match.
 3. Runs Connect-ClaudeCode.ps1 (protected client directory, at-logon task, health and pool
@@ -42,31 +43,56 @@ if ($Release -ne 'latest' -and $Release -notmatch '^[A-Za-z0-9_.-]+$') { throw '
 $ClientRoot = [IO.Path]::GetFullPath($ClientRoot)
 $taskName = 'Agent Pools - Claude split'
 
-# 1. Pool URL and key from Claude Desktop's gateway entry, when there is one.
-$entry = $null
+# 1. Pool URL and key from the gateway entry Claude Desktop has applied (the one it is using),
+#    else the first 'Agent Pools' entry.
+$entry = $null; $entryName = $null
 $library = Join-Path $env:LOCALAPPDATA 'Claude-3p\configLibrary'
 $metaPath = Join-Path $library '_meta.json'
 if (Test-Path -LiteralPath $metaPath) {
-  $ours = @((Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json).entries | Where-Object { $_.name -eq 'Agent Pools' }) | Select-Object -First 1
-  if ($ours -and $ours.id -match '^[A-Za-z0-9-]+$') {
-    $entryPath = Join-Path $library "$($ours.id).json"
-    if (Test-Path -LiteralPath $entryPath) { $entry = Get-Content -LiteralPath $entryPath -Raw | ConvertFrom-Json }
+  $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+  $candidates = @($meta.entries | Where-Object { $_.id -eq $meta.appliedId }) + @($meta.entries | Where-Object { $_.name -eq 'Agent Pools' -and $_.id -ne $meta.appliedId })
+  foreach ($c in $candidates) {
+    if ($c.id -notmatch '^[A-Za-z0-9-]+$') { continue }
+    $path = Join-Path $library "$($c.id).json"
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    $e = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($e.inferenceGatewayBaseUrl -and $e.inferenceGatewayApiKey) { $entry = $e; $entryName = "'$($c.name)'$(if ($c.id -eq $meta.appliedId) { ' (applied)' })"; break }
   }
 }
 if (-not $Url -and $entry) { $Url = $entry.inferenceGatewayBaseUrl }
 $existing = Join-Path $ClientRoot 'splitter.json'
 if (-not $Url -and (Test-Path -LiteralPath $existing)) { $Url = (Get-Content -LiteralPath $existing -Raw | ConvertFrom-Json).poolOrigin }
-if (-not $Url) { throw "No 'Agent Pools' gateway entry or installed client to take the pool URL from; pass -Url https://<pool host>." }
-$connect = @{ Url = $Url.TrimEnd('/'); ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfile; StageOnly = $StageOnly }
-$hasKey = (Test-Path -LiteralPath (Join-Path $ClientRoot 'pool-key.dpapi')) -or (Test-Path -LiteralPath (Join-Path $ClientRoot 'pool-key.clixml'))
-if (-not $hasKey) {
-  if ($entry -and $entry.inferenceGatewayApiKey) {
-    $connect.PoolKey = ConvertTo-SecureString -String ([string]$entry.inferenceGatewayApiKey).Trim() -AsPlainText -Force
-    "Using this machine's pool key from Claude Desktop's 'Agent Pools' gateway entry."
-  } elseif ([Console]::IsInputRedirected) {
-    throw "No pool key: no 'Agent Pools' gateway entry here and no installed client. Run this in a terminal to enter the key, or issue one on the pool host with ops\Remote-Client.ps1 -Add <name>."
-  }
+if (-not $Url) { throw "No gateway entry or installed client to take the pool URL from; pass -Url https://<pool host>." }
+$Url = $Url.TrimEnd('/')
+$connect = @{ Url = $Url; ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfile; StageOnly = $StageOnly }
+# The gateway entry's key wins over a stored one, so a rerun replaces a key that was wrong.
+$key = $null; $keySource = $null
+$stored = Join-Path $ClientRoot 'pool-key.dpapi'
+if ($entry) {
+  $key = ([string]$entry.inferenceGatewayApiKey).Trim(); $keySource = "Claude Desktop's gateway entry $entryName"
+} elseif (Test-Path -LiteralPath $stored) {
+  $key = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($stored), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)); $keySource = 'the installed client'
+} elseif ([Console]::IsInputRedirected) {
+  throw "No pool key: no gateway entry here and no installed client. Run this in a terminal to enter the key, or issue one on the pool host with ops\Remote-Client.ps1 -Add <name>."
+} else {
+  $secure = Read-Host 'Registered Agent Pools machine key' -AsSecureString
+  $key = [Management.Automation.PSCredential]::new('k', $secure).GetNetworkCredential().Password.Trim(); $keySource = 'the prompt'
 }
+# One authenticated read, sent the way the client sends it, before anything is installed. The
+# pool compares keys by SHA-256; the prefix printed here can be matched against the pool's
+# state/remote-clients.json without showing the key.
+$prefix = -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))[0..5] | ForEach-Object { $_.ToString('x2') })
+"Pool key from $keySource (sha256 $prefix...)."
+try { $null = Invoke-RestMethod -Uri "$Url/v1/agent-pools/models" -Headers @{ Authorization = "Bearer $key" } -NoProxy -TimeoutSec 30 -MaximumRedirection 0 }
+catch {
+  $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+  if ($code -eq 401) { throw "The pool at $Url rejected the key from $keySource (sha256 $prefix...). Nothing was installed." }
+  if ($code -eq 429) { throw "The pool at $Url is refusing this address after too many failed keys; wait 15 minutes. Nothing was installed." }
+  throw "Could not check the key against $Url (HTTP $code, $($_.Exception.Message)). Nothing was installed."
+}
+"The pool accepted the key."
+$connect.PoolKey = ConvertTo-SecureString -String $key -AsPlainText -Force
+$key = $null
 
 # 2. The release binary, checked against its published hash.
 $base = if ($Release -eq 'latest') { "https://github.com/$Repo/releases/latest/download" } else { "https://github.com/$Repo/releases/download/$Release" }
