@@ -12,9 +12,10 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
 
 1. Reads the pool URL and this machine's pool key from the gateway entry Desktop has applied
    (%LOCALAPPDATA%\Claude-3p\configLibrary), and checks the key with one request to the pool
-   before installing anything. The key is never printed (only the start of its SHA-256); it
-   goes into the client's DPAPI store, replacing a stored one. Without an entry, an installed
-   client's key is used, or the key is prompted for (hidden input, so run it in a terminal).
+   before installing anything. Desktop saves the key DPAPI-encrypted for this user; the script
+   opens it the same way. The key is never printed (only the start of its SHA-256); it goes into
+   the client's DPAPI store, replacing a stored one. Without an entry, an installed client's key
+   is used. -PromptKey asks for the key instead (hidden input, so run it in a terminal).
 2. Downloads pools-rs.exe and its .sha256 from the GitHub release (-Release, default the
    latest) and refuses a file whose hash does not match.
 3. Runs Connect-ClaudeCode.ps1 (protected client directory, at-logon task, health and pool
@@ -34,7 +35,8 @@ param(
   [string]$ClientRoot = (Join-Path $HOME '.agent-pools\claude-split'),
   [string]$ClaudeProfile = $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }),
   [switch]$SkipModels,
-  [switch]$StageOnly
+  [switch]$StageOnly,
+  [switch]$PromptKey
 )
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'The client uses Windows DPAPI and Task Scheduler.' }
@@ -65,11 +67,28 @@ if (-not $Url -and (Test-Path -LiteralPath $existing)) { $Url = (Get-Content -Li
 if (-not $Url) { throw "No gateway entry or installed client to take the pool URL from; pass -Url https://<pool host>." }
 $Url = $Url.TrimEnd('/')
 $connect = @{ Url = $Url; ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfile; StageOnly = $StageOnly }
+# Claude Desktop keeps a saved key encrypted at rest: a short marker, then a base64 Windows DPAPI
+# blob for this user (every such blob starts with the same provider header, AQAAANCMnd8B... in
+# base64). The same user opens it with one DPAPI call; the key then goes only to the client's
+# own DPAPI store.
+function Open-DesktopKey([string]$value) {
+  $at = $value.IndexOf('AQAAANCMnd8BFdERjHoAwE', [StringComparison]::Ordinal)
+  if ($at -lt 0) { return $value.Trim() }
+  $blob = [regex]::Match($value.Substring($at), '^[A-Za-z0-9+/]+=*').Value
+  try { $plain = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($blob), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)).Trim() }
+  catch { return $null }
+  if ($plain -match '^[!-~]{16,512}$') { $plain } else { $null }
+}
 # The gateway entry's key wins over a stored one, so a rerun replaces a key that was wrong.
 $key = $null; $keySource = $null
 $stored = Join-Path $ClientRoot 'pool-key.dpapi'
-if ($entry) {
-  $key = ([string]$entry.inferenceGatewayApiKey).Trim(); $keySource = "Claude Desktop's gateway entry $entryName"
+if ($PromptKey) {
+  if ([Console]::IsInputRedirected) { throw '-PromptKey needs a terminal for the hidden prompt.' }
+  $secure = Read-Host 'Registered Agent Pools machine key' -AsSecureString
+  $key = [Management.Automation.PSCredential]::new('k', $secure).GetNetworkCredential().Password.Trim(); $keySource = 'the prompt'
+} elseif ($entry) {
+  $key = Open-DesktopKey ([string]$entry.inferenceGatewayApiKey); $keySource = "Claude Desktop's gateway entry $entryName"
+  if (-not $key) { throw "Could not open the key Claude Desktop saved in $entryName (it is encrypted and this user's DPAPI could not read it). Rerun in a terminal with -PromptKey. Nothing was installed." }
 } elseif (Test-Path -LiteralPath $stored) {
   $key = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($stored), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)); $keySource = 'the installed client'
 } elseif ([Console]::IsInputRedirected) {
