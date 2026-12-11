@@ -70,14 +70,18 @@ $connect = @{ Url = $Url; ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfi
 # Claude Desktop keeps a saved key encrypted at rest: a short marker, then a base64 Windows DPAPI
 # blob for this user (every such blob starts with the same provider header, AQAAANCMnd8B... in
 # base64). The same user opens it with one DPAPI call; the key then goes only to the client's
-# own DPAPI store.
+# own DPAPI store. Desktop's native binding (app 19.9903) protects with an entropy string, which
+# is tried after none.
 function Open-DesktopKey([string]$value) {
   $at = $value.IndexOf('AQAAANCMnd8BFdERjHoAwE', [StringComparison]::Ordinal)
   if ($at -lt 0) { return $value.Trim() }
-  $blob = [regex]::Match($value.Substring($at), '^[A-Za-z0-9+/]+=*').Value
-  try { $plain = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($blob), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)).Trim() }
-  catch { return $null }
-  if ($plain -match '^[!-~]{16,512}$') { $plain } else { $null }
+  $blob = [Convert]::FromBase64String([regex]::Match($value.Substring($at), '^[A-Za-z0-9+/]+=*').Value)
+  foreach ($entropy in @($null, [Text.Encoding]::UTF8.GetBytes('anthropic.claude.crossProfileSecret.v1'))) {
+    try { $plain = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($blob, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser)).Trim() }
+    catch { continue }
+    if ($plain -match '^[!-~]{16,512}$') { return $plain }
+  }
+  $null
 }
 # The gateway entry's key wins over a stored one, so a rerun replaces a key that was wrong.
 $key = $null; $keySource = $null
