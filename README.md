@@ -1277,6 +1277,12 @@ and is not added on ordinary turns after recovery. It contains no account detail
 The note is identical for the same route: no timestamps, turn IDs, or quota counters.
 It does not rotate prompt-cache keys or replace explicit Claude cache breakpoints.
 Cache reuse is provider-local; a handoff or compaction can still start cold.
+On Claude, a portable compaction continues the thread's own request (same instructions,
+tools, settings and history) with one closing request for the summary, so it reads the
+prefix the previous Claude turn cached. If Claude rejects that request, overflows the
+context window, calls a tool or returns no usable summary, the proxy summarizes a quoted
+transcript without tools instead. A thread that just moved to Claude has no Claude cache
+yet, so its first compaction writes the history once either way. GPT compaction is unchanged.
 
 ### Mixed-provider Claude sessions
 
