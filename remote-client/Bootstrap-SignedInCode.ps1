@@ -70,16 +70,24 @@ $connect = @{ Url = $Url; ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfi
 # Claude Desktop keeps a saved key encrypted at rest: a short marker, then a base64 Windows DPAPI
 # blob for this user (every such blob starts with the same provider header, AQAAANCMnd8B... in
 # base64). The same user opens it with one DPAPI call; the key then goes only to the client's
-# own DPAPI store. Desktop's native binding (app 19.9903) protects with an entropy string, which
-# is tried after none.
+# own DPAPI store. Desktop's native binding (app 19.9903) protects with the entropy
+# 'anthropic.claude.crossProfileSecret.v1' and wraps the key as
+# '<that string>:{"configLibrary":{"key":"inferenceGatewayApiKey","value":"<key>"}}'.
+# Nothing here may put a decrypted value in an error or output.
+$desktopSecret = 'anthropic.claude.crossProfileSecret.v1'
 function Open-DesktopKey([string]$value) {
   $at = $value.IndexOf('AQAAANCMnd8BFdERjHoAwE', [StringComparison]::Ordinal)
   if ($at -lt 0) { return $value.Trim() }
-  $blob = [Convert]::FromBase64String([regex]::Match($value.Substring($at), '^[A-Za-z0-9+/]+=*').Value)
-  foreach ($entropy in @($null, [Text.Encoding]::UTF8.GetBytes('anthropic.claude.crossProfileSecret.v1'))) {
+  try { $blob = [Convert]::FromBase64String([regex]::Match($value.Substring($at), '^[A-Za-z0-9+/]+=*').Value) } catch { return $null }
+  foreach ($entropy in @($null, [Text.Encoding]::UTF8.GetBytes($desktopSecret))) {
     try { $plain = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($blob, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser)).Trim() }
     catch { continue }
-    if ($plain -match '^[!-~]{16,512}$') { return $plain }
+    if ($plain.StartsWith("${desktopSecret}:", [StringComparison]::Ordinal)) {
+      try { $wrapped = $plain.Substring($desktopSecret.Length + 1) | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+      if ($wrapped.configLibrary.key -cne 'inferenceGatewayApiKey') { return $null }
+      return ([string]$wrapped.configLibrary.value).Trim()
+    }
+    return $plain
   }
   $null
 }
@@ -103,15 +111,17 @@ if ($PromptKey) {
 }
 # One authenticated read, sent the way the client sends it, before anything is installed. The
 # pool compares keys by SHA-256; the prefix printed here can be matched against the pool's
-# state/remote-clients.json without showing the key.
-$prefix = -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))[0..5] | ForEach-Object { $_.ToString('x2') })
+# state/remote-clients.json without showing the key. Errors from here on name only the status
+# and the exception type: a request's exception message can quote its headers, and so the key.
+$prefix = -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$key))[0..5] | ForEach-Object { $_.ToString('x2') })
 "Pool key from $keySource (sha256 $prefix...)."
+if ($key -notmatch '^[A-Za-z0-9._~+/=-]{16,512}$') { throw "The key from $keySource (sha256 $prefix...) is not in a usable form, so it was not sent. Nothing was installed." }
 try { $null = Invoke-RestMethod -Uri "$Url/v1/agent-pools/models" -Headers @{ Authorization = "Bearer $key" } -NoProxy -TimeoutSec 30 -MaximumRedirection 0 }
 catch {
   $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
   if ($code -eq 401) { throw "The pool at $Url rejected the key from $keySource (sha256 $prefix...). Nothing was installed." }
   if ($code -eq 429) { throw "The pool at $Url is refusing this address after too many failed keys; wait 15 minutes. Nothing was installed." }
-  throw "Could not check the key against $Url (HTTP $code, $($_.Exception.Message)). Nothing was installed."
+  throw "Could not check the key against $Url (HTTP $code, $($_.Exception.GetType().Name)). Nothing was installed."
 }
 "The pool accepted the key."
 $connect.PoolKey = ConvertTo-SecureString -String $key -AsPlainText -Force
