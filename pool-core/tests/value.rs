@@ -100,6 +100,11 @@ fn value_report_deployed() {
     let (report, sessions) = run(&inp, inp.install.get("usageLedger"));
     let fable = report["modelLimits"].as_array().unwrap().iter().find(|l| l["scope"] == "Fable").unwrap();
     assert_eq!((&fable["kind"], &fable["shareOfCommon"], &fable["source"]), (&json!("cap"), &json!(0.5), &json!("policy")));
+    // The snapshot's last hours caught Claude Code's Opus requests rewriting their prompts.
+    let alerts = report["cache"]["alerts"].as_array().unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!((&alerts[0]["client"], &alerts[0]["model"]), (&json!("claude-cli"), &json!("claude-opus-5-5")));
+    assert_eq!(alerts[0]["reasons"], json!(["lowHitRate", "regressed"]));
     check(
         "value/deployed.json",
         &golden("value/deployed.json"),

@@ -1176,6 +1176,7 @@ pub fn build_usage_reports(
         vec![("codex".into(), 0.0, 0.0), ("claude".into(), 0.0, 0.0)];
     let mut unpriced: Ordered<f64> = Ordered::default();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut cache = crate::cache::CacheTracker::new(value_from, now);
     let (mut ledger_since, mut ledger_rows, mut duplicates, mut unattributed): (
         Option<f64>,
         f64,
@@ -1300,6 +1301,16 @@ pub fn build_usage_reports(
                 cell.has_unpriced = true;
             }
         }
+        cache.add(&crate::cache::CacheRow {
+            at,
+            provider: &provider,
+            client: row.client.as_ref(),
+            model: &model,
+            tokens: [row.tokens[0], row.tokens[1], row.tokens[2]],
+            failed: row.failed,
+            sid: row.sid.as_deref(),
+            psid: row.psid.as_deref(),
+        });
         if at >= value_from {
             let key = acct.clone().unwrap_or_else(|| "(unattributed)".into());
             let a = accounts_agg.entry(&key, AccountAgg::default);
@@ -2584,6 +2595,7 @@ pub fn build_usage_reports(
         "models": model_rows,
         "sessions": session_rows,
         "waste": { "measured": waste, "projected": projected },
+        "cache": cache.report(),
     });
     if let Some(supplement) = prices.get("verifiedSupplement") {
         value_report["coverage"]["prices"]["verifiedSupplement"] = supplement.clone();

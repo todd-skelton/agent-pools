@@ -961,5 +961,719 @@
    }
   }
  },
+ "cache": {
+  "from": "2026-10-25T02:41:33.487Z",
+  "recentFrom": "2026-10-26T20:41:33.487Z",
+  "recentHours": 6,
+  "thresholds": {
+   "minRequests": 200,
+   "minShareOfUncached": 0.1,
+   "minHitRate": 0.9,
+   "maxColdShare": 0.1,
+   "coldMinTokens": 4096,
+   "regressionHitDrop": 0.03,
+   "regressionUncachedRatio": 2
+  },
+  "providers": [
+   {
+    "provider": "claude",
+    "window": {
+     "requests": 31913,
+     "uncachedTokens": 227334803,
+     "cacheReadTokens": 6011650641,
+     "cacheWriteTokens": 227131481,
+     "hitRate": 0.9636,
+     "coldRequests": 299,
+     "coldShare": 0.0094,
+     "uncachedPerRequest": 7124
+    },
+    "recent": {
+     "requests": 7253,
+     "uncachedTokens": 110208138,
+     "cacheReadTokens": 1170869556,
+     "cacheWriteTokens": 110148129,
+     "hitRate": 0.914,
+     "coldRequests": 108,
+     "coldShare": 0.0149,
+     "uncachedPerRequest": 15195
+    }
+   },
+   {
+    "provider": "codex",
+    "window": {
+     "requests": 57868,
+     "uncachedTokens": 154571828,
+     "cacheReadTokens": 6263862656,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9759,
+     "coldRequests": 297,
+     "coldShare": 0.0051,
+     "uncachedPerRequest": 2671
+    },
+    "recent": {
+     "requests": 6904,
+     "uncachedTokens": 16307631,
+     "cacheReadTokens": 779241856,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9795,
+     "coldRequests": 43,
+     "coldShare": 0.0062,
+     "uncachedPerRequest": 2362
+    }
+   }
+  ],
+  "pairs": [
+   {
+    "provider": "codex",
+    "client": "codex_exec",
+    "model": "gpt-6.1-sol",
+    "window": {
+     "requests": 49426,
+     "uncachedTokens": 126567488,
+     "cacheReadTokens": 5337254272,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9768,
+     "coldRequests": 140,
+     "coldShare": 0.0028,
+     "uncachedPerRequest": 2561
+    },
+    "recent": {
+     "requests": 5455,
+     "uncachedTokens": 11229389,
+     "cacheReadTokens": 629481344,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9825,
+     "coldRequests": 9,
+     "coldShare": 0.0016,
+     "uncachedPerRequest": 2059
+    },
+    "baseline": {
+     "requests": 43971,
+     "uncachedTokens": 115338099,
+     "cacheReadTokens": 4707772928,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9761,
+     "coldRequests": 131,
+     "coldShare": 0.003,
+     "uncachedPerRequest": 2623
+    },
+    "shareOfRecentUncached": 0.6886,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "codex_cli_rs",
+    "model": "claude-opus-5-5",
+    "window": {
+     "requests": 20088,
+     "uncachedTokens": 114529039,
+     "cacheReadTokens": 4501907876,
+     "cacheWriteTokens": 114487535,
+     "hitRate": 0.9752,
+     "coldRequests": 182,
+     "coldShare": 0.0091,
+     "uncachedPerRequest": 5701
+    },
+    "recent": {
+     "requests": 2656,
+     "uncachedTokens": 21315101,
+     "cacheReadTokens": 550240804,
+     "cacheWriteTokens": 21309579,
+     "hitRate": 0.9627,
+     "coldRequests": 42,
+     "coldShare": 0.0158,
+     "uncachedPerRequest": 8025
+    },
+    "baseline": {
+     "requests": 17432,
+     "uncachedTokens": 93213938,
+     "cacheReadTokens": 3951667072,
+     "cacheWriteTokens": 93177956,
+     "hitRate": 0.977,
+     "coldRequests": 140,
+     "coldShare": 0.008,
+     "uncachedPerRequest": 5347
+    },
+    "shareOfRecentUncached": 0.1934,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "claude-cli",
+    "model": "claude-opus-5-5",
+    "window": {
+     "requests": 11341,
+     "uncachedTokens": 109602714,
+     "cacheReadTokens": 1450376918,
+     "cacheWriteTokens": 109446043,
+     "hitRate": 0.9297,
+     "coldRequests": 103,
+     "coldShare": 0.0091,
+     "uncachedPerRequest": 9664
+    },
+    "recent": {
+     "requests": 4503,
+     "uncachedTokens": 87515190,
+     "cacheReadTokens": 614039069,
+     "cacheWriteTokens": 87465070,
+     "hitRate": 0.8753,
+     "coldRequests": 63,
+     "coldShare": 0.014,
+     "uncachedPerRequest": 19435
+    },
+    "baseline": {
+     "requests": 6838,
+     "uncachedTokens": 22087524,
+     "cacheReadTokens": 836337849,
+     "cacheWriteTokens": 21980973,
+     "hitRate": 0.9743,
+     "coldRequests": 40,
+     "coldShare": 0.0058,
+     "uncachedPerRequest": 3230
+    },
+    "shareOfRecentUncached": 0.7941,
+    "flagged": true
+   },
+   {
+    "provider": "codex",
+    "client": "codex_exec",
+    "model": "gpt-6-astra",
+    "window": {
+     "requests": 3461,
+     "uncachedTokens": 13134603,
+     "cacheReadTokens": 293842944,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9572,
+     "coldRequests": 67,
+     "coldShare": 0.0194,
+     "uncachedPerRequest": 3795
+    },
+    "recent": {
+     "requests": 576,
+     "uncachedTokens": 2829486,
+     "cacheReadTokens": 50236928,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9467,
+     "coldRequests": 17,
+     "coldShare": 0.0295,
+     "uncachedPerRequest": 4912
+    },
+    "baseline": {
+     "requests": 2885,
+     "uncachedTokens": 10305117,
+     "cacheReadTokens": 243606016,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9594,
+     "coldRequests": 50,
+     "coldShare": 0.0173,
+     "uncachedPerRequest": 3572
+    },
+    "shareOfRecentUncached": 0.1735,
+    "flagged": false
+   },
+   {
+    "provider": "codex",
+    "client": "codex_cli_rs",
+    "model": "gpt-6.1-sol",
+    "window": {
+     "requests": 4349,
+     "uncachedTokens": 12107559,
+     "cacheReadTokens": 567182848,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9791,
+     "coldRequests": 42,
+     "coldShare": 0.0097,
+     "uncachedPerRequest": 2784
+    },
+    "recent": {
+     "requests": 627,
+     "uncachedTokens": 1547884,
+     "cacheReadTokens": 68925824,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.978,
+     "coldRequests": 5,
+     "coldShare": 0.008,
+     "uncachedPerRequest": 2469
+    },
+    "baseline": {
+     "requests": 3722,
+     "uncachedTokens": 10559675,
+     "cacheReadTokens": 498257024,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9792,
+     "coldRequests": 37,
+     "coldShare": 0.0099,
+     "uncachedPerRequest": 2837
+    },
+    "shareOfRecentUncached": 0.0949,
+    "flagged": false
+   },
+   {
+    "provider": "codex",
+    "client": "codex_cli_rs",
+    "model": "gpt-6-astra",
+    "window": {
+     "requests": 524,
+     "uncachedTokens": 2109474,
+     "cacheReadTokens": 64007040,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9681,
+     "coldRequests": 12,
+     "coldShare": 0.0229,
+     "uncachedPerRequest": 4026
+    },
+    "recent": {
+     "requests": 220,
+     "uncachedTokens": 552419,
+     "cacheReadTokens": 30299264,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9821,
+     "coldRequests": 3,
+     "coldShare": 0.0136,
+     "uncachedPerRequest": 2511
+    },
+    "baseline": {
+     "requests": 304,
+     "uncachedTokens": 1557055,
+     "cacheReadTokens": 33707776,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.9558,
+     "coldRequests": 9,
+     "coldShare": 0.0296,
+     "uncachedPerRequest": 5122
+    },
+    "shareOfRecentUncached": 0.0339,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "claude-cli",
+    "model": "claude-sonnet-5",
+    "window": {
+     "requests": 24,
+     "uncachedTokens": 1081038,
+     "cacheReadTokens": 545946,
+     "cacheWriteTokens": 1080990,
+     "hitRate": 0.3356,
+     "coldRequests": 1,
+     "coldShare": 0.0417,
+     "uncachedPerRequest": 45043
+    },
+    "recent": {
+     "requests": 24,
+     "uncachedTokens": 1081038,
+     "cacheReadTokens": 545946,
+     "cacheWriteTokens": 1080990,
+     "hitRate": 0.3356,
+     "coldRequests": 1,
+     "coldShare": 0.0417,
+     "uncachedPerRequest": 45043
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0.0098,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "codex_exec",
+    "model": "claude-opus-5-5",
+    "window": {
+     "requests": 155,
+     "uncachedTokens": 853033,
+     "cacheReadTokens": 15177203,
+     "cacheWriteTokens": 852723,
+     "hitRate": 0.9468,
+     "coldRequests": 5,
+     "coldShare": 0.0323,
+     "uncachedPerRequest": 5503
+    },
+    "recent": {
+     "requests": 26,
+     "uncachedTokens": 131005,
+     "cacheReadTokens": 2787503,
+     "cacheWriteTokens": 130953,
+     "hitRate": 0.9551,
+     "coldRequests": 1,
+     "coldShare": 0.0385,
+     "uncachedPerRequest": 5039
+    },
+    "baseline": {
+     "requests": 129,
+     "uncachedTokens": 722028,
+     "cacheReadTokens": 12389700,
+     "cacheWriteTokens": 721770,
+     "hitRate": 0.9449,
+     "coldRequests": 4,
+     "coldShare": 0.031,
+     "uncachedPerRequest": 5597
+    },
+    "shareOfRecentUncached": 0.0012,
+    "flagged": false
+   },
+   {
+    "provider": "codex",
+    "client": "codex_cli_rs",
+    "model": "gpt-6-luna",
+    "window": {
+     "requests": 108,
+     "uncachedTokens": 652704,
+     "cacheReadTokens": 1575552,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.7071,
+     "coldRequests": 36,
+     "coldShare": 0.3333,
+     "uncachedPerRequest": 6044
+    },
+    "recent": {
+     "requests": 26,
+     "uncachedTokens": 148453,
+     "cacheReadTokens": 298496,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.6679,
+     "coldRequests": 9,
+     "coldShare": 0.3462,
+     "uncachedPerRequest": 5710
+    },
+    "baseline": {
+     "requests": 82,
+     "uncachedTokens": 504251,
+     "cacheReadTokens": 1277056,
+     "cacheWriteTokens": 0,
+     "hitRate": 0.7169,
+     "coldRequests": 27,
+     "coldShare": 0.3293,
+     "uncachedPerRequest": 6149
+    },
+    "shareOfRecentUncached": 0.0091,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "codex_cli_rs",
+    "model": "claude-sonnet-5-5",
+    "window": {
+     "requests": 91,
+     "uncachedTokens": 609029,
+     "cacheReadTokens": 10438563,
+     "cacheWriteTokens": 608847,
+     "hitRate": 0.9449,
+     "coldRequests": 5,
+     "coldShare": 0.0549,
+     "uncachedPerRequest": 6693
+    },
+    "recent": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "baseline": {
+     "requests": 91,
+     "uncachedTokens": 609029,
+     "cacheReadTokens": 10438563,
+     "cacheWriteTokens": 608847,
+     "hitRate": 0.9449,
+     "coldRequests": 5,
+     "coldShare": 0.0549,
+     "uncachedPerRequest": 6693
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "codex_exec",
+    "model": "claude-fable-5-1",
+    "window": {
+     "requests": 170,
+     "uncachedTokens": 494146,
+     "cacheReadTokens": 29947901,
+     "cacheWriteTokens": 493806,
+     "hitRate": 0.9838,
+     "coldRequests": 2,
+     "coldShare": 0.0118,
+     "uncachedPerRequest": 2907
+    },
+    "recent": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "baseline": {
+     "requests": 170,
+     "uncachedTokens": 494146,
+     "cacheReadTokens": 29947901,
+     "cacheWriteTokens": 493806,
+     "hitRate": 0.9838,
+     "coldRequests": 2,
+     "coldShare": 0.0118,
+     "uncachedPerRequest": 2907
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "claude-cli",
+    "model": "claude-opus-5",
+    "window": {
+     "requests": 26,
+     "uncachedTokens": 158441,
+     "cacheReadTokens": 3256234,
+     "cacheWriteTokens": 158389,
+     "hitRate": 0.9536,
+     "coldRequests": 1,
+     "coldShare": 0.0385,
+     "uncachedPerRequest": 6094
+    },
+    "recent": {
+     "requests": 26,
+     "uncachedTokens": 158441,
+     "cacheReadTokens": 3256234,
+     "cacheWriteTokens": 158389,
+     "hitRate": 0.9536,
+     "coldRequests": 1,
+     "coldShare": 0.0385,
+     "uncachedPerRequest": 6094
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0.0014,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "Mozilla",
+    "model": "claude-sonnet-5-5",
+    "window": {
+     "requests": 8,
+     "uncachedTokens": 3594,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 2540,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 449
+    },
+    "recent": {
+     "requests": 8,
+     "uncachedTokens": 3594,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 2540,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 449
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "Mozilla",
+    "model": "claude-opus-5-5",
+    "window": {
+     "requests": 4,
+     "uncachedTokens": 1774,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 608,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 444
+    },
+    "recent": {
+     "requests": 4,
+     "uncachedTokens": 1774,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 608,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 444
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "Mozilla",
+    "model": "claude-sonnet-5",
+    "window": {
+     "requests": 4,
+     "uncachedTokens": 1230,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 308
+    },
+    "recent": {
+     "requests": 4,
+     "uncachedTokens": 1230,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 308
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   },
+   {
+    "provider": "claude",
+    "client": "Mozilla",
+    "model": "claude-haiku-4-5-20251001",
+    "window": {
+     "requests": 2,
+     "uncachedTokens": 765,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 383
+    },
+    "recent": {
+     "requests": 2,
+     "uncachedTokens": 765,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": 0,
+     "coldRequests": 0,
+     "coldShare": 0,
+     "uncachedPerRequest": 383
+    },
+    "baseline": {
+     "requests": 0,
+     "uncachedTokens": 0,
+     "cacheReadTokens": 0,
+     "cacheWriteTokens": 0,
+     "hitRate": null,
+     "coldRequests": 0,
+     "coldShare": null,
+     "uncachedPerRequest": null
+    },
+    "shareOfRecentUncached": 0,
+    "flagged": false
+   }
+  ],
+  "alerts": [
+   {
+    "provider": "claude",
+    "client": "claude-cli",
+    "model": "claude-opus-5-5",
+    "reasons": [
+     "lowHitRate",
+     "regressed"
+    ],
+    "recent": {
+     "requests": 4503,
+     "uncachedTokens": 87515190,
+     "cacheReadTokens": 614039069,
+     "cacheWriteTokens": 87465070,
+     "hitRate": 0.8753,
+     "coldRequests": 63,
+     "coldShare": 0.014,
+     "uncachedPerRequest": 19435
+    },
+    "baseline": {
+     "requests": 6838,
+     "uncachedTokens": 22087524,
+     "cacheReadTokens": 836337849,
+     "cacheWriteTokens": 21980973,
+     "hitRate": 0.9743,
+     "coldRequests": 40,
+     "coldShare": 0.0058,
+     "uncachedPerRequest": 3230
+    },
+    "shareOfRecentUncached": 0.7941,
+    "sessions": [
+     {
+      "sid": "f70ad3f8-991e-4685-ab15-69770b357774",
+      "psid": null,
+      "requests": 700,
+      "coldRequests": 28,
+      "uncachedTokens": 42054283,
+      "hitRate": 0.4691
+     },
+     {
+      "sid": "ab9a85af-336f-4f4b-983b-9630c77bdbff",
+      "psid": null,
+      "requests": 852,
+      "coldRequests": 12,
+      "uncachedTokens": 31252610,
+      "hitRate": 0.7714
+     },
+     {
+      "sid": "d71733d9-7ffd-413a-b8c0-6a703b0b4378",
+      "psid": null,
+      "requests": 189,
+      "coldRequests": 0,
+      "uncachedTokens": 2537942,
+      "hitRate": 0.9513
+     }
+    ]
+   }
+  ]
+ },
  "problems": []
 }
