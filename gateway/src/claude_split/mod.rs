@@ -53,7 +53,8 @@ pub struct Config {
     pub observe: Observe,
     /// Additional trust for offline fixture upstreams. Verification is never disabled.
     pub upstream_ca: Option<reqwest::Certificate>,
-    /// Explicit opt-in: identity metadata from the sanitized pool model catalog.
+    /// Explicit opt-in: identity metadata from the sanitized pool model catalog. This is the
+    /// starting catalog; [`Handle::replace_catalog`] swaps it while the splitter runs.
     pub model_catalog: Option<crate::model_catalog::Catalog>,
     /// Prototype opt-in: answer auto mode's server review for OpenAI-served models
     /// (classifier.rs). Off unless set.
@@ -87,6 +88,8 @@ struct Shared {
     control: String,
     auth_hash: [u8; 32],
     tls: RwLock<(TlsAcceptor, i64)>,
+    /// Starts as `cfg.model_catalog`; the client's catalog refresh replaces it.
+    catalog: RwLock<Option<Arc<crate::model_catalog::Catalog>>>,
     stop: watch::Sender<bool>,
     connections: Arc<Semaphore>,
     active: AtomicUsize,
@@ -109,6 +112,19 @@ impl Handle {
     }
     pub fn replace_tls(&self, tls: TlsAcceptor, expires_at: i64) {
         *self.0.tls.write().unwrap_or_else(|e| e.into_inner()) = (tls, expires_at);
+    }
+    /// Swaps the model catalog for requests that start after this; requests in flight keep the
+    /// one they read. An invalid catalog is refused and the current one stays.
+    pub fn replace_catalog(&self, catalog: crate::model_catalog::Catalog) -> Result<(), &'static str> {
+        catalog.validate()?;
+        *self.0.catalog.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn catalog(&self) -> Option<Arc<crate::model_catalog::Catalog>> {
+        self.catalog.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -164,6 +180,7 @@ pub fn app(cfg: Config) -> Result<(App<Proxy>, Handle), String> {
     let (stop, _) = watch::channel(false);
     let shared = Arc::new(Shared {
         tls: RwLock::new((cfg.tls.clone(), cfg.certificate_expires_at)),
+        catalog: RwLock::new(cfg.model_catalog.clone().map(Arc::new)),
         cfg,
         http,
         pool,
@@ -391,12 +408,13 @@ impl Middleware for Decrypted {
         // The request, kept when the splitter must answer auto mode's review itself.
         let mut review: Option<Value> = None;
         if route == Route::Pool && parts.method == Method::POST {
+            let catalog = s.catalog();
             let encoding = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("identity");
             let mut parsed = match policy::decode(&body, encoding, s.cfg.max_body_bytes) {
                 Ok(p) => p,
                 Err((code, message)) => return refuse(code, message),
             };
-            if let Some(catalog) = &s.cfg.model_catalog {
+            if let Some(catalog) = &catalog {
                 identity = match catalog.annotate(&mut parsed) {
                     Ok(i) => i,
                     Err(message) => return refuse(422, message),
@@ -410,7 +428,7 @@ impl Middleware for Decrypted {
             }
             if s.cfg.gpt_classifier.is_some()
                 && parts.uri.path() == "/v1/messages"
-                && classifier::wanted(&parsed, s.cfg.model_catalog.as_ref())
+                && classifier::wanted(&parsed, catalog.as_deref())
             {
                 review = Some(parsed);
             }

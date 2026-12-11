@@ -203,6 +203,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         }
     };
     let picker_tls = picker.as_ref().map(|(_, _, h)| h.clone());
+    let picker_handle = picker_tls.clone();
     let (app, handle) = claude_split::app(cfg).map_err(std::io::Error::other)?;
     let project_profile = profile.to_path_buf();
     let app = app.task("claude-projects", move |signal| async move { projects::supervise(project_profile, async { signal.aborted().await; }).await });
@@ -244,17 +245,45 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     };
+    // The pool promotes a new model version on its own; this carries the promotion to Claude
+    // Code (generated agents, picker and the live catalog) without a manual configure. Shortly
+    // after startup, then hourly after the pool's :15 registry refresh.
+    let refresh_models = async {
+        tokio::time::sleep(CATALOG_FIRST).await;
+        loop {
+            refresh_catalog(profile, &handle, picker_handle.as_ref()).await;
+            tokio::time::sleep(crate::writer::models::until_minute(CATALOG_MINUTE)).await;
+        }
+    };
     let result = tokio::select! {
         r = corten::serve_on(vec![listener], app) => r,
         _ = handle.stopped() => Ok(()),
         _ = renew => Ok(()),
         _ = refresh_rules => Ok(()),
+        _ = refresh_models => Ok(()),
     };
     handle.shutdown();
     if crate::live::read_json(&state_path).is_ok_and(|s| s["instanceId"] == handle.instance_id()) {
         let _ = std::fs::remove_file(state_path);
     }
     result
+}
+
+const CATALOG_FIRST: Duration = Duration::from_secs(60);
+const CATALOG_MINUTE: u32 = 25;
+
+async fn refresh_catalog(profile: &Path, handle: &claude_split::Handle, picker: Option<&pools_gateway::desktop_picker::Handle>) {
+    match models::refresh(profile).await {
+        Ok(models::Refresh::Unmanaged | models::Refresh::Unchanged) => {}
+        Ok(models::Refresh::Changed { catalog, summary }) => {
+            let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+            let live = handle.replace_catalog(catalog.clone()).err();
+            let rows = picker.and_then(|p| p.replace_rows(pools_gateway::desktop_picker::Row::openai(&catalog)).err());
+            log(profile, json!({"route":"model-catalog-refresh","changed":true,"models":ids,"provisioned":summary,"liveError":live,"pickerError":rows}));
+        }
+        // Nothing was changed (provisioning rolls back); the next hour tries again.
+        Err(error) => log(profile, json!({"route":"model-catalog-refresh","error":error.to_string()})),
+    }
 }
 
 async fn check(profile: &Path, port: u16, key: &str) -> std::io::Result<()> {
