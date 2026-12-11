@@ -48,9 +48,15 @@ fn owned_file(name: &str) -> bool {
             })
 }
 
+/// Where the catalog is read: `catalogOrigin` when the pool's inference origin is not its
+/// gateway (a pool whose proxy and gateway are served on different ports), else `poolOrigin`.
+fn catalog_origin(config: &Value) -> &str {
+    config["catalogOrigin"].as_str().unwrap_or_else(|| config["poolOrigin"].as_str().unwrap_or_default())
+}
+
 async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
     let config = super::config(profile)?;
-    let origin = config["poolOrigin"].as_str().unwrap();
+    let origin = catalog_origin(&config);
     let url = reqwest::Url::parse(origin).map_err(|_| invalid("Invalid pool origin"))?;
     let local = url.host_str().is_some_and(|h| {
         h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
@@ -343,6 +349,14 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_origin_prefers_its_own_setting() {
+        let pool = json!({"poolOrigin":"https://pool.example.ts.net:8317"});
+        assert_eq!(catalog_origin(&pool), "https://pool.example.ts.net:8317");
+        let both = json!({"poolOrigin":"https://pool.example.ts.net:8317","catalogOrigin":"https://pool.example.ts.net:8330"});
+        assert_eq!(catalog_origin(&both), "https://pool.example.ts.net:8330");
+    }
+
     #[test]
     fn generated_agents_are_explicit_and_do_not_grant_permissions() {
         let c = Catalog::from_registry(

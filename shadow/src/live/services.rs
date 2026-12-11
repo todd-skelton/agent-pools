@@ -224,6 +224,8 @@ pub async fn serve_gateway(install: Install) -> std::io::Result<()> {
     let port = publish.and_then(|p| p.get("port")).and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(8330);
     let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| in_use(port, e))?;
     let mut config = pools_gateway::Config::new(&hostname, &install.proxy_url(), &install.service_url());
+    // `publicGateway.machineHosts`: names (the tailnet's) that serve the machine API only.
+    config.machine_hosts = publish.and_then(|p| p.get("machineHosts")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect();
     let machines = Arc::new(Cached::new(install.clone(), "state/remote-clients.json", clients));
     let secrets = Arc::new(Cached::new(install.clone(), "state/secrets.json", secrets_doc));
     config.clients = Arc::new(move || machines.get());

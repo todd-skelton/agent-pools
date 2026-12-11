@@ -1338,7 +1338,11 @@ pools-shadow claude-models disable <client-dir> <Claude-config-dir>
 Alternatively use `remote-client/Register-ClaudeModels.ps1 -Exe <pools-rs.exe>` with optional
 `-ClientRoot`, `-ClaudeProfile`, and `-Action preview|disable`. No PowerShell runs afterward.
 The pool gateway must expose authenticated `GET /v1/agent-pools/models`; old gateways return
-an error before settings are changed. An optional final native argument, or helper `-Catalog`,
+an error before settings are changed. The catalog is read from `poolOrigin`, or from
+`splitter.json`'s `catalogOrigin` when inference goes to the proxy and the gateway is served
+elsewhere (for example `https://<host>.<tailnet>.ts.net:8330`, served with
+`tailscale serve --bg --https=8330 http://127.0.0.1:8330` and the tailnet name listed in
+`install.json`'s `publicGateway.machineHosts`, which serve the `/v1` machine API only). An optional final native argument, or helper `-Catalog`,
 accepts a local sanitized catalog or model registry for offline provisioning. Never transfer
 the private registry, account files, configured client directory or DPAPI key between machines.
 
@@ -1353,7 +1357,8 @@ the host's effort default for that explicit choice. Unverified or unknown pooled
 fail closed. No `behavesAs` capability impersonation is used. Raw provider model IDs also work,
 with the effort requested by Claude. The native client must be restarted after configuration;
 new sessions then load the picker and user agents. Existing sessions may cache their picker.
-Re-run configure to refresh newly admitted models. The cached catalog is not a live admission
+A running `serve-claude-split` re-runs it on its own, a minute after start and hourly at :25,
+whenever the pool's current models change, for a profile configure already manages. The cached catalog is not a live admission
 or capacity guarantee; provider errors never trigger fallback to the control account.
 
 Generated agents are named `pool-<actual-model-id>-<effort>` and pin real model IDs and effort

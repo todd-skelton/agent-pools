@@ -128,6 +128,36 @@ async fn model_catalog_requires_machine_auth_and_never_relays_private_registry_d
     assert!(f.pool_seen().is_empty() && f.service_seen().is_empty());
 }
 
+#[tokio::test]
+async fn a_machine_host_serves_the_machine_api_only() {
+    let f = fixture_with(sse_pool(), json_service(), |c| {
+        c.machine_hosts = vec!["pool.tailnet.test".into()];
+        c.model_catalog = Arc::new(|| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
+            "gpt-fixture":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]}
+        }})));
+    }).await;
+    for host in ["pool.tailnet.test", "pool.tailnet.test:8330", "POOL.tailnet.test:8330"] {
+        let r = f.call("GET", "/v1/agent-pools/models", &[("host", host), ("x-api-key", MACHINE_KEY)], None).await;
+        assert_eq!(r.status, 200, "{host}");
+        assert_eq!(f.call("GET", "/v1/agent-pools/models", &[("host", host)], None).await.status, 401, "{host}");
+        // Sign-in, the dashboard and its files stay on the public name.
+        for path in ["/", "/login", "/api/summary", "/assets/app.css", "/v1x"] {
+            assert_eq!(f.call("GET", path, &[("host", host)], None).await.status, 404, "{host}{path}");
+        }
+    }
+    assert_eq!(f.call("GET", "/v1/agent-pools/models", &[("host", "other.tailnet.test:8330"), ("x-api-key", MACHINE_KEY)], None).await.status, 421);
+    assert!(f.service_seen().is_empty());
+}
+
+#[test]
+fn machine_hosts_must_be_other_lowercase_names() {
+    for bad in ["pool.example.test", "Pool.Tailnet.test", "pool.tailnet.test:8330", ""] {
+        let mut c = Config::new(HOST, "http://127.0.0.1:1", "http://127.0.0.1:2");
+        c.machine_hosts = vec![bad.into()];
+        assert!(app(c).is_err(), "{bad}");
+    }
+}
+
 struct Answer {
     status: u16,
     headers: reqwest::header::HeaderMap,
