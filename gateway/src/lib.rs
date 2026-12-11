@@ -72,6 +72,10 @@ type Observe = Arc<dyn Fn(&str, Value) + Send + Sync>;
 #[derive(Clone)]
 pub struct Config {
     pub hostname: String,
+    /// Further names (a tailnet name, say) that serve the `/v1` machine API only, with any port.
+    /// A registered machine key is still required there; sign-in, sessions and the dashboard
+    /// stay on `hostname`.
+    pub machine_hosts: Vec<String>,
     /// The pool proxy, `http://127.0.0.1:<port>`.
     pub pool: String,
     /// The pool service, `http://127.0.0.1:<port>`.
@@ -98,6 +102,7 @@ impl Config {
     pub fn new(hostname: &str, pool: &str, service: &str) -> Config {
         Config {
             hostname: hostname.into(),
+            machine_hosts: Vec::new(),
             pool: pool.into(),
             service: service.into(),
             clients: Arc::new(Vec::new),
@@ -150,9 +155,12 @@ impl Upstream {
 
 /// The app for `config`, or why it cannot start.
 pub fn app(config: Config) -> Result<App<Headers>, String> {
-    let ok_name = !config.hostname.is_empty() && config.hostname.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
-    if !ok_name {
+    let ok_name = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    if !ok_name(&config.hostname) {
         return Err("Public hostname required".into());
+    }
+    if !config.machine_hosts.iter().all(|h| ok_name(h) && *h != config.hostname) {
+        return Err("Machine hosts must be lowercase names other than the public hostname".into());
     }
     let pool = Upstream::parse(&config.pool)?;
     let service = Upstream::parse(&config.service)?;
@@ -169,13 +177,13 @@ pub fn app(config: Config) -> Result<App<Headers>, String> {
         last_reject_log: Mutex::default(),
         config: config.clone(),
     }));
-    let policy = corten::security::Policy::new().host(&config.hostname).proxy("127.0.0.0/8");
+    let policy = config.machine_hosts.iter().fold(corten::security::Policy::new().host(&config.hostname), |p, h| p.host(h)).proxy("127.0.0.0/8");
     Ok(App::new(url::router(gw.clone()))
         .assets(Static)
         .policy(policy)
         // Streams run for many minutes; a model may think long before its first byte.
         .deadline(None)
-        .middleware(Headers { hostname: config.hostname.clone(), gw: gw.clone() })
+        .middleware(Headers { hostname: config.hostname.clone(), machine_hosts: config.machine_hosts.clone(), gw: gw.clone() })
         .api(move |routes| v1::api(routes, gw).deadline(None).errors(anthropic_error)))
 }
 
@@ -205,16 +213,27 @@ fn anthropic_error(status: StatusCode, message: &str) -> AnthropicError {
 
 /// Only the public hostname is served (Corten also answers `localhost` and IP addresses, which
 /// reach only loopback here; Agent Pools refuses them with a 404, and so does the port). Then
-/// Agent Pools' `securityHeaders` on every answer: never cached, never indexed.
+/// Agent Pools' `securityHeaders` on every answer: never cached, never indexed. A machine host
+/// answers `/v1` only.
 pub struct Headers {
     hostname: String,
+    machine_hosts: Vec<String>,
     gw: Gw,
+}
+
+impl Headers {
+    fn machine_request(&self, host: &str, path: &str) -> bool {
+        let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+        (path == "/v1" || path.starts_with("/v1/")) && self.machine_hosts.iter().any(|h| h.eq_ignore_ascii_case(name))
+    }
 }
 
 impl corten::Middleware for Headers {
     async fn call(&self, req: Request, next: impl corten::Next) -> Response {
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let mut res = if !host.eq_ignore_ascii_case(&self.hostname) {
+        let mut res = if self.machine_request(host, req.uri().path()) {
+            next.run(req).await
+        } else if !host.eq_ignore_ascii_case(&self.hostname) {
             error(StatusCode::NOT_FOUND, "Not found", "not_found_error").into_response()
         } else if shared_file(&req) {
             self.own_or_service_file(req, next).await

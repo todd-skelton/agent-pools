@@ -28,6 +28,9 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     if c["schema"] != "claude-splitter/v1" || c["poolOrigin"].as_str().is_none() || c["port"].as_u64().is_none_or(|p| !(1024..=65535).contains(&p)) {
         return Err(std::io::Error::other("Invalid splitter.json schema, poolOrigin or port"));
     }
+    if c.get("catalogOrigin").is_some_and(|o| !o.is_string()) {
+        return Err(std::io::Error::other("Invalid splitter.json catalogOrigin"));
+    }
     Ok(c)
 }
 
