@@ -2490,8 +2490,8 @@ pub struct CachePair {
 pub struct CacheView {
     pub totals: Vec<CacheTotal>,
     pub pairs: Vec<CachePair>,
-    /// Pairs too small to list.
-    pub hidden: usize,
+    /// How many pairs were too small to list, as words; empty when none.
+    pub hidden: String,
     pub recent: String,
     pub note: String,
 }
@@ -2599,7 +2599,11 @@ impl<'a> Ctx<'a> {
         Some(CacheView {
             totals,
             pairs,
-            hidden: all.len() - listed.len(),
+            hidden: match all.len() - listed.len() {
+                0 => String::new(),
+                1 => "1 smaller client and model pair".into(),
+                k => format!("{k} smaller client and model pairs"),
+            },
             recent: format!("last {hours} h"),
             note: format!(
                 "Hit rate is the share of input tokens read from the provider's prompt cache; the rest was written to it or sent uncached. A cold request had at least {} input tokens and read none. A client and model are flagged when, over the last {hours} hours with at least {} requests and {} of the provider's uncached input, under {} of input was read from cache, over {} of requests were cold, or the hit rate fell {} points below its earlier level while uncached tokens per request grew {}x. On Claude, cache writes count toward quota and cache reads barely do, so a flagged pair is spending quota.",
@@ -2641,6 +2645,7 @@ impl<'a> Ctx<'a> {
                         )
                     })
                     .collect();
+                let regressed = arr(a.get("reasons")).iter().any(|x| x.as_str() == Some("regressed"));
                 let reasons: Vec<&str> = arr(a.get("reasons"))
                     .iter()
                     .filter_map(|x| match x.as_str() {
@@ -2653,7 +2658,12 @@ impl<'a> Ctx<'a> {
                 Item::new(
                     Tone::Warn,
                     Some(&p),
-                    format!("Prompt cache regressed: {} from {}", text(a.get("model")), text(a.get("client"))),
+                    format!(
+                        "{}: {} from {}",
+                        if regressed { "Prompt cache regressed" } else { "Prompt cache hit rate low" },
+                        text(a.get("model")),
+                        text(a.get("client"))
+                    ),
                     format!(
                         "Last {hours} h: {} of input read from cache, {} uncached tokens per request{before}, over {}.",
                         hit_pct(r),
@@ -2662,7 +2672,7 @@ impl<'a> Ctx<'a> {
                     ),
                     vec![Act::Go { text: "Prompt cache".into(), view: View::Usage, anchor: Some("cache") }],
                 )
-                .why(format!("Flagged for {}. Something now rewrites the prompt prefix these requests used to share, so each pays to write it again.", reasons.join(", ")))
+                .why(format!("Flagged for {}. Requests that should share a cached prompt prefix are sending or writing it again, and on Claude each cache write counts toward quota.", reasons.join(", ")))
                 .more(if sessions.is_empty() { String::new() } else { format!("Largest sessions: {}.", sessions.join("; ")) })
             })
             .collect()

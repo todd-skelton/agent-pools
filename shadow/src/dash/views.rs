@@ -666,7 +666,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                                     <tbody>
                                         for p in &c.pairs {
                                             <tr class={p.flagged.then_some(Flagged)}>
-                                                <td title={&p.model}><ProviderDot provider={&p.provider} size={DotSize::Sm} title={None} />" "{&p.model}if p.flagged { <div class={Sub}>"regressed"</div> }</td>
+                                                <td title={&p.model}><ProviderDot provider={&p.provider} size={DotSize::Sm} title={None} />" "{&p.model}if p.flagged { <div class={Sub}>"flagged"</div> }</td>
                                                 <td class={(HideSm, Dim)}>{&p.client}</td>
                                                 <td class={Num}>{&p.requests}</td>
                                                 <td class={Num}>{&p.hit}</td>
@@ -679,7 +679,7 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                                 </table>
                             </Table>
                             <CardContent>
-                                if c.hidden > 0 { <p class={Fine}>{c.hidden}" smaller client and model pairs not listed."</p> }
+                                if !c.hidden.is_empty() { <p class={Fine}>{&c.hidden}" not listed."</p> }
                                 <p class={Fine}>{&c.note}</p>
                             </CardContent>
                         </Card>

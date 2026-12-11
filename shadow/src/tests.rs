@@ -299,8 +299,12 @@ fn usage_shows_prompt_cache_and_flags_a_regressed_pair() {
     assert!(attention.contains("f70ad3f8 (28 cold of 700 requests, 42.1M uncached tokens)"), "the largest session");
     assert!(attention.contains("href=\"/usage#"), "the item links to the card");
     // A report from before the cache section shows neither.
-    let mut old = value;
+    let mut old = value.clone();
     old.as_object_mut().unwrap().remove("cache");
+    // A pair flagged only for its rate is not called a regression.
+    let mut low = value.clone();
+    low["cache"]["alerts"][0]["reasons"] = serde_json::json!(["lowHitRate"]);
+    assert!(render(low)["attention"].as_str().unwrap().contains("Prompt cache hit rate low: claude-opus-5-5 from claude-cli"));
     let fragments = render(old);
     assert!(!fragments["usage"].as_str().unwrap().contains("Prompt cache"));
     assert!(!fragments["attention"].as_str().unwrap().contains("Prompt cache"));
