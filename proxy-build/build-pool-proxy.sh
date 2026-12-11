@@ -55,7 +55,7 @@ go test ./sdk/cliproxy ./sdk/cliproxy/auth ./sdk/api/handlers/... ./internal/reg
   -skip 'ReturnsNotFoundForUnknownPlugin' -count=1 -timeout 300s
 
 # Its executor gate: only the pool's own suites in that package.
-go test ./internal/runtime/executor -run 'SearchProvenance|ForeignSearchProvenance|TranslatedResponsesHistoryRecovers|DoesNotResendOnOtherBadRequests|ResendsAtMostOnce|SingleUpstreamSendBoundary|InStreamOverload|HandshakeBuffer|BootstrapBuffering|ToolThreads|RemapOAuthToolNames|FableOnly|FableRetryDuration|SharedOrAmbiguousRejection|AuthManager_|RateLimit_|HonorsAnthropicRateLimitHeaders|RealRateLimitStaysCredentialScoped|DesktopSideQuery|MidSystem|MidDeveloperMessage' -count=1 -timeout 300s
+go test ./internal/runtime/executor -run 'SearchProvenance|ForeignSearchProvenance|TranslatedResponsesHistoryRecovers|DoesNotResendOnOtherBadRequests|ResendsAtMostOnce|SingleUpstreamSendBoundary|InStreamOverload|HandshakeBuffer|BootstrapBuffering|ToolThreads|RemapOAuthToolNames|FableOnly|FableRetryDuration|SharedOrAmbiguousRejection|AuthManager_|RateLimit_|HonorsAnthropicRateLimitHeaders|RealRateLimitStaysCredentialScoped|DesktopSideQuery|MidSystem|MidDeveloperMessage|PortableClaude|PortableCompaction|PortableCodex|PortableNative|CachedClaudeSummary' -count=1 -timeout 300s
 
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 go build -ldflags "-s -w -X main.Version=$version -X main.Commit=5b278561+pool-recovery -X main.BuildDate=$built_at" -o "$output" ./cmd/server
