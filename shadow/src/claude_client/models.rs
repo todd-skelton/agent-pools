@@ -27,7 +27,7 @@ fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
         {
             let name = format!("pool-{}-{effort}", model.id);
             let text = format!(
-                "---\nname: {name}\ndescription: Use when explicitly requested to delegate to {} / {} at {effort} effort through Agent Pools.\nmodel: {}\neffort: {effort}\n---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
+                "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named.\nmodel: {}\neffort: {effort}\n---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
                 model.provider, model.id, model.id, model.provider, model.id
             );
             files.insert(format!("{name}.md"), text);
@@ -317,6 +317,15 @@ mod tests {
         assert_eq!(files.len(), 1);
         let text = &files["pool-gpt-test-high.md"];
         assert!(text.contains("model: gpt-test\neffort: high"));
+        // Every session lists each agent's description, so it stays one short line.
+        let description = text
+            .lines()
+            .find_map(|l| l.strip_prefix("description: "))
+            .unwrap();
+        assert!(
+            description.starts_with("Agent Pools ")
+                && description.ends_with("/gpt-test, high effort. Only when named.")
+        );
         assert!(!text.contains("permissionMode:") && !text.contains("allowedTools:"));
         assert!(!owned_file("pool-../escape.md"));
         assert!(!owned_file("unowned.md"));
