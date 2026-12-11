@@ -1142,6 +1142,22 @@ claude auth login --claudeai  # only when the default CLI profile needs a first-
 claude
 ```
 
+A machine that cannot build (no admin for the MSVC tools) or should not get files copied to it
+installs from a clone of this repo instead. `.github/workflows/client-release.yml` publishes
+`pools-rs.exe` and its SHA-256 as the latest `client-<sha>` release on every push to `main`
+that touches the Rust crates, and `remote-client/Bootstrap-SignedInCode.ps1` downloads it,
+checks the hash, runs the installer above, then `Register-ClaudeModels.ps1`. On a machine
+already in Desktop gateway mode it takes the pool URL and machine key from the `Agent Pools`
+gateway entry, so it runs unattended (the key is never printed):
+
+```powershell
+git clone https://github.com/todd-skelton/agent-pools
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\agent-pools\remote-client\Bootstrap-SignedInCode.ps1
+```
+
+Rerun it after a pull to upgrade. It needs no admin rights; signing in to Claude.ai, switching
+Desktop out of gateway mode and Remote Control consent stay with the user.
+
 Provisioning uses PowerShell 7.2+, Windows DPAPI and Task Scheduler. After provisioning, the
 task starts the native executable directly, without Node or a PowerShell watchdog. Each client
 gets its own registered pool machine key, protected client directory, local proxy credential

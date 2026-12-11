@@ -1,0 +1,62 @@
+# Builds the Windows client binary (pools-rs.exe) that remote-client\Bootstrap-SignedInCode.ps1
+# downloads. Pull requests only build it; a push to main also publishes it as the latest
+# release (tag client-<short sha>) with its SHA-256 next to it.
+name: Client release
+
+on:
+  pull_request:
+    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
+  push:
+    branches: [main]
+    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build pools-rs.exe
+        run: cargo build --release --locked -p pools-shadow --bin pools-rs
+      - name: Hash
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -LiteralPath target/release/pools-rs.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath target/release/pools-rs.exe.sha256 -Value "$hash  pools-rs.exe" -NoNewline -Encoding ascii
+          "pools-rs.exe $hash"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pools-rs-windows-x64
+          path: |
+            target/release/pools-rs.exe
+            target/release/pools-rs.exe.sha256
+          retention-days: 7
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pools-rs-windows-x64
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="client-${GITHUB_SHA::7}"
+          gh release create "$tag" pools-rs.exe pools-rs.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Windows client ${GITHUB_SHA::7}" \
+            --notes "pools-rs.exe built from ${GITHUB_SHA}. Install it with remote-client/Bootstrap-SignedInCode.ps1."
