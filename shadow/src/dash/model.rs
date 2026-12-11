@@ -2132,7 +2132,7 @@ pub struct Ends {
 pub struct UsageView {
     pub kpis: Vec<Kpi>,
     /// The prompt cache card; `None` for a report from before the value report had one.
-    pub cache: Option<CacheView>,
+    pub cache: Option<Box<CacheView>>,
     pub fits: Vec<(String, String)>,
     pub models: Vec<ModelCost>,
     pub totals: Vec<ProviderCost>,
@@ -2450,7 +2450,7 @@ impl<'a> Ctx<'a> {
         );
         Ok(UsageView {
             kpis,
-            cache: self.cache_view(),
+            cache: self.cache_view().map(Box::new),
             fits,
             models,
             totals,
@@ -2518,6 +2518,17 @@ fn cold_pct(w: Option<&Value>) -> String {
     pct(n(get(w, "coldRequests")), n(get(w, "requests")))
 }
 
+/// `plural`, with the count grouped (`3,081 requests`).
+fn count(x: f64, w: &str) -> String {
+    format!("{} {w}{}", fmt::locale(x, 0, 0), if x == 1.0 { "" } else { "s" })
+}
+
+/// A token total, in millions from a million up (`199.6M`).
+fn tokens_total(v: Option<&Value>) -> String {
+    let x = n(v);
+    if x >= 1e6 { format!("{}M", num(x / 1e6, 1)) } else { fmt::locale(js::round(x), 0, 0) }
+}
+
 fn tokens_text(v: Option<&Value>) -> String {
     if js::nullish(v) { DASH.into() } else { fmt::locale(js::round(n(v)), 0, 0) }
 }
@@ -2572,10 +2583,10 @@ impl<'a> Ctx<'a> {
                     recent_title: format!(
                         "Last {hours} h: {} over {}, {} uncached tokens per request. Before: {} over {}, {} per request.",
                         hit_pct(r),
-                        plural(recent_requests, "request"),
+                        count(recent_requests, "request"),
                         tokens_text(get(r, "uncachedPerRequest")),
                         hit_pct(b),
-                        plural(n(get(b, "requests")), "request"),
+                        count(n(get(b, "requests")), "request"),
                         tokens_text(get(b, "uncachedPerRequest")),
                     ),
                     cold: cold_pct(p.get("window")),
@@ -2624,9 +2635,9 @@ impl<'a> Ctx<'a> {
                         format!(
                             "{} ({} cold of {}, {} uncached tokens)",
                             text(s.get("sid")).chars().take(8).collect::<String>(),
-                            cat(s.get("coldRequests")),
-                            plural(n(s.get("requests")), "request"),
-                            tokens_text(s.get("uncachedTokens")),
+                            fmt::locale(n(s.get("coldRequests")), 0, 0),
+                            count(n(s.get("requests")), "request"),
+                            tokens_total(s.get("uncachedTokens")),
                         )
                     })
                     .collect();
@@ -2647,7 +2658,7 @@ impl<'a> Ctx<'a> {
                         "Last {hours} h: {} of input read from cache, {} uncached tokens per request{before}, over {}.",
                         hit_pct(r),
                         tokens_text(get(r, "uncachedPerRequest")),
-                        plural(n(get(r, "requests")), "request"),
+                        count(n(get(r, "requests")), "request"),
                     ),
                     vec![Act::Go { text: "Prompt cache".into(), view: View::Usage, anchor: Some("cache") }],
                 )

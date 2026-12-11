@@ -295,6 +295,8 @@ fn usage_shows_prompt_cache_and_flags_a_regressed_pair() {
     let attention = fragments["attention"].as_str().unwrap();
     assert!(attention.contains("Prompt cache regressed: claude-opus-5-5 from claude-cli"));
     assert!(attention.contains("Last 6 h: 87.5% of input read from cache"));
+    assert!(attention.contains("over 4,503 requests."), "a grouped count: {attention}");
+    assert!(attention.contains("f70ad3f8 (28 cold of 700 requests, 42.1M uncached tokens)"), "the largest session");
     assert!(attention.contains("href=\"/usage#"), "the item links to the card");
     // A report from before the cache section shows neither.
     let mut old = value;
