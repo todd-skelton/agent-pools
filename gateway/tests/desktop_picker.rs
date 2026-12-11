@@ -142,3 +142,37 @@ async fn adds_rows_relays_everything_else_and_reports_the_selection_answer() {
     assert!(state["error"].as_str().unwrap().contains("Unknown model"));
     assert!(!events.iter().any(|e| e.to_string().contains("session=fixture")), "a cookie reached an event");
 }
+
+#[tokio::test]
+async fn replaced_rows_reach_the_next_bootstrap_and_empty_rows_are_refused() {
+    let (upstream_port, _seen) = upstream().await;
+    let (tls, cert) = pair();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let row = |model: &str| Row {
+        model: model.into(),
+        name: model.to_uppercase(),
+        description: "pooled".into(),
+        efforts: vec!["high".into()],
+        default_effort: "high".into(),
+    };
+    let mut config = Config::new(tls, vec![row("gpt-x")], port);
+    config.upstream_origin = format!("http://127.0.0.1:{upstream_port}");
+    let (app, handle) = desktop_picker::app(config).unwrap();
+    tokio::spawn(desktop_picker::serve(listener, app));
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+        .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
+        .build()
+        .unwrap();
+    let added = || async {
+        let text = client.get("https://claude.ai/api/bootstrap").send().await.unwrap().text().await.unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        doc["model_selector_config"][0]["models"][1]["model"].as_str().unwrap().to_string()
+    };
+    assert_eq!(added().await, "gpt-x");
+    assert!(handle.replace_rows(vec![]).is_err());
+    assert_eq!(added().await, "gpt-x");
+    handle.replace_rows(vec![row("gpt-y")]).unwrap();
+    assert_eq!(added().await, "gpt-y");
+}

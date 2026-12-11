@@ -124,6 +124,8 @@ struct Shared {
     cfg: Config,
     /// Starts as `cfg.tls`; the splitter's renewal loop replaces it.
     tls: RwLock<TlsAcceptor>,
+    /// Starts as `cfg.rows`; the splitter's catalog refresh replaces it.
+    rows: RwLock<Arc<Vec<Row>>>,
     http: reqwest::Client,
     upstream: String,
     connections: Arc<Semaphore>,
@@ -184,7 +186,8 @@ fn build(cfg: Config) -> Result<(Arc<Shared>, Router), String> {
     }
     let http = http.build().map_err(|_| "Could not initialize verified upstream TLS")?;
     let tls = RwLock::new(cfg.tls.clone());
-    let shared = Arc::new(Shared { cfg, tls, http, upstream, connections: Arc::new(Semaphore::new(128)) });
+    let rows = RwLock::new(Arc::new(cfg.rows.clone()));
+    let shared = Arc::new(Shared { cfg, tls, rows, http, upstream, connections: Arc::new(Semaphore::new(128)) });
     let router = App::new(corten::Routes::new())
         .policy(corten::security::Policy::new().host(HOST))
         .deadline(None)
@@ -193,12 +196,26 @@ fn build(cfg: Config) -> Result<(Arc<Shared>, Router), String> {
     Ok((shared, router))
 }
 
-/// Replaces the claude.ai leaf for new tunnels; open tunnels keep theirs.
+/// Replaces the claude.ai leaf for new tunnels (open tunnels keep theirs) and the pool rows.
 #[derive(Clone)]
 pub struct Handle(Arc<Shared>);
 impl Handle {
     pub fn replace_tls(&self, tls: TlsAcceptor) {
         *self.0.tls.write().unwrap_or_else(|e| e.into_inner()) = tls;
+    }
+    /// Rows for responses that start after this. No rows is refused, as at startup.
+    pub fn replace_rows(&self, rows: Vec<Row>) -> Result<(), &'static str> {
+        if rows.is_empty() {
+            return Err("No pool rows to add; the catalog has no admitted OpenAI selections");
+        }
+        *self.0.rows.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rows);
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn rows(&self) -> Arc<Vec<Row>> {
+        self.rows.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -245,7 +262,7 @@ impl Middleware for Proxy {
         }
         if req.method() == Method::GET && req.uri().path() == "/health" {
             let mut res = Response::new(Body::from(
-                json!({"schema":"desktop-picker/v1","service":"agent-pools-desktop-picker","rows":shared.cfg.rows.len(),"surfaces":shared.cfg.surfaces}).to_string(),
+                json!({"schema":"desktop-picker/v1","service":"agent-pools-desktop-picker","rows":shared.rows().len(),"surfaces":shared.cfg.surfaces}).to_string(),
             ));
             res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             return res;
@@ -446,7 +463,7 @@ impl Middleware for Decrypted {
                 let quoted = format!("\"{id}\"");
                 bytes.windows(quoted.len()).any(|w| w == quoted.as_bytes())
             };
-            selection = Some(s.cfg.rows.iter().any(|r| ours(&r.model)) || bytes.windows(6).any(|w| w == b"pool--"));
+            selection = Some(s.rows().iter().any(|r| ours(&r.model)) || bytes.windows(6).any(|w| w == b"pool--"));
             Some(reqwest::Body::from(bytes))
         } else if has_body(&parts.headers) {
             Some(reqwest::Body::wrap_stream(body.into_data_stream()))
@@ -499,7 +516,7 @@ impl Middleware for Decrypted {
             emit(s, json!({"route":"desktop-picker-config","path":shape(&path),"error":"UNPARSED"}));
             return Relay::new(status, headers, Body::from(buffered)).into_response();
         };
-        let report = inject(&mut doc, &s.cfg.rows, &s.cfg.surfaces);
+        let report = inject(&mut doc, &s.rows(), &s.cfg.surfaces);
         emit(s, json!({"route":"desktop-picker-config","path":shape(&path),"surfaces":report}));
         if report.iter().all(|r| r["added"] == 0) {
             return Relay::new(status, headers, Body::from(buffered)).into_response();

@@ -365,6 +365,30 @@ async fn compressed_picker_selection_resolves_for_messages_and_token_counting() 
 }
 
 #[tokio::test]
+async fn replaced_catalog_resolves_new_selections_and_an_invalid_one_is_refused() {
+    let catalog = |id: &str| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
+        id:{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]}
+    }}));
+    let f = fixture(|c| c.model_catalog = Some(catalog("gpt-old"))).await;
+    let send = |model: &str| f.client.post("https://api.anthropic.com/v1/messages")
+        .body(json!({"model":format!("pool--{model}--high"),"messages":[]}).to_string()).send();
+    assert_eq!(send("gpt-new").await.unwrap().status(), 422);
+    assert!(f.handle.replace_catalog(pools_gateway::model_catalog::Catalog::empty()).is_err());
+    let response = send("gpt-old").await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    f.handle.replace_catalog(catalog("gpt-new")).unwrap();
+    assert_eq!(send("gpt-old").await.unwrap().status(), 422);
+    let response = send("gpt-new").await.unwrap();
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    let seen = f.pool.lock().unwrap().last().unwrap().clone();
+    let forwarded: Value = serde_json::from_slice(&seen.body).unwrap();
+    assert_eq!(forwarded["model"], "gpt-new");
+    assert_eq!(f.pool.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn remote_control_bridge_lifecycle_preserves_control_auth_without_logging_handles() {
     let f = fixture(|_| {}).await;
     let body = r#"{"directory":"private-directory","max_sessions":4}"#;

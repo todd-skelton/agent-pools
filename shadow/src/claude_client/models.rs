@@ -127,7 +127,8 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         if args.len() != 3 {
             return Err(invalid("Disable does not accept a catalog argument"));
         }
-        return install(profile, &config, None);
+        println!("{}", install(profile, &config, None)?);
+        return Ok(());
     }
     let catalog = match args.get(3) {
         Some(path) => parse(Path::new(path))?,
@@ -141,10 +142,49 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         );
         return Ok(());
     }
-    install(profile, &config, Some(catalog))
+    println!("{}", install(profile, &config, Some(catalog))?);
+    Ok(())
 }
 
-fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::Result<()> {
+/// What one catalog refresh did.
+pub enum Refresh {
+    /// `claude-models configure` was never run for this profile, or it was disabled.
+    Unmanaged,
+    Unchanged,
+    Changed { catalog: Catalog, summary: Value },
+}
+
+/// The splitter's periodic refresh: when the pool's current models change (a promoted version
+/// replaces its predecessor, an effort is admitted or withdrawn), re-provision a profile that
+/// `claude-models configure` already manages, with the same checks as a manual run. Nothing is
+/// opted in here, and an unchanged catalog writes nothing.
+pub async fn refresh(profile: &Path) -> std::io::Result<Refresh> {
+    if !profile.join(STATE).exists() {
+        return Ok(Refresh::Unmanaged);
+    }
+    apply(profile, fetch(profile).await?)
+}
+
+fn apply(profile: &Path, catalog: Catalog) -> std::io::Result<Refresh> {
+    let state = crate::live::read_json(&profile.join(STATE))?;
+    let config = state["configDirectory"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| invalid("Managed model settings name no Claude config directory"))?;
+    catalog.validate().map_err(invalid)?;
+    let current = crate::live::read_json(&profile.join("model-catalog.json"))
+        .ok()
+        .and_then(|v| serde_json::from_value::<Catalog>(v).ok());
+    // The registry's timestamp changes every hour; only the models matter.
+    if current.is_some_and(|c| c.models == catalog.models) {
+        return Ok(Refresh::Unchanged);
+    }
+    let summary = install(profile, &config, Some(catalog.clone()))?;
+    Ok(Refresh::Changed { catalog, summary })
+}
+
+fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::Result<Value> {
     let settings_path = config.join("settings.json");
     let original = std::fs::read(&settings_path)?;
     let mut settings: Value =
@@ -297,11 +337,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
             });
         }
     }
-    println!(
-        "{}",
-        json!({"models":catalog.as_ref().map_or(0, |c| c.picker()["options"].as_array().map_or(0, Vec::len)),"agents":desired.len(),"permissionsChanged":false,"loginChanged":false,"trustChanged":false,"restartRequired":true})
-    );
-    Ok(())
+    Ok(json!({"models":catalog.as_ref().map_or(0, |c| c.picker()["options"].as_array().map_or(0, Vec::len)),"agents":desired.len(),"permissionsChanged":false,"loginChanged":false,"trustChanged":false,"restartRequired":true}))
 }
 
 #[cfg(test)]
@@ -330,6 +366,59 @@ mod tests {
         assert!(!owned_file("pool-../escape.md"));
         assert!(!owned_file("unowned.md"));
     }
+    #[test]
+    fn refresh_reprovisions_only_when_current_models_change() {
+        let root = std::env::temp_dir().join(format!(
+            "claude-model-refresh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let profile = root.join("client");
+        let config = root.join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        std::fs::write(config.join("settings.json"), r#"{"model":"original"}"#).unwrap();
+        let catalog = |id: &str, at: &str| {
+            Catalog::from_registry(&json!({"generatedAt":at,"models":{
+                id:{"role":"current","provider":"codex","efforts":["medium","high"],"admittedEfforts":["high"]}}}))
+        };
+        install(&profile, &config, Some(catalog("gpt-6.2-test", "2026-12-11T18:15:00.000Z"))).unwrap();
+        let backups = || std::fs::read_dir(profile.join("backups")).unwrap().count();
+        let before = backups();
+        // A new registry timestamp with the same models writes nothing.
+        assert!(matches!(
+            apply(&profile, catalog("gpt-6.2-test", "2026-12-11T19:15:00.000Z")).unwrap(),
+            Refresh::Unchanged
+        ));
+        assert_eq!(backups(), before);
+        // A promoted version replaces its predecessor's agents and picker entries.
+        let Refresh::Changed { catalog: applied, .. } =
+            apply(&profile, catalog("gpt-6.3-test", "2026-12-11T20:15:00.000Z")).unwrap()
+        else {
+            panic!("expected a change");
+        };
+        assert_eq!(applied.models[0].id, "gpt-6.3-test");
+        assert!(!config.join("agents/pool-gpt-6.2-test-high.md").exists());
+        assert!(config.join("agents/pool-gpt-6.3-test-high.md").exists());
+        let settings = crate::live::read_json(&config.join("settings.json")).unwrap();
+        assert_eq!(settings["model"], "original");
+        assert_eq!(settings["modelPicker"]["options"][0]["model"], "pool--gpt-6.3-test--high");
+        // A user edit to a generated agent still stops provisioning, as a manual run does.
+        std::fs::write(config.join("agents/pool-gpt-6.3-test-high.md"), "user edit").unwrap();
+        assert!(apply(&profile, catalog("gpt-6.4-test", "2026-12-11T21:15:00.000Z")).is_err());
+        assert!(!config.join("agents/pool-gpt-6.4-test-high.md").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_leaves_an_unmanaged_profile_alone() {
+        let profile = std::env::temp_dir().join(format!(
+            "claude-model-unmanaged-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        assert!(matches!(refresh(&profile).await.unwrap(), Refresh::Unmanaged));
+        assert!(!profile.exists());
+    }
+
     #[test]
     fn settings_install_is_idempotent_preserves_auth_and_detects_user_edits() {
         let root = std::env::temp_dir().join(format!(
