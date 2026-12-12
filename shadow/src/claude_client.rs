@@ -31,7 +31,19 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     if c.get("catalogOrigin").is_some_and(|o| !o.is_string()) {
         return Err(std::io::Error::other("Invalid splitter.json catalogOrigin"));
     }
+    if c.get("codexCatalog").is_some_and(|o| o.as_str().is_none_or(|p| !Path::new(p).is_absolute())) {
+        return Err(std::io::Error::other("Invalid splitter.json codexCatalog; it must be an absolute path"));
+    }
     Ok(c)
+}
+
+/// What the periodic catalog refresh keeps current: the Claude profile, when
+/// `claude-models configure` manages it, and the Codex model catalog `codexCatalog` names.
+/// `None` when there is nothing to do, so the pool is not asked.
+fn refresh_targets(profile: &Path) -> std::io::Result<Option<(bool, Option<PathBuf>)>> {
+    let codex = config(profile)?["codexCatalog"].as_str().map(PathBuf::from);
+    let managed = models::managed(profile);
+    Ok((managed || codex.is_some()).then_some((managed, codex)))
 }
 
 fn proxy_key(profile: &Path, create: bool) -> std::io::Result<String> {
@@ -276,16 +288,35 @@ const CATALOG_FIRST: Duration = Duration::from_secs(60);
 const CATALOG_MINUTE: u32 = 25;
 
 async fn refresh_catalog(profile: &Path, handle: &claude_split::Handle, picker: Option<&pools_gateway::desktop_picker::Handle>) {
-    match models::refresh(profile).await {
-        Ok(models::Refresh::Unmanaged | models::Refresh::Unchanged) => {}
-        Ok(models::Refresh::Changed { catalog, summary }) => {
-            let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
-            let live = handle.replace_catalog(catalog.clone()).err();
-            let rows = picker.and_then(|p| p.replace_rows(pools_gateway::desktop_picker::Row::openai(&catalog)).err());
-            log(profile, json!({"route":"model-catalog-refresh","changed":true,"models":ids,"provisioned":summary,"liveError":live,"pickerError":rows}));
+    // Every failure leaves its target as it was (provisioning rolls back); the next hour retries.
+    let fail = |route: &str, error: std::io::Error| log(profile, json!({"route":route,"error":error.to_string()}));
+    let (managed, codex) = match refresh_targets(profile) {
+        Ok(Some(targets)) => targets,
+        Ok(None) => return,
+        Err(error) => return fail("model-catalog-refresh", error),
+    };
+    let catalog = match models::fetch(profile).await.and_then(|c| c.validate().map(|()| c).map_err(std::io::Error::other)) {
+        Ok(catalog) => catalog,
+        Err(error) => return fail("model-catalog-refresh", error),
+    };
+    if managed {
+        match models::apply(profile, catalog.clone()) {
+            Ok(models::Refresh::Unchanged) => {}
+            Ok(models::Refresh::Changed { catalog, summary }) => {
+                let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+                let live = handle.replace_catalog(catalog.clone()).err();
+                let rows = picker.and_then(|p| p.replace_rows(pools_gateway::desktop_picker::Row::openai(&catalog)).err());
+                log(profile, json!({"route":"model-catalog-refresh","changed":true,"models":ids,"provisioned":summary,"liveError":live,"pickerError":rows}));
+            }
+            Err(error) => fail("model-catalog-refresh", error),
         }
-        // Nothing was changed (provisioning rolls back); the next hour tries again.
-        Err(error) => log(profile, json!({"route":"model-catalog-refresh","error":error.to_string()})),
+    }
+    if let Some(path) = codex {
+        match crate::codex_catalog::sync_file(&path, &catalog) {
+            Ok(changes) if changes.is_empty() => {}
+            Ok(changes) => log(profile, json!({"route":"codex-catalog-refresh","changed":true,"changes":changes})),
+            Err(error) => fail("codex-catalog-refresh", error),
+        }
     }
 }
 
@@ -338,4 +369,30 @@ async fn check(profile: &Path, port: u16, key: &str) -> std::io::Result<()> {
         .len();
     println!("PASS: native authenticated proxy, verified TLS, pool model discovery ({count} models). No inference or control-login credentials used.");
     Ok(())
+}
+
+#[cfg(test)]
+mod refresh_target_tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_is_asked_only_for_a_managed_profile_or_a_named_codex_catalog() {
+        let profile = std::env::temp_dir().join(format!("claude-refresh-targets-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let write = |extra: Value| {
+            let mut c = json!({"schema":"claude-splitter/v1","poolOrigin":"https://pool.example.ts.net:8317","port":8319});
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(profile.join("splitter.json"), c.to_string()).unwrap();
+        };
+        write(json!({}));
+        assert_eq!(refresh_targets(&profile).unwrap(), None);
+        let codex = std::env::temp_dir().join("models.json");
+        write(json!({"codexCatalog": codex}));
+        assert_eq!(refresh_targets(&profile).unwrap(), Some((false, Some(codex))));
+        write(json!({"codexCatalog":"relative/models.json"}));
+        assert!(refresh_targets(&profile).is_err());
+        write(json!({"codexCatalog":42}));
+        assert!(refresh_targets(&profile).is_err());
+        std::fs::remove_dir_all(profile).unwrap();
+    }
 }

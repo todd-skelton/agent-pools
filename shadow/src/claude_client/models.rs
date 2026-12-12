@@ -17,15 +17,43 @@ fn invalid(message: &str) -> std::io::Error {
     std::io::Error::other(message)
 }
 
+/// The version-free name an agent is known by: `gpt-6.3-astra` is `astra`, `claude-opus-5-5` is
+/// `opus`. A version bump rewrites the same agent file, so prompts and skills that name
+/// `pool-astra-high` keep working. An id without a version, or two current models that would
+/// share a name, keep the full id.
+fn agent_names(catalog: &Catalog) -> BTreeMap<&str, String> {
+    let short = |id: &str| {
+        let (name, version) = crate::codex_catalog::family(id);
+        if version.is_empty() {
+            return id.to_string();
+        }
+        let name = name.strip_prefix("gpt-").or_else(|| name.strip_prefix("claude-")).unwrap_or(&name).to_string();
+        if name.is_empty() { id.to_string() } else { name }
+    };
+    let mut seen = BTreeMap::<String, usize>::new();
+    for model in &catalog.models {
+        *seen.entry(short(&model.id)).or_default() += 1;
+    }
+    catalog
+        .models
+        .iter()
+        .map(|m| {
+            let name = short(&m.id);
+            (m.id.as_str(), if seen[&name] == 1 { name } else { m.id.clone() })
+        })
+        .collect()
+}
+
 fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
+    let names = agent_names(catalog);
     for model in &catalog.models {
         for effort in model
             .admitted_efforts
             .iter()
             .filter(|e| LEVELS.contains(&e.as_str()))
         {
-            let name = format!("pool-{}-{effort}", model.id);
+            let name = format!("pool-{}-{effort}", names[model.id.as_str()]);
             let text = format!(
                 "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named.\nmodel: {}\neffort: {effort}\n---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
                 model.provider, model.id, model.id, model.provider, model.id
@@ -54,7 +82,7 @@ fn catalog_origin(config: &Value) -> &str {
     config["catalogOrigin"].as_str().unwrap_or_else(|| config["poolOrigin"].as_str().unwrap_or_default())
 }
 
-async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
+pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
     let config = super::config(profile)?;
     let origin = catalog_origin(&config);
     let url = reqwest::Url::parse(origin).map_err(|_| invalid("Invalid pool origin"))?;
@@ -104,7 +132,7 @@ async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
     serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid pool model catalog"))
 }
 
-fn parse(path: &Path) -> std::io::Result<Catalog> {
+pub(crate) fn parse(path: &Path) -> std::io::Result<Catalog> {
     if std::fs::metadata(path)?.len() > 1024 * 1024 {
         return Err(invalid("Catalog exceeds size limit"));
     }
@@ -152,26 +180,22 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// What one catalog refresh did.
+/// What one catalog refresh did to the Claude profile.
 pub enum Refresh {
-    /// `claude-models configure` was never run for this profile, or it was disabled.
-    Unmanaged,
     Unchanged,
     Changed { catalog: Catalog, summary: Value },
 }
 
-/// The splitter's periodic refresh: when the pool's current models change (a promoted version
-/// replaces its predecessor, an effort is admitted or withdrawn), re-provision a profile that
-/// `claude-models configure` already manages, with the same checks as a manual run. Nothing is
-/// opted in here, and an unchanged catalog writes nothing.
-pub async fn refresh(profile: &Path) -> std::io::Result<Refresh> {
-    if !profile.join(STATE).exists() {
-        return Ok(Refresh::Unmanaged);
-    }
-    apply(profile, fetch(profile).await?)
+/// Whether `claude-models configure` manages this profile (and was not disabled since). The
+/// splitter's periodic refresh re-provisions only such a profile; nothing is opted in by it.
+pub fn managed(profile: &Path) -> bool {
+    profile.join(STATE).exists()
 }
 
-fn apply(profile: &Path, catalog: Catalog) -> std::io::Result<Refresh> {
+/// The splitter's periodic refresh: when the pool's current models change (a promoted version
+/// replaces its predecessor, an effort is admitted or withdrawn), re-provision a managed profile
+/// with the same checks as a manual run. An unchanged catalog writes nothing.
+pub(super) fn apply(profile: &Path, catalog: Catalog) -> std::io::Result<Refresh> {
     let state = crate::live::read_json(&profile.join(STATE))?;
     let config = state["configDirectory"]
         .as_str()
@@ -243,8 +267,14 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         }
     }
     let desired = catalog.as_ref().map(agents).unwrap_or_default();
-    for name in desired.keys() {
-        if directory.join(name).exists() && !old_files.contains_key(name) {
+    // An existing file byte-identical to the generated one holds nothing to lose: it is taken
+    // over (a copy made by hand, or by a run whose state was lost). Anything else is the user's.
+    for (name, text) in &desired {
+        let path = directory.join(name);
+        if path.exists()
+            && !old_files.contains_key(name)
+            && std::fs::read(&path).ok().as_deref() != Some(text.as_bytes())
+        {
             return Err(invalid(
                 "Agent filename collision; existing agent left untouched",
             ));
@@ -411,25 +441,41 @@ mod tests {
             panic!("expected a change");
         };
         assert_eq!(applied.models[0].id, "gpt-6.3-test");
-        assert!(!config.join("agents/pool-gpt-6.2-test-high.md").exists());
-        assert!(config.join("agents/pool-gpt-6.3-test-high.md").exists());
+        // The agent keeps its version-free name; only the model it pins changes.
+        let agent = config.join("agents/pool-test-high.md");
+        assert!(std::fs::read_to_string(&agent).unwrap().contains("model: gpt-6.3-test\n"));
+        assert_eq!(std::fs::read_dir(config.join("agents")).unwrap().count(), 1);
         let settings = crate::live::read_json(&config.join("settings.json")).unwrap();
         assert_eq!(settings["model"], "original");
         assert_eq!(settings["modelPicker"]["options"][0]["model"], "pool--gpt-6.3-test--high");
         // A user edit to a generated agent still stops provisioning, as a manual run does.
-        std::fs::write(config.join("agents/pool-gpt-6.3-test-high.md"), "user edit").unwrap();
+        std::fs::write(&agent, "user edit").unwrap();
         assert!(apply(&profile, catalog("gpt-6.4-test", "2026-12-11T21:15:00.000Z")).is_err());
-        assert!(!config.join("agents/pool-gpt-6.4-test-high.md").exists());
+        assert_eq!(std::fs::read_to_string(&agent).unwrap(), "user edit");
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
-    async fn refresh_leaves_an_unmanaged_profile_alone() {
+    #[test]
+    fn agents_are_named_by_family_without_a_version() {
+        let c = Catalog::from_registry(&json!({"models":{
+            "gpt-6.3-astra":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-opus-5-5":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "codex-auto-review":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]},
+            "gpt-7-luna":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]},
+            "claude-7-luna":{"role":"current","provider":"claude","efforts":["low"],"admittedEfforts":["low"]}}}));
+        let files = agents(&c);
+        let names: Vec<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(names, ["pool-astra-high.md", "pool-claude-7-luna-low.md", "pool-codex-auto-review-high.md", "pool-gpt-7-luna-low.md", "pool-opus-high.md"]);
+        assert!(files["pool-astra-high.md"].contains("model: gpt-6.3-astra\n"));
+    }
+
+    #[test]
+    fn a_profile_is_managed_only_after_configure() {
         let profile = std::env::temp_dir().join(format!(
             "claude-model-unmanaged-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        assert!(matches!(refresh(&profile).await.unwrap(), Refresh::Unmanaged));
+        assert!(!managed(&profile));
         assert!(!profile.exists());
     }
 
@@ -464,6 +510,7 @@ mod tests {
         );
         let agent = config.join("agents/pool-gpt-test-high.md");
         let generated = std::fs::read(&agent).unwrap();
+        let generated_copy = generated.clone();
         std::fs::write(&agent, "user edit").unwrap();
         assert!(install(&profile, &config, Some(c.clone())).is_err());
         assert_eq!(std::fs::read_to_string(&agent).unwrap(), "user edit");
@@ -487,6 +534,8 @@ mod tests {
         );
         assert_eq!(std::fs::read(config.join("settings.json")).unwrap(), before);
         std::fs::remove_file(&agent).unwrap();
+        // A byte-identical copy of the generated agent is taken over, not a collision.
+        std::fs::write(&agent, &generated_copy).unwrap();
         install(&profile, &config, Some(c.clone())).unwrap();
         let state = std::fs::read(profile.join(STATE)).unwrap();
         let mut invalid_state: Value = serde_json::from_slice(&state).unwrap();

@@ -222,6 +222,33 @@ pub struct Headers {
 }
 
 impl Headers {
+    /// On a machine host, the catalog for a key the pool's proxy itself accepts (a workstation's
+    /// relay or splitter key, which already reaches inference there): the proxy is asked with
+    /// `GET /v1/models`. Anything else, a locked-out address included, goes on to the registered
+    /// machine check, which answers and counts the failure.
+    async fn proxy_key_catalog(&self, req: Request) -> Result<Response, Request> {
+        let (parts, body) = req.into_parts();
+        let gw = &self.gw;
+        let key = match presented_key(&parts.headers) {
+            Some((key, _)) if parts.method == Method::GET && parts.uri.path() == "/v1/agent-pools/models" && gw.find_client(Some(&key)).is_none() => key,
+            _ => return Err(Request::from_parts(parts, body)),
+        };
+        let mut own = parts.clone();
+        let ip = ip_of(<ClientIp as corten::axum::extract::OptionalFromRequestParts<Gw>>::from_request_parts(&mut own, gw).await.unwrap_or(None));
+        if gw.locked(&ip) {
+            return Err(Request::from_parts(parts, body));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_str(&gw.0.pool.host).expect("checked host"));
+        let Ok(auth) = HeaderValue::from_str(&format!("Bearer {key}")) else { return Err(Request::from_parts(parts, body)) };
+        headers.insert(header::AUTHORIZATION, auth);
+        let probe = gw.0.http.get(format!("{}/v1/models", gw.0.pool.origin)).headers(headers).timeout(std::time::Duration::from_secs(15)).send().await;
+        match probe {
+            Ok(r) if r.status() == StatusCode::OK => Ok(catalog_answer(gw).into_response()),
+            _ => Err(Request::from_parts(parts, body)),
+        }
+    }
+
     fn machine_request(&self, host: &str, path: &str) -> bool {
         let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
         (path == "/v1" || path.starts_with("/v1/")) && self.machine_hosts.iter().any(|h| h.eq_ignore_ascii_case(name))
@@ -232,7 +259,10 @@ impl corten::Middleware for Headers {
     async fn call(&self, req: Request, next: impl corten::Next) -> Response {
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
         let mut res = if self.machine_request(host, req.uri().path()) {
-            next.run(req).await
+            match self.proxy_key_catalog(req).await {
+                Ok(res) => res,
+                Err(req) => next.run(req).await,
+            }
         } else if !host.eq_ignore_ascii_case(&self.hostname) {
             error(StatusCode::NOT_FOUND, "Not found", "not_found_error").into_response()
         } else if shared_file(&req) {
@@ -390,6 +420,10 @@ pub mod v1 {
 }
 
 async fn catalog(State(gw): State<Gw>, _: corten::Caller<Machine>) -> Out {
+    catalog_answer(&gw)
+}
+
+fn catalog_answer(gw: &Gw) -> Out {
     let catalog = (gw.0.config.model_catalog)();
     if catalog.validate().is_err() { return error(StatusCode::SERVICE_UNAVAILABLE, "Model capabilities unavailable", "api_error"); }
     Out::Own(Response::builder().header(header::CONTENT_TYPE, "application/json").header(header::CACHE_CONTROL, "no-store")

@@ -16,6 +16,7 @@
 
 mod app;
 pub mod claude_client;
+pub mod codex_catalog;
 mod dash;
 mod design;
 mod live;
@@ -60,6 +61,7 @@ pub fn run() -> std::io::Result<()> {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::models::command(&args));
         }
+        Some("codex-models") => return codex_catalog::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-projects") => return claude_client::projects::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-rc-worker") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
