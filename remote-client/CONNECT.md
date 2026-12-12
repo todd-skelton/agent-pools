@@ -1,0 +1,197 @@
+# Connect a machine to Agent Pools over Tailscale
+
+This guide is written so that an agent (Codex or Claude Code) on the new machine can follow it
+end to end. Point the agent at this file and give it two values from the owner:
+the **pool host name** on the tailnet (`<host>.<tailnet>.ts.net`) and a **machine name**
+(for example `work-laptop`). Windows is covered fully. macOS and Linux are covered for Codex;
+Claude Code routing is Windows only.
+
+What it sets up:
+
+| Client | Inference goes to | Your own sign-in |
+|---|---|---|
+| Codex (CLI and desktop app) | the pool, as provider `agent_pools` | not sent to the pool; sign in to any ChatGPT account you like |
+| Claude Code (Windows) | the pool, through a local splitter | a first-party Claude.ai login of your choice is still required |
+
+You do not need to sign in to any of the pool's accounts. The pool decides which of its accounts
+serves each request. A different ChatGPT or Claude account on this machine keeps its chats,
+history and Remote Control sessions separate from every other machine.
+
+## How it is secured
+
+1. The pool is reached only over the owner's tailnet: `https://<host>.<tailnet>.ts.net:8330`,
+   served by `tailscale serve` (valid TLS, tailnet only). Port 8330 is the pool's gateway, which on
+   the tailnet name serves only the `/v1` API.
+2. Every machine has its **own key**. It is generated on the machine, stored in the operating
+   system's secret store (Windows DPAPI, macOS Keychain, Linux Secret Service), and never shown
+   to anyone. Only its SHA-256 leaves the machine; the owner registers that hash on the pool host.
+   Removing the hash revokes that machine alone.
+3. Codex reads the key through a small helper (`~/.agent-pools/bin/print-machine-key*`) that it
+   runs when it needs a token. The key is never in `config.toml`, environment variables, command
+   lines or logs.
+4. Thirty wrong keys from one address in 15 minutes lock that address out for the rest of the
+   window (HTTP 429).
+
+DPAPI and the Keychain protect the key at rest and from other users. Any process running as you
+can still ask for it, including an agent; rule 1 below is what keeps it out of transcripts.
+
+## Rules for the agent
+
+1. Never print, read, copy, echo or paste the machine key, and never run `print-machine-key`
+   yourself. The scripts only ever print the hash; that is all you need.
+2. Never ask the user to paste a key into chat. Nothing in this guide needs one.
+3. Registering the hash on the pool host is the owner's step. Give the owner the exact command the
+   script prints and wait. Do not ssh to the pool host unless the owner tells you to.
+4. Use only the tailnet host name the owner gave you. Do not use a public hostname, an IP address
+   or plain `http`.
+5. Do not commit anything from `~/.agent-pools`, `~/.codex` or `~/.claude` to any repository.
+6. Stop and report if a step's output differs from what this guide says to expect.
+
+## 0. Prerequisites
+
+1. Tailscale installed and signed in to the owner's tailnet (`tailscale status` shows the machine
+   as connected and lists `<host>`).
+2. Git, and a clone of this repository:
+   `git clone https://github.com/todd-skelton/agent-pools` (run every command below from its root).
+3. Windows: PowerShell 7.2 or later (`pwsh`). macOS/Linux: `bash`, `curl`, `openssl` and `python3`,
+   and on Linux either `secret-tool` with a running Secret Service, or accept the file store (step 1).
+4. Codex installed (`codex --version`). Claude Code too if it should use the pool (Windows).
+
+Confirm the gateway is reachable. A 401 is the expected answer here, because no key was sent:
+
+```powershell
+# Windows
+(Invoke-WebRequest https://<host>.<tailnet>.ts.net:8330/v1/models -SkipHttpErrorCheck -NoProxy).StatusCode   # expect 401
+```
+
+```bash
+# macOS / Linux
+curl -s -o /dev/null -w '%{http_code}\n' https://<host>.<tailnet>.ts.net:8330/v1/models   # expect 401
+```
+
+A connection error instead means Tailscale is down, the machine is not on the tailnet, or the host
+name is wrong. Fix that before going on.
+
+## 1. Create this machine's key
+
+```powershell
+# Windows
+pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Init -Name <machine-name> -Url https://<host>.<tailnet>.ts.net:8330
+```
+
+```bash
+# macOS (Keychain) or Linux (Secret Service)
+./remote-client/connect-machine.sh init --name <machine-name> --url https://<host>.<tailnet>.ts.net:8330
+# Linux without a Secret Service (servers, WSL): the key goes in a 0600 file instead
+./remote-client/connect-machine.sh init --name <machine-name> --url https://<host>.<tailnet>.ts.net:8330 --store file
+```
+
+It prints the machine name, the key's SHA-256 and the registration command. Running it again
+keeps the same key (`-Rotate` / `--rotate` makes a new one; the old hash then has to be replaced on
+the pool host). Non-secret details are kept in `~/.agent-pools/machine.json`.
+
+## 2. Owner registers the hash
+
+Hand the printed command to the owner. They run it from their own clone of this repository, on a
+machine that can ssh to the pool host (which needs `jq`):
+
+```bash
+# bash, zsh
+ssh <pool-host> 'bash -s' -- add <machine-name> <sha256> < ops/remote-client.sh
+```
+
+```powershell
+# PowerShell has no `<` redirection and adds a trailing CR, so strip it on the host
+Get-Content -Raw ops/remote-client.sh | ssh <pool-host> "tr -d '\r' | bash -s -- add <machine-name> <sha256>"
+```
+
+Only the hash travels. The gateway re-reads the registry on change; nothing restarts. Then, on
+the new machine:
+
+```powershell
+pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Check     # Windows
+```
+
+```bash
+./remote-client/connect-machine.sh check                                      # macOS / Linux
+```
+
+Expect `registered` (HTTP 200). `not registered` (401) means the owner has not run the command yet
+or used a different hash; do not retry in a loop (see the lockout above).
+
+## 3. Codex
+
+```powershell
+pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Codex
+pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Smoke     # expect: gateway-ok
+```
+
+```bash
+./remote-client/connect-machine.sh codex
+./remote-client/connect-machine.sh smoke                                       # expect: gateway-ok
+```
+
+`Smoke` runs `Check` first and stops if the key is not registered: Codex retries a rejected key
+several times, which would quickly reach the gateway's lockout.
+
+`Codex` backs up `config.toml` to `~/.agent-pools/backups/`, appends one marked block defining the
+`agent_pools` provider (its token comes from the helper), and sets the top-level
+`model_provider = "agent_pools"` (`-KeepDefaultProvider` / `--keep-default-provider` leaves the
+default alone so the provider can be picked per profile or with `-c model_provider=agent_pools`).
+Restart the Codex desktop app afterwards; new chats then use the pool.
+
+Notes:
+
+1. Codex's own sign-in stays as it is and is not sent to the pool. Sign in with whichever ChatGPT
+   account should own this machine's chats and app features.
+2. Tasks started from the ChatGPT mobile app run under the built-in `openai` provider. With
+   another default provider, the desktop thread list on this machine does not show them.
+   `-KeepDefaultProvider` avoids that, at the cost of choosing the pool per chat.
+3. Codex's model picker uses its bundled catalog. Pool models outside it (for example Claude models
+   through the Responses API) can still be selected by exact id with `-m`.
+
+## 4. Claude Code (Windows)
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\remote-client\Bootstrap-SignedInCode.ps1
+claude auth login --claudeai    # the user signs in; skip if Claude Code is already signed in
+claude -p "Reply with exactly: gateway-ok"
+```
+
+The bootstrap takes the pool URL and key from step 1 (`~/.agent-pools/machine.json` and
+`machine-key.dpapi`), checks the key with the pool, downloads the released `pools-rs.exe` and
+refuses it unless its published SHA-256 matches, installs the at-logon splitter task
+(`Agent Pools - Claude split`), points Claude Code's settings at the local splitter, and adds the
+pool's models to the picker. No admin rights are needed. Only Messages, token counting and model
+discovery go to the pool; sign-in, sessions, policy and Remote Control stay with the first-party
+Claude.ai login. Signing in, switching Claude Desktop to `Sign in with Claude.ai` and Remote
+Control consent are the user's steps. Details: the `Signed-in Claude Code` section of the
+[README](../README.md#signed-in-claude-code).
+
+macOS and Linux: not supported yet (the splitter uses DPAPI and Task Scheduler).
+
+## 5. Report
+
+The agent's final report contains: machine name, the first 12 characters of the key's hash, the
+`Check` result, the `Smoke` result, and for Claude Code the bootstrap's last lines and the
+`gateway-ok` reply. No key, no full config files.
+
+## Rotate, revoke, uninstall
+
+| Goal | Steps |
+|---|---|
+| New key for this machine | `Init -Rotate` / `init --rotate`, then the owner runs `add <name> <sha256> --replace` |
+| Revoke a machine (owner) | `ssh <pool-host> 'bash -s' -- remove <name> < ops/remote-client.sh` (`list` shows all; `disable`/`enable` suspend one) |
+| Undo the Codex change | `-Action Uninstall` / `uninstall` (restores `model_provider`; add `-RemoveKey` / `--remove-key` to delete the key) |
+| Undo Claude Code | `.\remote-client\Connect-AgentPools.ps1 -SignedInCode -Uninstall` |
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Connection refused, timeout or a name that does not resolve | Not on the tailnet, Tailscale stopped, or a wrong host name. `tailscale status`; check MagicDNS is on. |
+| 401 `Invalid API key` | Hash not registered, registered under another name, or the key was rotated. Compare `Status` with `list` on the pool host. |
+| 429 `Too many failed attempts` | This address sent 30 bad keys in 15 minutes. Wait for `Retry-After`; fix the key first. |
+| Codex: `auth command` fails | The helper or key file is missing (`Status`), or on Linux the Secret Service is locked. Re-run `Init` (keeps the key) to reinstall the helper. |
+| Codex still uses the old provider | The desktop app was not restarted, or a profile or `-c` override sets `model_provider`. |
+| Bootstrap: `Could not open the key` | It found an older Claude Desktop gateway entry first. Pass `-PromptKey` only if the owner wants to enter a key; otherwise remove that entry with `Connect-AgentPools.ps1 -Uninstall`. |

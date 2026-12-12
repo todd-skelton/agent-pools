@@ -9,6 +9,10 @@ it holds only the pool's data (`auth/`, `state/`, `logs/`, `proxy.yaml`, `model-
 run there. The Node code left the install on 2026-11-01, and its copy here (`reference/`, the
 `golden/*.mjs` recorders) on 2026-12-09; both are in git history before then.
 
+To connect another machine to the pool over Tailscale (Codex on Windows, macOS or Linux; Claude Code
+on Windows), follow [remote-client/CONNECT.md](remote-client/CONNECT.md). It is written for an agent
+on that machine to follow, and the machine's key never leaves it: only its hash is registered.
+
 Plan:
 
 1. Golden outputs: what the current JavaScript produces from recorded inputs (`golden/`). Done.
@@ -912,6 +916,7 @@ presync moves them outside the outage, at whatever the link allows.
 |---|---|
 | `Set-Pool-Secret.ps1 -Name <key>` | one named secret into `state/secrets.json`, from hidden input |
 | `Remote-Client.ps1 -Add <name> \| -Remove <name> \| -List` | machines allowed through the public gateway (`state/remote-clients.json`, key hashes only; the new key goes to the clipboard) |
+| `remote-client.sh add <name> <sha256> [--replace] \| remove \| disable \| enable <name> \| list` | the same registry on a Linux pool host (bash and `jq`; `AGENT_POOLS_ROOT` or `--root`), from the hash a machine's `Connect-Machine` printed: its key never leaves it. Runs piped: `ssh <pool-host> 'bash -s' -- list < ops/remote-client.sh`; see [remote-client/CONNECT.md](remote-client/CONNECT.md) |
 | `Protect-Pool-Files.ps1 [-Report]` | `auth`, `profiles`, `state`, `logs` and `proxy.yaml` readable by this account, SYSTEM and Administrators only |
 | `Set-Desktop-Relay.ps1 -Enable \| -Disable` | the Codex desktop's `chatgpt_base_url` and `CODEX_API_BASE_URL` at the service's backend relay, with its certificate in `state/certs` |
 | `Set-Inference-Relay.ps1 -Enable \| -Disable` | `openai_base_url` in `~/.codex/config.toml` at the inference relay, after its task answers `/health`; the replaced value is kept in `state/inference-config.json` for `-Disable` |
@@ -1177,6 +1182,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\agent-pools\remote-client\Bootst
 
 Rerun it after a pull to upgrade. It needs no admin rights; signing in to Claude.ai, switching
 Desktop out of gateway mode and Remote Control consent stay with the user.
+
+On a machine that reaches the pool over the tailnet instead, create its key first with
+`remote-client/Connect-Machine.ps1 -Action Init` ([remote-client/CONNECT.md](remote-client/CONNECT.md));
+the bootstrap then takes the pool URL and key from `~/.agent-pools` and runs unattended.
 
 Provisioning uses PowerShell 7.2+, Windows DPAPI and Task Scheduler. After provisioning, the
 task starts the native executable directly, without Node or a PowerShell watchdog. Each client
