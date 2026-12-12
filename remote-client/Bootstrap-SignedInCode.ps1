@@ -15,7 +15,8 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
    before installing anything. Desktop saves the key DPAPI-encrypted for this user; the script
    opens it the same way. The key is never printed (only the start of its SHA-256); it goes into
    the client's DPAPI store, replacing a stored one. Without an entry, an installed client's key
-   is used. -PromptKey asks for the key instead (hidden input, so run it in a terminal).
+   is used, then the URL and key set up by Connect-Machine.ps1 under -MachineRoot
+   (default $HOME\.agent-pools). -PromptKey asks for the key instead (hidden input).
 2. Downloads pools-rs.exe and its .sha256 from the GitHub release (-Release, default the
    latest) and refuses a file whose hash does not match.
 3. Runs Connect-ClaudeCode.ps1 (protected client directory, at-logon task, health and pool
@@ -36,7 +37,8 @@ param(
   [string]$ClaudeProfile = $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }),
   [switch]$SkipModels,
   [switch]$StageOnly,
-  [switch]$PromptKey
+  [switch]$PromptKey,
+  [string]$MachineRoot = (Join-Path $HOME '.agent-pools')
 )
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'The client uses Windows DPAPI and Task Scheduler.' }
@@ -64,7 +66,9 @@ if (Test-Path -LiteralPath $metaPath) {
 if (-not $Url -and $entry) { $Url = $entry.inferenceGatewayBaseUrl }
 $existing = Join-Path $ClientRoot 'splitter.json'
 if (-not $Url -and (Test-Path -LiteralPath $existing)) { $Url = (Get-Content -LiteralPath $existing -Raw | ConvertFrom-Json).poolOrigin }
-if (-not $Url) { throw "No gateway entry or installed client to take the pool URL from; pass -Url https://<pool host>." }
+$machine = Join-Path $MachineRoot 'machine.json'
+if (-not $Url -and (Test-Path -LiteralPath $machine)) { $Url = (Get-Content -LiteralPath $machine -Raw | ConvertFrom-Json).url }
+if (-not $Url) { throw "No gateway entry, installed client or machine setup to take the pool URL from; pass -Url https://<pool host>." }
 $Url = $Url.TrimEnd('/')
 $connect = @{ Url = $Url; ClientRoot = $ClientRoot; ClaudeProfile = $ClaudeProfile; StageOnly = $StageOnly }
 # Claude Desktop keeps a saved key encrypted at rest: a short marker, then a base64 Windows DPAPI
@@ -94,6 +98,7 @@ function Open-DesktopKey([string]$value) {
 # The gateway entry's key wins over a stored one, so a rerun replaces a key that was wrong.
 $key = $null; $keySource = $null
 $stored = Join-Path $ClientRoot 'pool-key.dpapi'
+$machineKey = Join-Path $MachineRoot 'machine-key.dpapi'
 if ($PromptKey) {
   if ([Console]::IsInputRedirected) { throw '-PromptKey needs a terminal for the hidden prompt.' }
   $secure = Read-Host 'Registered Agent Pools machine key' -AsSecureString
@@ -103,6 +108,8 @@ if ($PromptKey) {
   if (-not $key) { throw "Could not open the key Claude Desktop saved in $entryName (it is encrypted and this user's DPAPI could not read it). Rerun in a terminal with -PromptKey. Nothing was installed." }
 } elseif (Test-Path -LiteralPath $stored) {
   $key = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($stored), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)); $keySource = 'the installed client'
+} elseif (Test-Path -LiteralPath $machineKey) {
+  $key = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($machineKey), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)); $keySource = "this machine's key (Connect-Machine.ps1)"
 } elseif ([Console]::IsInputRedirected) {
   throw "No pool key: no gateway entry here and no installed client. Run this in a terminal to enter the key, or issue one on the pool host with ops\Remote-Client.ps1 -Add <name>."
 } else {
