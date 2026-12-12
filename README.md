@@ -1342,7 +1342,11 @@ an error before settings are changed. The catalog is read from `poolOrigin`, or 
 `splitter.json`'s `catalogOrigin` when inference goes to the proxy and the gateway is served
 elsewhere (for example `https://<host>.<tailnet>.ts.net:8330`, served with
 `tailscale serve --bg --https=8330 http://127.0.0.1:8330` and the tailnet name listed in
-`install.json`'s `publicGateway.machineHosts`, which serve the `/v1` machine API only). An optional final native argument, or helper `-Catalog`,
+`install.json`'s `publicGateway.machineHosts`, which serve the `/v1` machine API only). On a
+machine host the catalog also accepts the pool proxy's own key (the splitter's DPAPI key):
+the gateway checks it against the proxy's `/v1/models` and serves only the catalog for it, so
+a client that already reaches inference over the tailnet needs no machine registration, and
+public hosts still require a registered machine key. An optional final native argument, or helper `-Catalog`,
 accepts a local sanitized catalog or model registry for offline provisioning. Never transfer
 the private registry, account files, configured client directory or DPAPI key between machines.
 
@@ -1358,11 +1362,17 @@ fail closed. No `behavesAs` capability impersonation is used. Raw provider model
 with the effort requested by Claude. The native client must be restarted after configuration;
 new sessions then load the picker and user agents. Existing sessions may cache their picker.
 A running `serve-claude-split` re-runs it on its own, a minute after start and hourly at :25,
-whenever the pool's current models change, for a profile configure already manages. The cached catalog is not a live admission
+whenever the pool's current models change, for a profile configure already manages. The same
+fetch keeps a Codex model catalog current when `splitter.json` names one in `codexCatalog`
+(an absolute path, the file Codex's `model_catalog_json` points at; see below). The cached catalog is not a live admission
 or capacity guarantee; provider errors never trigger fallback to the control account.
 
-Generated agents are named `pool-<actual-model-id>-<effort>` and pin real model IDs and effort
-in frontmatter. Ask the parent to use those named agents without model/effort overrides to
+Generated agents are named by family without a version, `pool-<family>-<effort>` (for example
+`pool-astra-high` for `gpt-6.3-astra`, `pool-opus-high` for `claude-opus-5-5`), and pin the
+real model ID and effort in frontmatter. A promotion rewrites the same file, so prompts and
+skills that name an agent survive version bumps. A model ID without a version, or two current
+models that would share a family name, keep the full ID. An existing agent file byte-identical
+to the generated one is taken over; any other existing file stops provisioning untouched. Ask the parent to use those named agents without model/effort overrides to
 mix providers within one session. They inherit normal tool permissions. Each pooled request
 gets current provider/model/requested-effort identity in an appended system block; conversation
 messages, signed thinking and tool IDs are preserved. A provider default is reported as such,
@@ -1421,6 +1431,27 @@ The rewrite depends on claude.ai's internal response shape; when that changes th
 disappear and Claude models keep working. If the listener is down, the desktop connects
 directly and sets the proxy aside for about five minutes. Restart the splitter after the catalog
 changes. `-Disable` removes the setting, the CA's trust and its files.
+
+
+### Codex model catalog
+
+Codex's picker lists the models in the file `model_catalog_json` names. `codex-models` keeps that
+file on the pool's current models without rewriting it by hand:
+
+```powershell
+pools-shadow codex-models preview <models-catalog.json> <pool-catalog-or-registry.json>
+pools-shadow codex-models sync <models-catalog.json> <pool-catalog-or-registry.json>
+```
+
+For each current model with an admitted effort whose family the file already lists, the listed
+predecessor's entry is copied under the new ID (its display name's version changed, every other
+field kept) and inserted in its place, and the predecessor is hidden, so threads pinned to it
+keep their metadata. A family the file never listed is a new model, not a version bump, and is
+left to the file's owner. The file is written only when something changed, through a temporary
+file, with the previous copy kept as `<file>.bak` and its line endings preserved. On a pool host,
+run `sync` against `state/model-registry.json` after the hourly refresh (for example from cron
+at :20); on a client, set `splitter.json` `codexCatalog` and the splitter's hourly catalog
+refresh runs it. Codex reads the file at startup, so restart it to see a new entry.
 
 ### Managed Claude projects
 

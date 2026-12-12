@@ -149,6 +149,36 @@ async fn a_machine_host_serves_the_machine_api_only() {
     assert!(f.service_seen().is_empty());
 }
 
+#[tokio::test]
+async fn a_proxy_key_reads_the_catalog_on_a_machine_host_only() {
+    let proxy: Handler = Arc::new(|s| {
+        let ok = s.path == "/v1/models" && s.headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer proxy-fixture-key");
+        Response::builder().status(if ok { 200 } else { 401 }).body(Body::from("{}")).unwrap()
+    });
+    let f = fixture_with(proxy, json_service(), |c| {
+        c.machine_hosts = vec!["pool.tailnet.test".into()];
+        c.model_catalog = Arc::new(|| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
+            "gpt-fixture":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]}
+        }})));
+    }).await;
+    let tailnet = ("host", "pool.tailnet.test:8330");
+    let r = f.call("GET", "/v1/agent-pools/models", &[tailnet, ("authorization", "Bearer proxy-fixture-key")], None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    assert!(r.body.contains("gpt-fixture"));
+    assert_eq!(f.call("GET", "/v1/agent-pools/models", &[tailnet, ("x-api-key", "proxy-fixture-key")], None).await.status, 200);
+    // A key the proxy refuses, the public hostname, and every other route still need a machine.
+    assert_eq!(f.call("GET", "/v1/agent-pools/models", &[tailnet, ("authorization", "Bearer wrong")], None).await.status, 401);
+    assert_eq!(f.call("GET", "/v1/agent-pools/models", &[("authorization", "Bearer proxy-fixture-key")], None).await.status, 401);
+    assert_eq!(f.call("POST", "/v1/messages", &[tailnet, ("authorization", "Bearer proxy-fixture-key")], Some("{}")).await.status, 401);
+    // A registered machine key never asks the proxy.
+    let probes = f.pool_seen().len();
+    assert_eq!(f.call("GET", "/v1/agent-pools/models", &[tailnet, ("x-api-key", MACHINE_KEY)], None).await.status, 200);
+    assert_eq!(f.pool_seen().len(), probes);
+    assert!(f.pool_seen().iter().all(|s| s.path == "/v1/models"));
+    assert!(f.service_seen().is_empty());
+}
+
 #[test]
 fn machine_hosts_must_be_other_lowercase_names() {
     for bad in ["pool.example.test", "Pool.Tailnet.test", "pool.tailnet.test:8330", ""] {
