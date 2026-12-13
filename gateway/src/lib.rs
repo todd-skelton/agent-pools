@@ -536,10 +536,16 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
-/// `presentedKey(req)`: the key and how it came (`x-api-key`, or Bearer).
+/// `presentedKey(req)`: the key and how it came (`x-api-key`, or Bearer). An `x-api-key` may carry
+/// a `Bearer ` prefix: Codex's gateway credential delivery always sends a scheme, and leaves
+/// `Authorization` to the machine's own ChatGPT sign-in. A key never contains whitespace.
 fn presented_key(headers: &HeaderMap) -> Option<(String, bool)> {
-    if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()).filter(|k| !k.is_empty()) {
-        return Some((k.trim().to_string(), false));
+    if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty()) {
+        let k = match k.split_at_checked(7) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer ") => rest.trim_start(),
+            _ => k,
+        };
+        return (!k.is_empty()).then(|| (k.to_string(), false));
     }
     let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, rest) = auth.split_at_checked(6)?;

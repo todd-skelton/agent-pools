@@ -285,6 +285,27 @@ async fn bearer_keys_are_swapped_as_bearer() {
     assert!(!got.headers.contains_key("x-api-key"));
 }
 
+/// Codex with its own ChatGPT sign-in sends that in `Authorization` and the machine key, with a
+/// scheme, in `x-api-key`. Only the machine key counts; the sign-in never reaches the pool.
+#[tokio::test]
+async fn a_bearer_prefixed_x_api_key_beside_a_chatgpt_sign_in() {
+    let f = fixture().await;
+    let prefixed = format!("Bearer {MACHINE_KEY}");
+    let r = f
+        .call("POST", "/v1/responses", &[("x-api-key", &prefixed), ("authorization", "Bearer chatgpt-access-token")], Some("{}"))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let got = f.pool_seen().pop().unwrap();
+    assert_eq!(got.headers["x-api-key"], POOL_KEY);
+    assert!(!got.headers.contains_key("authorization"), "the ChatGPT sign-in reached the pool");
+    let lower = format!("bearer {MACHINE_KEY}");
+    assert_eq!(f.call("POST", "/v1/responses", &[("x-api-key", &lower)], Some("{}")).await.status, 200);
+    for bad in ["Bearer wrong", "Bearer ", "Basic x", "Bearerx"] {
+        let r = f.call("POST", "/v1/responses", &[("x-api-key", bad), ("authorization", &prefixed)], Some("{}")).await;
+        assert_eq!(r.status, 401, "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn missing_wrong_pool_and_removed_keys_are_refused_before_the_pool() {
     let f = fixture().await;
