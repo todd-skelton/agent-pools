@@ -10,7 +10,7 @@ What it sets up:
 
 | Client | Inference goes to | Your own sign-in |
 |---|---|---|
-| Codex (CLI and desktop app) | the pool, as provider `agent_pools` | not sent to the pool; sign in to any ChatGPT account you like |
+| Codex (CLI and desktop app) | the pool, as provider `agent_pools` | a ChatGPT sign-in of your choice is required (it enables tools such as image generation); the gateway drops it before the pool |
 | Claude Code (Windows) | the pool, through a local splitter | a first-party Claude.ai login of your choice is still required |
 
 You do not need to sign in to any of the pool's accounts. The pool decides which of its accounts
@@ -135,15 +135,19 @@ pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Smoke     # ex
 several times, which would quickly reach the gateway's lockout.
 
 `Codex` backs up `config.toml` to `~/.agent-pools/backups/`, appends one marked block defining the
-`agent_pools` provider (its token comes from the helper), and sets the top-level
+`agent_pools` provider (the machine key comes from the helper and goes in `X-Api-Key`; Codex's own
+ChatGPT sign-in goes in `Authorization`), and sets the top-level
 `model_provider = "agent_pools"` (`-KeepDefaultProvider` / `--keep-default-provider` leaves the
 default alone so the provider can be picked per profile or with `-c model_provider=agent_pools`).
 Restart the Codex desktop app afterwards; new chats then use the pool.
 
 Notes:
 
-1. Codex's own sign-in stays as it is and is not sent to the pool. Sign in with whichever ChatGPT
-   account should own this machine's chats and app features.
+1. Codex must be signed in to ChatGPT (`codex login`, or the desktop app's sign-in). Any account works;
+   use the one that should own this machine's chats. Codex offers image generation and other
+   hosted tools only with a ChatGPT sign-in. The gateway authenticates the machine key alone and
+   drops the sign-in, so it never reaches the pool's accounts. After updating this repository,
+   rerun `Codex` to replace an older block.
 2. Tasks started from the ChatGPT mobile app run under the built-in `openai` provider. With
    another default provider, the desktop thread list on this machine does not show them.
    `-KeepDefaultProvider` avoids that, at the cost of choosing the pool per chat.
@@ -192,6 +196,7 @@ The agent's final report contains: machine name, the first 12 characters of the 
 | Connection refused, timeout or a name that does not resolve | Not on the tailnet, Tailscale stopped, or a wrong host name. `tailscale status`; check MagicDNS is on. |
 | 401 `Invalid API key` | Hash not registered, registered under another name, or the key was rotated. Compare `Status` with `list` on the pool host. |
 | 429 `Too many failed attempts` | This address sent 30 bad keys in 15 minutes. Wait for `Retry-After`; fix the key first. |
-| Codex: `auth command` fails | The helper or key file is missing (`Status`), or on Linux the Secret Service is locked. Re-run `Init` (keeps the key) to reinstall the helper. |
+| Codex: credential export fails | The helper or key file is missing (`Status`), or on Linux the Secret Service is locked. Re-run `Init` (keeps the key) to reinstall the helper. |
+| Codex asks to sign in, or has no image tool | Codex is not signed in to ChatGPT, or the block predates image support: `codex login`, then rerun `Codex`. |
 | Codex still uses the old provider | The desktop app was not restarted, or a profile or `-c` override sets `model_provider`. |
 | Bootstrap: `Could not open the key` | It found an older Claude Desktop gateway entry first. Pass `-PromptKey` only if the owner wants to enter a key; otherwise remove that entry with `Connect-AgentPools.ps1 -Uninstall`. |

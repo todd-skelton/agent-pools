@@ -4,8 +4,8 @@
 Connect this Windows user to the Agent Pools machine gateway over Tailscale.
 .DESCRIPTION
 Init generates a DPAPI CurrentUser key locally. Give the owner only the printed
-registration command. Check verifies registration; Codex installs a provider whose
-auth command reads the protected key on demand. Do not run the helper by hand.
+registration command. Check verifies registration; Codex installs a provider that keeps Codex's
+ChatGPT sign-in and reads the protected key on demand for X-Api-Key. Do not run the helper by hand.
 Smoke tests the provider even with -KeepDefaultProvider. Status is read-only.
 Uninstall restores the previous default and leaves the key unless given -RemoveKey.
 .EXAMPLE
@@ -303,9 +303,10 @@ if ($Action -eq 'Codex') {
   $state.addedNewline = $lines.Count -gt 0 -and $lines[$lines.Count-1] -notmatch '[\r\n]\z'
   if ($state.addedNewline) { $lines[$lines.Count-1] += $nl }
   $block = @($begin,'[model_providers.agent_pools]','name = "Agent Pools"',('base_url = "{0}/v1"' -f $machine.url),
-    'wire_api = "responses"','request_max_retries = 5','stream_max_retries = 6','',
-    '[model_providers.agent_pools.auth]',"command = '$shell'",('args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ''{0}'']' -f $helper),
-    'timeout_ms = 15000','refresh_interval_ms = 0',$end)
+    'wire_api = "responses"','requires_openai_auth = true','request_max_retries = 5','stream_max_retries = 6','',
+    '[model_providers.agent_pools.gateway_oauth]','delivery = { kind = "header", name = "X-Api-Key", scheme = "Bearer" }','',
+    '[model_providers.agent_pools.gateway_oauth.credential_export]',"command = '$shell'",
+    ('args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ''{0}'']' -f $helper),$end)
   $lines.Add(($block -join $nl) + $nl)
 } elseif ($state -and $state.managesDefault) {
   if ($null -eq $state.previousModelProvider) { $lines.RemoveAt($layout.provider) }

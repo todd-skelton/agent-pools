@@ -387,10 +387,12 @@ if action == "codex":
     state["pad"] = pad
     block = [begin, "[model_providers.agent_pools]", 'name = "Agent Pools"',
              "base_url = " + json.dumps(machine["url"] + "/v1"), 'wire_api = "responses"',
-             "request_max_retries = 5", "stream_max_retries = 6", "",
-             "[model_providers.agent_pools.auth]",
+             "requires_openai_auth = true", "request_max_retries = 5", "stream_max_retries = 6", "",
+             "[model_providers.agent_pools.gateway_oauth]",
+             'delivery = { kind = "header", name = "X-Api-Key", scheme = "Bearer" }', "",
+             "[model_providers.agent_pools.gateway_oauth.credential_export]",
              "command = " + json.dumps(str(helper.absolute()), ensure_ascii=False),
-             "args = []", "timeout_ms = 15000", "refresh_interval_ms = 0", end, ""]
+             "args = []", end, ""]
     result = body + pad + nl.join(block)
     machine["codexInstall"] = state
 else:
