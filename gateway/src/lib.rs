@@ -407,6 +407,13 @@ pub mod v1 {
     #[route("/v1/chat/completions", post = inference)]
     pub struct ChatCompletions;
 
+    /// Codex's image generation tool (with a ChatGPT sign-in) posts here, beside ase_url.
+    #[route("/v1/images/generations", post = inference)]
+    pub struct ImageGenerations;
+
+    #[route("/v1/images/edits", post = inference)]
+    pub struct ImageEdits;
+
     #[route("/v1/models", get = inference)]
     pub struct Models;
 
