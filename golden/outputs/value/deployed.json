@@ -177,7 +177,7 @@
    "planUsd": 98.63,
    "actualUsd": 98.63,
    "idleUsd": 0,
-   "unallocatedUsd": 65.75,
+   "unallocatedUsd": 0,
    "actualUsdPerRequest": 0.0013,
    "uncostedRequests": 0,
    "unpricedAccounts": 0,
@@ -222,8 +222,13 @@
    },
    "actualUsd": 32.88,
    "actualUsdPerRequest": 0.0013,
-   "actualUsdByModel": {},
-   "actualCostBasis": null,
+   "actualUsdByModel": {
+    "claude-opus-5-5": 32.51,
+    "claude-sonnet-5-5": 0,
+    "claude-fable-5-1": 0.37,
+    "claude-haiku-5-5": 0
+   },
+   "actualCostBasis": "quota",
    "weeklyPercentUsed": 86,
    "quotaUnitsUsed": 0.86,
    "quotaSource": "samples",
@@ -289,8 +294,13 @@
    },
    "actualUsd": 32.88,
    "actualUsdPerRequest": 0.0011,
-   "actualUsdByModel": {},
-   "actualCostBasis": null,
+   "actualUsdByModel": {
+    "claude-opus-5-5": 32.56,
+    "claude-sonnet-5-5": 0.05,
+    "claude-fable-5-1": 0.22,
+    "claude-opus-5": 0.05
+   },
+   "actualCostBasis": "quota",
    "weeklyPercentUsed": 99,
    "quotaUnitsUsed": 0.99,
    "quotaSource": "samples",
@@ -442,9 +452,9 @@
    "unpricedRequests": 0,
    "apiEquivalentUsd": 6599.76,
    "usdPerRequest": 0.087,
-   "actualUsd": 32.47,
-   "actualUsdPerRequest": 0.0015,
-   "uncostedRequests": 53845,
+   "actualUsd": 97.53,
+   "actualUsdPerRequest": 0.0013,
+   "uncostedRequests": 0,
    "tokens": {
     "in": 577600,
     "cr": 14117154084,
@@ -508,9 +518,9 @@
    "unpricedRequests": 0,
    "apiEquivalentUsd": 91.49,
    "usdPerRequest": 0.1416,
-   "actualUsd": 0.4,
-   "actualUsdPerRequest": 0.0018,
-   "uncostedRequests": 419,
+   "actualUsd": 0.99,
+   "actualUsdPerRequest": 0.0015,
+   "uncostedRequests": 0,
    "tokens": {
     "in": 1917,
     "cr": 100405280,
@@ -530,9 +540,9 @@
    "unpricedRequests": 0,
    "apiEquivalentUsd": 4.08,
    "usdPerRequest": 0.0375,
-   "actualUsd": 0,
+   "actualUsd": 0.05,
    "actualUsdPerRequest": 0.0005,
-   "uncostedRequests": 106,
+   "uncostedRequests": 0,
    "tokens": {
     "in": 1401,
     "cr": 10548469,
@@ -552,9 +562,9 @@
    "unpricedRequests": 0,
    "apiEquivalentUsd": 3.47,
    "usdPerRequest": 0.1333,
-   "actualUsd": null,
-   "actualUsdPerRequest": null,
-   "uncostedRequests": 26,
+   "actualUsd": 0.05,
+   "actualUsdPerRequest": 0.0018,
+   "uncostedRequests": 0,
    "tokens": {
     "in": 52,
     "cr": 3256234,
@@ -598,7 +608,7 @@
    "usdPerRequest": 0.0018,
    "actualUsd": 0,
    "actualUsdPerRequest": 0,
-   "uncostedRequests": 6,
+   "uncostedRequests": 0,
    "tokens": {
     "in": 18,
     "cr": 113020,
@@ -664,8 +674,8 @@
    "requests": 17548,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 1508.9,
-   "actualUsd": 8,
-   "uncostedRequests": 11742,
+   "actualUsd": 22.57,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -680,8 +690,8 @@
    "requests": 16961,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 818.84,
-   "actualUsd": 13.87,
-   "uncostedRequests": 2406,
+   "actualUsd": 17.09,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5",
     "gpt-6.1-sol",
@@ -700,8 +710,8 @@
    "requests": 8799,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 741.44,
-   "actualUsd": 0.15,
-   "uncostedRequests": 8745,
+   "actualUsd": 10.42,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -716,8 +726,8 @@
    "requests": 4274,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 376.7,
-   "actualUsd": 0.17,
-   "uncostedRequests": 4209,
+   "actualUsd": 5.44,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -732,8 +742,8 @@
    "requests": 3595,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 353.15,
-   "actualUsd": 3.42,
-   "uncostedRequests": 1521,
+   "actualUsd": 5.46,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -748,8 +758,8 @@
    "requests": 2521,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 233.08,
-   "actualUsd": 3.33,
-   "uncostedRequests": 120,
+   "actualUsd": 3.62,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -764,8 +774,8 @@
    "requests": 701,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 219.36,
-   "actualUsd": 2.99,
-   "uncostedRequests": 95,
+   "actualUsd": 3.35,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -780,8 +790,8 @@
    "requests": 1918,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 211.64,
-   "actualUsd": 2.08,
-   "uncostedRequests": 759,
+   "actualUsd": 3.3,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -796,8 +806,8 @@
    "requests": 810,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 197.72,
-   "actualUsd": 0.81,
-   "uncostedRequests": 572,
+   "actualUsd": 2.95,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -812,8 +822,8 @@
    "requests": 852,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 185.5,
-   "actualUsd": 0.25,
-   "uncostedRequests": 759,
+   "actualUsd": 2.52,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -828,8 +838,8 @@
    "requests": 1730,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 165.14,
-   "actualUsd": 0.25,
-   "uncostedRequests": 1603,
+   "actualUsd": 2.24,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -844,8 +854,8 @@
    "requests": 373,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 136.47,
-   "actualUsd": 0.7,
-   "uncostedRequests": 244,
+   "actualUsd": 2.05,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],
@@ -876,8 +886,8 @@
    "requests": 865,
    "unpricedRequests": 0,
    "apiEquivalentUsd": 66.94,
-   "actualUsd": null,
-   "uncostedRequests": 865,
+   "actualUsd": 1.03,
+   "uncostedRequests": 0,
    "models": [
     "claude-opus-5-5"
    ],

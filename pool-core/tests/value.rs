@@ -319,7 +319,7 @@ fn missing_prices_leave_costs_unknown_and_partial_totals_keep_known_spend() {
     assert_eq!(codex["apiEquivalentUsd"], 7.0);
     assert_eq!(codex["apiEquivalentUsdPerRequest"], 2.3333);
     assert_eq!(codex["actualUsd"], 168.0);
-    assert_eq!(codex["unallocatedUsd"], 84.0);
+    assert_eq!(codex["unallocatedUsd"], 0.0);
     assert_eq!(codex["idleUsd"], 84.0);
     assert_eq!(codex["actualUsdPerRequest"], 42.0);
     let claude = &r["actualCost"]["claude"];
@@ -332,14 +332,45 @@ fn missing_prices_leave_costs_unknown_and_partial_totals_keep_known_spend() {
     assert!(model("missing")["actualUsd"].is_null());
     assert_eq!(model("free")["apiEquivalentUsd"], 0.0);
     assert_eq!(model("free")["actualUsd"], 0.0);
-    assert_eq!(model("priced")["actualUsd"], 84.0);
-    assert_eq!(model("priced")["uncostedRequests"], 1.0);
+    assert_eq!(model("priced")["actualUsd"], 168.0);
+    assert_eq!(model("priced")["actualUsdPerRequest"], 84.0);
+    assert_eq!(model("priced")["uncostedRequests"], 0.0);
+    assert_eq!(model("missing")["uncostedRequests"], 1.0);
+    assert_eq!(r["accounts"][0]["actualUsdByModel"], json!({"priced": 84.0}));
+    assert_eq!(r["accounts"][0]["actualCostBasis"], "api");
     assert_eq!(r["accounts"][0]["valueMultiple"], 0.02); // $2 priced usage / $84 plan cost
     assert_eq!(r["accounts"][2]["valueMultiple"], 0.0); // idle, not unknown
     assert!(r["accounts"][3]["valueMultiple"].is_null()); // only unpriced requests
     assert_eq!(r["sessions"][0]["unpricedRequests"], 1.0);
     assert_eq!(r["sessions"][0]["apiEquivalentUsd"], 2.0);
-    assert!(r["sessions"][0]["actualUsd"].is_null());
+    assert_eq!(r["sessions"][0]["actualUsd"], 84.0);
+    assert_eq!(r["sessions"][0]["uncostedRequests"], 1.0);
+}
+
+#[test]
+fn mixed_plans_split_by_priced_usage_without_treating_unknown_models_as_free() {
+    let now = js::date_parse("2026-12-14T00:00:00Z").unwrap();
+    let at = js::iso(now - 7.0 * 24.0 * HOUR_MS);
+    let rows = [
+        json!({"at": at, "acct": "codex-a", "model": "priced", "in": 200_000, "sid": "small"}),
+        json!({"at": at, "acct": "codex-a", "model": "priced", "in": 600_000, "sid": "large"}),
+        json!({"at": at, "acct": "codex-a", "model": "unknown", "sid": "other"}),
+        json!({"at": at, "acct": "codex-b", "model": "unknown"}),
+        json!({"at": at, "acct": "codex-b", "model": "free"}),
+    ];
+    let accounts = [
+        json!({"id": "codex-a", "provider": "codex"}),
+        json!({"id": "codex-b", "provider": "codex"}),
+    ];
+    let r = coverage_report(&rows, &[], &accounts, now, json!({"planPrices": {"codex": 365}}));
+    let session = |id| r["sessions"].as_array().unwrap().iter().find(|s| s["sid"] == id).unwrap();
+    assert_eq!(session("small")["actualUsd"], 21.0);
+    assert_eq!(session("large")["actualUsd"], 63.0);
+    assert!(session("other")["actualUsd"].is_null());
+    assert_eq!(session("other")["uncostedRequests"], 1.0);
+    assert_eq!(r["accounts"][1]["actualUsdByModel"], json!({}));
+    assert_eq!(r["actualCost"]["codex"]["unallocatedUsd"], 84.0);
+    assert_eq!(r["actualCost"]["codex"]["actualUsd"], 168.0);
 }
 
 #[test]
@@ -364,7 +395,12 @@ fn estimated_quota_share_uses_unrounded_units() {
     rows.push(json!({ "at": recent, "acct": "codex-test", "model": "priced", "in": 1_600 }));
     rows.push(json!({ "at": recent, "acct": "codex-test", "model": "missing" }));
     let accounts = [json!({ "id": "codex-test", "provider": "codex" })];
-    let r = coverage_report(&rows, &samples, &accounts, now, json!({ "valueDays": 2, "bucketHours": 6 }));
+    let r = coverage_report(&rows, &samples, &accounts, now, json!({
+        "valueDays": 2, "bucketHours": 6, "planPrices": {"codex": 365}
+    }));
+    assert_eq!(r["accounts"][0]["actualCostBasis"], "quota");
+    assert_eq!(r["models"][0]["actualUsd"], 24.0);
+    assert!(r["models"][1]["actualUsd"].is_null());
     assert_eq!(r["fits"]["codex"]["status"], "ok");
     assert_eq!(r["fits"]["codex"]["observations"], 6);
     assert_eq!(r["models"][0]["estimatedQuotaUnits"], 0.0001);

@@ -2082,7 +2082,7 @@ pub struct ModelCost {
     pub requests: String,
     pub api: String,
     pub actual: String,
-    pub actual_title: Option<String>,
+    pub coverage: Option<String>,
     pub api_per: String,
     pub actual_per: String,
     pub share: String,
@@ -2310,8 +2310,8 @@ impl<'a> Ctx<'a> {
                 requests: fmt::locale(or(m.get("requests"), 0.0), 0, 3),
                 api: cost_label(js::finite(m.get("apiEquivalentUsd")), 2),
                 actual: cost_label(js::finite(m.get("actualUsd")), 2),
-                actual_title: truthy(m.get("uncostedRequests"))
-                    .then(|| format!("{} requests have no attributable plan cost", cat(m.get("uncostedRequests")))),
+                coverage: (truthy(m.get("uncostedRequests")) && !js::nullish(m.get("actualUsd")))
+                    .then(|| format!("{} of {} requests", fmt::locale(n(m.get("requests")) - n(m.get("uncostedRequests")), 0, 3), fmt::locale(n(m.get("requests")), 0, 3))),
                 api_per: if has_coverage { cost_per(m.get("usdPerRequest")) } else { per_req(truthy(m.get("requests")).then(|| n(m.get("apiEquivalentUsd")) / n(m.get("requests")))) },
                 actual_per: cost_per(m.get("actualUsdPerRequest")),
                 share: if js::nullish(m.get("shareOfProviderQuota")) { "Unknown".into() } else { format!("{}%", num(n(m.get("shareOfProviderQuota")) * 100.0, 1)) },
@@ -2345,7 +2345,7 @@ impl<'a> Ctx<'a> {
                     title: format!("{sid} · {}", models.join(", ")),
                     width: or(x.get("apiEquivalentUsd"), 0.0) / max_s * 100.0,
                     right: cost_label(js::finite(x.get("apiEquivalentUsd")), 0),
-                    sub: format!("{} actual", cost_label(js::finite(x.get("actualUsd")), 2)),
+                    sub: format!("{} est. plan cost", cost_label(js::finite(x.get("actualUsd")), 2)),
                 }
             })
             .collect();
@@ -2441,7 +2441,7 @@ impl<'a> Ctx<'a> {
             .collect();
         let unpriced: Vec<String> = js::entries(get(get(v, "coverage"), "unpricedModels")).into_iter().map(|(k, _)| k).collect();
         let footnote = format!(
-            "Measured from {} requests since {}. API cost is a list-price estimate, not money saved. Cost totals exclude requests without known prices or allocations. API per-request averages cover only priced requests. Quota shares are estimated from priced usage, not measured. Actual cost is prorated plan spend. It is split by fitted quota use or API cost only where the account has complete price coverage. Plans still cost money when idle. Value vs plan compares priced API usage with the full plan cost for the same window and needs a full day of data. \"$ / acct-week\" also needs complete price coverage.{} {} Report updated {}.",
+            "Measured from {} requests since {}. API cost is a list-price estimate, not money saved. API averages and estimated quota shares use priced requests only. Actual cost is prorated plan spend. Model and session estimates split each account's spend among priced requests by fitted quota use or API cost. Unpriced requests get no allocation and can inflate the other models' estimates. Plans still cost money when idle. Value vs plan compares priced API usage with the full plan cost for the same window and needs a full day of data. \"$ / acct-week\" needs complete price coverage.{} {} Report updated {}.",
             fmt::locale(or(get(get(v, "coverage"), "ledgerRows"), 0.0), 0, 3),
             self.dt(get(get(v, "coverage"), "ledgerSince")),
             if unpriced.is_empty() { String::new() } else { format!(" Unpriced models: {}.", unpriced.join(", ")) },

@@ -560,7 +560,11 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   (measured 2026-10-27: 5,481 attempts, the same document). The [verified rate supplement](pool-core/src/model-prices-supplement.json)
   fills missing entries in new reports without replacing install prices. In `/api/value`, `unpricedRequests` counts
   requests outside the API subtotal, and `unallocatedUsd` is active plan spend that could not be
-  split by model. Neither is a zero-cost request or idle spend. Value vs plans divides the priced
+  split by model. Model and session costs estimate each account's share of prorated plan spend
+  from priced requests, weighted by fitted quota use or API cost. Unpriced requests keep unknown
+  costs and do not dilute the weights, so the estimates can overstate priced models' shares.
+  Without positive weights, only a fully priced account can fall back to request counts.
+  Neither missing prices nor unallocated spend imply idle time. Value vs plans divides the priced
   API subtotal by the full prorated plan cost for the same window;
 - the model refresh (`writer::models`, model-refresh.mjs with model-store.mjs): three minutes
   after the start and then hourly (`SHADOW_COPY_MODEL_FIRST_SECS`, `SHADOW_COPY_MODEL_REFRESH_SECS`),
