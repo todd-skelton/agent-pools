@@ -240,6 +240,8 @@ fn verified_prices_fill_gaps_without_overriding_the_install() {
     let astra = lookup("gpt-6.2-astra").unwrap().1;
     assert_eq!(astra["cacheRead"], 0.40);
     assert_eq!(astra["longContext"]["output"], 60);
+    assert!(lookup("gpt-6.3-astra").is_none());
+    assert_eq!(prices["verifiedSupplement"]["verifiedOn"], "2026-11-25");
     assert_eq!(lookup("claude-fable-5-2").unwrap().1["cacheRead"], 0.20);
     assert_eq!(lookup("claude-sonnet-5").unwrap().1["cacheRead"], 0.20);
     let (id, haiku) = lookup("claude-haiku-4-5-20251001").unwrap();
@@ -248,6 +250,26 @@ fn verified_prices_fill_gaps_without_overriding_the_install() {
     assert!(lookup("codex-auto-review").is_none());
     assert!(prices["verifiedSupplement"]["sources"]["gpt-6.2-sol"].is_null());
     assert!(prices["verifiedSupplement"]["sources"]["claude-fable-5-2"].is_string());
+}
+
+#[test]
+fn astra_63_prices_standard_and_long_priority_requests() {
+    let prices = value::supplement_prices(
+        input("model-prices.json"),
+        js::date_parse("2026-12-14T00:00:00Z").unwrap(),
+    );
+    let cost = |row| value::cost_of(&LedgerRow::from_value(&row), &prices).unwrap();
+    let standard = cost(json!({
+        "model": "gpt-6.3-astra", "in": 100_000, "cr": 100_000, "cw": 72_000, "out": 10_000
+    }));
+    assert_eq!(standard.by_type, [0.8, 0.04, 0.72, 0.4]);
+    let long = cost(json!({
+        "model": "openai/gpt-6.3-astra-high", "tier": "priority",
+        "in": 100_000, "cr": 100_000, "cw": 72_001, "out": 10_000
+    }));
+    assert_eq!(long.by_type, [3.2, 0.16, 2.88004, 1.2]);
+    assert_eq!(prices["verifiedSupplement"]["verifiedOn"], "2026-12-14");
+    assert!(prices["verifiedSupplement"]["sources"]["gpt-6.3-astra"].is_string());
 }
 
 const HOUR_MS: f64 = 3_600_000.0;

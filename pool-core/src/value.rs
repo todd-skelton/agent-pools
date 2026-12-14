@@ -451,19 +451,20 @@ pub fn supplement_prices(mut prices: Value, as_of: f64) -> Value {
     };
     let supplement: Value = serde_json::from_str(include_str!("model-prices-supplement.json"))
         .expect("bundled model price supplement is JSON");
-    if !(as_of >= js::date_parse_value(supplement.get("verifiedOn"))) {
-        return prices;
-    }
+    let mut latest = "";
     let mut sources = Map::new();
     for (model, rate) in supplement["models"].as_object().unwrap() {
-        if !models.contains_key(model) {
+        let date = rate["verifiedOn"].as_str().expect("rate verification date");
+        if !models.contains_key(model) && js::date_parse(date).is_some_and(|t| t <= as_of) {
+            // Report the latest ISO date among the rates actually applied.
+            latest = latest.max(date);
             sources.insert(model.clone(), rate["source"].clone());
             models.insert(model.clone(), rate.clone());
         }
     }
     if !sources.is_empty() {
         prices["verifiedSupplement"] = json!({
-            "verifiedOn": supplement["verifiedOn"],
+            "verifiedOn": latest,
             "sources": sources
         });
     }

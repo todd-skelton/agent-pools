@@ -1,7 +1,7 @@
 {
-  "verifiedOn": "2026-11-25",
   "models": {
     "gpt-6.2-sol": {
+      "verifiedOn": "2026-11-25",
       "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
       "input": 2,
       "output": 10,
@@ -17,6 +17,7 @@
       }
     },
     "gpt-6.2-astra": {
+      "verifiedOn": "2026-11-25",
       "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
       "input": 8,
       "output": 40,
@@ -31,7 +32,24 @@
         "cacheWrite": 20
       }
     },
+    "gpt-6.3-astra": {
+      "verifiedOn": "2026-12-14",
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "input": 8,
+      "output": 40,
+      "cacheRead": 0.40,
+      "cacheWrite": 10,
+      "priorityMultiplier": 2,
+      "longContext": {
+        "threshold": 272000,
+        "input": 16,
+        "output": 60,
+        "cacheRead": 0.80,
+        "cacheWrite": 20
+      }
+    },
     "claude-fable-5-2": {
+      "verifiedOn": "2026-11-25",
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "input": 8,
       "output": 40,
@@ -40,6 +58,7 @@
       "priorityMultiplier": 2
     },
     "claude-haiku-4-5": {
+      "verifiedOn": "2026-11-25",
       "source": "https://platform.claude.com/docs/en/models/haiku-4-5/overview",
       "input": 1,
       "output": 5,
@@ -47,6 +66,7 @@
       "cacheWrite": 1.25
     },
     "claude-sonnet-5": {
+      "verifiedOn": "2026-11-25",
       "source": "https://platform.claude.com/docs/en/models/sonnet-5/overview",
       "input": 2,
       "output": 10,
