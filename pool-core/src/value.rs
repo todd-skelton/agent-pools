@@ -1321,7 +1321,11 @@ pub fn build_usage_reports(
                 a.failed += 1.0;
             }
             a.usd += usd;
-            a.usd_by_model.add(&model, usd);
+            // Keep every model in request counts, but only priced usage in allocation weights.
+            // A known zero price is different from an unknown price.
+            if cost.is_some() {
+                a.usd_by_model.add(&model, usd);
+            }
             a.requests_by_model.add(&model, 1.0);
             let mk = format!("{provider}|{model}");
             let m = models_agg.entry(&mk, || ModelAgg {
@@ -1341,7 +1345,9 @@ pub fn build_usage_reports(
                 m.failed += 1.0;
             }
             m.usd += usd;
-            m.parts.add(&key, &model, usd);
+            if cost.is_some() {
+                m.parts.add(&key, &model, usd);
+            }
             for t in 0..5 {
                 m.tokens[t] += row.tokens[t];
             }
@@ -1363,7 +1369,9 @@ pub fn build_usage_reports(
                 s.unpriced += unpriced_request;
                 s.usd += usd;
                 s.usd_by_model.add(&model, usd);
-                s.parts.add(&key, &model, usd);
+                if cost.is_some() {
+                    s.parts.add(&key, &model, usd);
+                }
                 s.first_at = js::min([s.first_at, at]);
                 s.last_at = js::max([s.last_at, at]);
             }
@@ -2016,8 +2024,9 @@ pub fn build_usage_reports(
         let entries = agg.map(|g| g.usd_by_model.entries()).unwrap_or_default();
         let mut c = AccountCost { provider, plan_usd, basis: None, per_weight: None };
         let mut total = 0.0;
-        // Without weights for every model, even the priced models' share of this plan is unknown.
-        if let Some(g) = agg.filter(|g| g.requests > 0.0 && g.unpriced == 0.0) {
+        // Estimate shares from priced usage. Only fall back to request counts when all
+        // requests have known zero prices, never when the only positive weights are missing.
+        if let Some(g) = agg.filter(|g| g.requests > 0.0 && (g.usd > 0.0 || g.unpriced == 0.0)) {
             let rates: Vec<Option<f64>> = entries.iter().map(|(m, _)| rate_for(&c.provider, m)).collect();
             c.basis = Some(
                 if rates.iter().all(Option::is_some) && entries.iter().zip(&rates).any(|((_, v), k)| k.unwrap() * v > 0.0) {
@@ -2037,20 +2046,17 @@ pub fn build_usage_reports(
         account_cost.insert(id, c);
     }
     // (dollars, costed requests, uncosted requests) of a model's or session's parts.
-    let actual_of = |parts: &Parts| -> (Option<f64>, f64, f64) {
-        let (mut usd, mut costed, mut uncosted) = (0.0, 0.0, 0.0);
+    let actual_of = |parts: &Parts, requests: f64| -> (Option<f64>, f64, f64) {
+        let (mut usd, mut costed) = (0.0, 0.0);
         for (acct, models) in own_entries(&parts.0) {
+            let Some(c) = account_cost.get(acct.as_str()) else { continue };
+            let Some(w) = c.per_weight else { continue };
             for (m, &(p_usd, p_requests)) in own_entries(models) {
-                match account_cost.get(acct.as_str()).and_then(|c| c.per_weight.map(|w| (c, w))) {
-                    None => uncosted += p_requests,
-                    Some((c, w)) => {
-                        usd += cost_weight(c, m, p_usd, p_requests) * w;
-                        costed += p_requests;
-                    }
-                }
+                usd += cost_weight(c, m, p_usd, p_requests) * w;
+                costed += p_requests;
             }
         }
-        ((costed != 0.0).then_some(usd), costed, uncosted)
+        ((costed != 0.0).then_some(usd), costed, requests - costed)
     };
     let covered_usd = |usd, requests, unpriced| {
         if requests > 0.0 && unpriced == requests { Value::Null } else { round(usd, 2) }
@@ -2114,13 +2120,10 @@ pub fn build_usage_reports(
             row.insert(
                 "usdByModel".into(),
                 obj(agg
-                    .usd_by_model
+                    .requests_by_model
                     .entries()
                     .into_iter()
-                    .map(|(m, v)| {
-                        let usd = if price_entry(prices, Some(&json!(m))).is_some() { round(v, 2) } else { Value::Null };
-                        (m.to_string(), usd)
-                    })
+                    .map(|(m, _)| (m.to_string(), round_opt(agg.usd_by_model.get(m), 2)))
                     .collect()),
             );
             let cost = &account_cost[&id];
@@ -2249,7 +2252,7 @@ pub fn build_usage_reports(
             row.insert("unpricedRequests".into(), json!(m.unpriced));
             row.insert("apiEquivalentUsd".into(), covered_usd(m.usd, m.requests, m.unpriced));
             row.insert("usdPerRequest".into(), api_per_request(m.usd, m.requests, m.unpriced));
-            let (actual_usd, costed, uncosted) = actual_of(&m.parts);
+            let (actual_usd, costed, uncosted) = actual_of(&m.parts, m.requests);
             row.insert("actualUsd".into(), round_opt(actual_usd, 2));
             row.insert(
                 "actualUsdPerRequest".into(),
@@ -2296,7 +2299,7 @@ pub fn build_usage_reports(
             row.insert("requests".into(), json!(s.requests));
             row.insert("unpricedRequests".into(), json!(s.unpriced));
             row.insert("apiEquivalentUsd".into(), covered_usd(s.usd, s.requests, s.unpriced));
-            let (actual, _, uncosted) = actual_of(&s.parts);
+            let (actual, _, uncosted) = actual_of(&s.parts, s.requests);
             row.insert("actualUsd".into(), round_opt(actual, 2));
             row.insert("uncostedRequests".into(), json!(uncosted));
             row.insert(

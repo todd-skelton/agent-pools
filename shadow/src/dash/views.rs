@@ -623,18 +623,18 @@ pub fn UsageTab<'a>(u: &'a Result<UsageView, String>) -> impl Render {
                         <CardContent><ul class={Fits}>for (p, f) in &u.fits { <li><b>{p}":"</b>" "{f}</li> }</ul></CardContent>
                     </Card>
                     <Card>
-                        <CardHeader><h2>"By model"</h2><CardAction>"API-equivalent vs actual · "{&u.since}</CardAction></CardHeader>
+                        <CardHeader><h2>"By model"</h2><CardAction>"API-equivalent vs estimated plan cost · "{&u.since}</CardAction></CardHeader>
                         <Table>
                             <table class={Costs}>
                                 <colgroup><col class={ModelCol}><col><col><col><col><col><col class={HideSm}></colgroup>
-                                <thead><tr><th>"Model"</th><th class={Num}>"Requests"</th><th class={Num}>"API cost"</th><th class={Num}>"Actual cost"</th><th class={Num} title="Only requests with known API prices">"API / priced request"</th><th class={Num}>"Actual / request"</th><th class={(Num, HideSm)} title="Share of estimated quota from priced usage">"Est. quota share"</th></tr></thead>
+                                <thead><tr><th>"Model"</th><th class={Num}>"Requests"</th><th class={Num}>"API cost"</th><th class={Num} title="Each account's plan cost is split among priced models. Provider totals include all active plan spend.">"Est. plan cost"</th><th class={Num} title="Only requests with known API prices">"API / priced request"</th><th class={Num} title="Only requests with allocated plan cost">"Est. / request"</th><th class={(Num, HideSm)} title="Share of estimated quota from priced usage">"Est. quota share"</th></tr></thead>
                                 <tbody>
                                     for m in &u.models {
                                         <tr>
                                             <td title={&m.model}><ProviderDot provider={&m.provider} size={DotSize::Sm} title={None} />" "{&m.model}</td>
                                             <td class={Num}>{&m.requests}</td>
                                             <td class={Num}>{&m.api}</td>
-                                            <td class={Num} title={m.actual_title.as_deref()}>{&m.actual}</td>
+                                            <td class={Num}>{&m.actual}if let Some(note) = &m.coverage { <div class={Sub}>{note}</div> }</td>
                                             <td class={Num}>{&m.api_per}</td>
                                             <td class={Num}>{&m.actual_per}</td>
                                             <td class={(Num, HideSm, Dim)}>{&m.share}</td>

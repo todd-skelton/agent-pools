@@ -263,11 +263,33 @@ fn usage_compares_priced_requests_with_full_plan_spend() {
     assert!(row("claude-haiku-4-5-20251001").contains(">Unknown</td>"));
     let claude = row("claude total");
     assert!(!usage.contains("(partial)"));
-    assert!(claude.contains("not split by model"));
+    assert!(!claude.contains("not split by model"));
+    assert!(usage.contains("Est. plan cost"));
+    assert!(usage.contains("Unpriced requests get no allocation"));
     assert!(usage.contains("requests excluded (no API price)"));
     assert!(usage.contains("50.8x"));
     assert!(usage.contains("$10,859 vs $214 of plan cost"));
     assert!(usage.contains("Est. quota share"));
+}
+
+#[test]
+fn usage_shows_coverage_when_only_some_requests_have_a_plan_cost() {
+    let mut value = read("outputs/value/deployed.json");
+    value["actualCost"]["claude"]["unallocatedUsd"] = serde_json::json!(65.75);
+    let m = &mut value["models"][0];
+    m["requests"] = serde_json::json!(41_756);
+    m["uncostedRequests"] = serde_json::json!(41_231);
+    m["actualUsd"] = serde_json::json!(0.90);
+    let data = crate::dash::Data {
+        s: read("inputs/pool-state.json").into(),
+        now: pool_core::js::date_parse_value(value.get("generatedAt")),
+        v: Some(value.into()),
+        z: crate::dash::fmt::Zone::from_env(), writable: false, signin: None, service: false,
+    };
+    let fragments = crate::dash::fragments(&data, None, None);
+    let usage = fragments["usage"].as_str().unwrap();
+    assert!(usage.contains("525 of 41,756 requests"));
+    assert!(usage.contains("$65.75 not split by model"));
 }
 
 #[test]
