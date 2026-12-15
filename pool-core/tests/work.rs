@@ -404,3 +404,88 @@ fn a_root_under_the_other_provider_is_measured_there() {
     assert_eq!(live["unitsSoFar"].as_f64(), Some(0.25));
     assert_eq!(doc["providers"]["codex"]["advice"]["pendingUnknown"], 0);
 }
+
+fn priced(sid: &str, psid: Option<&str>, provider: &str, model: &str, usd: f64, units: f64, first: &str) -> Value {
+    json!({ "sid": sid, "psid": psid, "rootSid": sid, "provider": provider, "client": "claude-cli",
+        "firstAt": first, "lastAt": "2026-12-04T13:00:00Z", "apiEquivalentUsd": usd,
+        "usdByModel": { model: usd }, "quotaUnits": units })
+}
+
+/// Roles come from the pool's own records: the orchestrator is the session with subagents, and
+/// each subagent takes the kind its orchestrator declared just before starting it, on either
+/// provider, preferring a declaration of the model that served it.
+#[test]
+fn roles_split_orchestration_from_the_work_its_subagents_did() {
+    let u = json!({
+        "format": "session-usage/v1", "generatedAt": "2026-12-04T14:00:00Z", "from": "2026-11-20T14:00:00Z",
+        "sessions": [
+            priced("orch", None, "claude", "claude-opus-5-5", 10.0, 1.0, "2026-12-04T08:00:00Z"),
+            priced("impl", Some("orch"), "claude", "claude-fable-5-2", 20.0, 2.0, "2026-12-04T08:10:03Z"),
+            // Served by Codex, so the session report's rootSid is its own; psid still names orch.
+            priced("rev", Some("orch"), "codex", "gpt-6.2-sol", 5.0, 0.5, "2026-12-04T08:20:05Z"),
+            // Declared 20 seconds after it started.
+            priced("measure", Some("orch"), "claude", "claude-opus-5-5", 3.0, 0.3, "2026-12-04T09:00:00Z"),
+            // A subagent of a subagent, declared under the orchestrator.
+            priced("nested", Some("impl"), "claude", "claude-fable-5-2", 1.0, 0.1, "2026-12-04T08:30:00Z"),
+            priced("stray", Some("orch"), "claude", "claude-fable-5-2", 2.0, 0.2, "2026-12-04T12:00:00Z"),
+            // Codex threads: subagents share the session, so several kinds cannot be split.
+            priced("lane", None, "codex", "gpt-6.2-sol", 7.0, 0.7, "2026-12-04T09:00:00Z"),
+            priced("lane-2", None, "codex", "gpt-6.2-sol", 4.0, 0.4, "2026-12-04T09:00:00Z"),
+            priced("solo", None, "claude", "claude-opus-5-5", 6.0, 0.6, "2026-12-04T09:00:00Z"),
+        ]
+    });
+    let mut log = Vec::new();
+    let mut put = |input: Value, at: &str| { declare(&mut log, input, t(at)).unwrap(); };
+    put(json!({ "id": "coord", "project": "corten", "kind": "coordination", "provider": "claude", "rootSid": "orch" }), "2026-12-04T08:00:00Z");
+    put(json!({ "id": "i1", "project": "corten", "kind": "implementation", "provider": "claude", "model": "claude-fable-5-2", "rootSid": "orch" }), "2026-12-04T08:10:00Z");
+    put(json!({ "id": "r1", "project": "corten", "kind": "independent-review", "provider": "codex", "model": "gpt-6.2-sol", "rootSid": "orch" }), "2026-12-04T08:20:00Z");
+    // Nearer in time, but declared for another model: the review still wins.
+    put(json!({ "id": "b1", "project": "corten", "kind": "benchmark", "provider": "claude", "model": "claude-opus-5-5", "rootSid": "orch" }), "2026-12-04T08:20:04Z");
+    put(json!({ "id": "f1", "project": "corten", "kind": "fix-lane", "provider": "claude", "rootSid": "orch" }), "2026-12-04T08:29:58Z");
+    put(json!({ "id": "m1", "project": "corten", "kind": "measurement", "provider": "claude", "rootSid": "orch" }), "2026-12-04T09:00:20Z");
+    put(json!({ "id": "l1", "project": "chase-sets", "kind": "product-lane", "provider": "codex", "rootSid": "lane" }), "2026-12-04T09:00:00Z");
+    put(json!({ "id": "l2", "project": "chase-sets", "kind": "review", "provider": "codex", "rootSid": "lane" }), "2026-12-04T10:00:00Z");
+    put(json!({ "id": "l3", "project": "chase-sets", "kind": "product-lane", "provider": "codex", "rootSid": "lane-2" }), "2026-12-04T09:00:00Z");
+    let doc = work::build_advice(Some(&forecast()), Some(&u), &work::declarations(&log), now());
+    let roles = &doc["roles"];
+    let usd = |r: &str| roles["byRole"][r]["apiEquivalentUsd"].as_f64().unwrap();
+    assert_eq!(usd("orchestrator"), 10.0);
+    assert_eq!(usd("implementation"), 20.0 + 1.0 + 4.0);
+    assert_eq!(usd("review"), 5.0);
+    assert_eq!(usd("research"), 3.0);
+    assert_eq!(usd("unmatched"), 2.0);
+    assert_eq!(usd("mixed"), 7.0);
+    assert_eq!(usd("undeclared"), 6.0);
+    assert_eq!(usd("other"), 0.0);
+    assert_eq!(roles["byRole"]["review"]["units"]["codex"].as_f64(), Some(0.5));
+    assert_eq!(roles["byRole"]["implementation"]["units"]["claude"].as_f64(), Some(2.1));
+
+    let kinds = roles["byKind"].as_array().unwrap();
+    let kind = |k: &str| kinds.iter().find(|x| x["kind"] == k).map(|x| (x["role"].as_str().unwrap(), x["apiEquivalentUsd"].as_f64().unwrap()));
+    assert_eq!(kind("independent-review"), Some(("review", 5.0)));
+    assert_eq!(kind("fix-lane"), Some(("implementation", 1.0)));
+    assert_eq!(kind("product-lane"), Some(("implementation", 4.0)), "a mixed thread is not listed under one kind");
+    assert_eq!(kind("benchmark"), None);
+    assert_eq!(kinds[0]["kind"], "implementation", "costliest first");
+
+    let o = roles["orchestrators"].as_array().unwrap();
+    assert_eq!(o.len(), 1);
+    assert_eq!((o[0]["sid"].as_str(), o[0]["subagents"].as_u64(), o[0]["apiEquivalentUsd"].as_f64()), (Some("orch"), Some(5), Some(41.0)));
+    assert_eq!(o[0]["byRole"]["review"]["apiEquivalentUsd"].as_f64(), Some(5.0));
+    assert!(o[0]["byRole"].get("undeclared").is_none());
+}
+
+#[test]
+fn a_kinds_role_comes_from_its_words() {
+    use pool_core::roles::role_of_kind;
+    for (kind, role) in [
+        ("review", "review"), ("security-review", "review"), ("benchmark-repair-review", "review"), ("verification", "review"),
+        ("coordination", "orchestrator"),
+        ("benchmark", "research"), ("measurement", "research"), ("experiment", "research"), ("triage", "research"),
+        ("implementation", "implementation"), ("fix-lane", "implementation"), ("controller-lane", "implementation"),
+        ("product-lane", "implementation"), ("prototype", "implementation"), ("debug", "implementation"),
+        ("docs", "other"), ("writeup", "other"), ("design", "other"),
+    ] {
+        assert_eq!(role_of_kind(kind), role, "{kind}");
+    }
+}
