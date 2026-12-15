@@ -50,6 +50,7 @@ pub mod refresh;
 pub mod registry;
 pub mod supervise;
 pub mod resets;
+pub mod roles;
 pub mod routing;
 pub mod status;
 pub mod summary;

@@ -54,6 +54,9 @@ pub struct Declaration {
     pub started_at: f64,
     pub updated_at: f64,
     pub ended_at: Option<f64>,
+    /// When each event other than its end was written, in log order: an orchestrator declares
+    /// (or updates) work just before it starts the subagent that does it.
+    pub written_at: Vec<f64>,
 }
 
 fn text<'a>(v: &'a Value, k: &str, max: usize) -> Result<&'a str, String> {
@@ -134,6 +137,7 @@ fn apply(list: &mut Vec<Declaration>, index: &mut HashMap<String, usize>, e: &Va
                 started_at: at,
                 updated_at: at,
                 ended_at: None,
+                written_at: Vec::new(),
             });
             index.insert(id, list.len() - 1);
             list.len() - 1
@@ -148,8 +152,12 @@ fn apply(list: &mut Vec<Declaration>, index: &mut HashMap<String, usize>, e: &Va
     if let Some(v) = s("rootSid") { d.root_sid = Some(v); }
     if let Some(v) = s("row") { d.row = Some(v); }
     if let Some(v) = s("label") { d.label = Some(v); }
-    if e.get("ended") == Some(&Value::Bool(true)) && d.ended_at.is_none() {
-        d.ended_at = Some(at);
+    if e.get("ended") == Some(&Value::Bool(true)) {
+        if d.ended_at.is_none() {
+            d.ended_at = Some(at);
+        }
+    } else {
+        d.written_at.push(at);
     }
     d.updated_at = d.updated_at.max(at);
     Ok(i)
@@ -541,6 +549,7 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
             "sessionUsageAt": iso_or_null(usage_at),
         },
         "providers": providers,
+        "roles": crate::roles::build(sessions, declared),
         "notes": [
             "Advisory only: Agent Pools never refuses, delays or reserves work. Each dispatcher decides.",
             "mode burn: the forecast recommends using quota as fast as useful work allows until `until` (a Codex reset restarts its window, so draining before a redemption is the modeled best); ceilingUnitsPerHour is the model's ceiling, not a target.",
@@ -549,7 +558,8 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
             "mode idle: the schedule expects no quota until `until`. unknown: see reason; missing or stale data is not spare capacity.",
             "costs: per declared project, kind, model and effort, from ended work: root-session quota units over declared hours, including every subagent under that root. A root several declarations name gives no sample (sharedRootSamplesExcluded), nor does one with any session missing valid timestamps or active outside the declared run (rootOutsideRunSamplesExcluded). fitsInSpare and fitsInConservativeSpare are those spares divided by the median, for convenience.",
             "A lane may run under either provider's client whatever it declares: its usage is measured where its rootSid's sessions are (running[].rootProvider, in whose units unitsSoFar is), and a cost sample is listed under that provider.",
-            "Units are baseline weekly allowances within a provider, the forecast's units."
+            "Units are baseline weekly allowances within a provider, the forecast's units.",
+            "roles: the usage window's spend by role, from the pool's own records; agents report nothing. A session with subagents (sessions naming it as psid, on either provider) and no parent is an orchestrator, and all of its own spend counts as orchestrator spend, including work it did itself. A subagent takes the kind of the declaration under one of its ancestors written nearest its first request (10 minutes before to 30 seconds after; a declared model of another family counts a minute further), else it is unmatched. A session a declaration names as its rootSid takes that kind, or is mixed when its kinds have different roles (a Codex thread's subagents share its session, so it cannot be split). Other sessions are undeclared. A kind's role comes from words in it; byKind lists the kinds. apiEquivalentUsd compares across providers; units are each provider's own."
         ],
     })
 }

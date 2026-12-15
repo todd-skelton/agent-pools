@@ -403,6 +403,34 @@ stay keyed by the declared configuration: what dispatching it cost, switches inc
 declared projects and undeclared use (interactive threads, orchestrators, projects that do
 not declare). Units are the forecast's baseline weekly allowances.
 
+`roles` (`pool_core::roles`) divides the same window by what the spend did: orchestration,
+implementation, review, research, other, and what cannot be told apart. Agents report nothing
+for it. It is built from the session report and the declarations already held:
+
+1. A Claude subagent is a session naming its parent (`psid`) on whichever provider serves it.
+   Following `psid` across providers finds each session's ancestors; `rootSid` stops at a
+   provider boundary, so a GPT subagent of a Claude orchestrator is its own root there.
+2. A session with subagents and no parent is an `orchestrator`. All of its own spend counts,
+   including work it did itself instead of handing out.
+3. A subagent takes the kind of the declaration under one of its ancestors written (declared
+   or updated) nearest its first request, from 10 minutes before to 30 seconds after. A
+   declared model of another family counts a minute further, since a pooled agent can be
+   served by another model than it declared. With none in range it is `unmatched`.
+4. A session a declaration names as its own `rootSid` takes that kind; kinds of different roles
+   make it `mixed`. A Codex thread's subagents share its session, so a Codex thread that ran
+   several kinds cannot be split further.
+5. Any other session is `undeclared`.
+
+A kind's role comes from words in it (`review`, `audit` and `security` are review;
+`coordination` is orchestration; `benchmark`, `measurement`, `experiment` and `research` are
+research; `implementation`, `fix`, `lane` and `prototype` are implementation; anything else is
+other). `byKind` lists each declared kind with its role so the grouping can be checked, and
+`orchestrators` lists the ten costliest orchestrators with their subagents' spend by role.
+`apiEquivalentUsd` compares across providers; `units` are each provider's own. Checked on
+2026-12-15 against two orchestrators' Claude Code subagent transcripts: 99% of their subagent
+spend matched a declaration, and where a subagent's own description disagreed with its matched
+kind, the description was usually the misleading one ("#3223 review fixes" is implementation).
+
 #### Prompt cache
 
 The value report's `cache` section (`pool_core::cache`) measures how much of each request's
