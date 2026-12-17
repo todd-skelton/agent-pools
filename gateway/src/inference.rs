@@ -6,7 +6,7 @@
 //!
 //! | Route | Answer |
 //! |---|---|
-//! | `POST /v1/responses`, `/v1/responses/compact` | the pool's answer, streamed; the body checked (size, zstd, JSON with a `model`) first |
+//! | `POST /v1/responses`, `/v1/responses/compact`, `/v1/images/generations`, `/v1/images/edits` | the pool's answer, streamed; the body checked (size, zstd and JSON) first |
 //! | `GET /v1/responses` (WebSocket) | a socket whose text frames go to the pool's socket, each admitted again |
 //! | `GET /health` | counters |
 //!
@@ -157,6 +157,12 @@ pub mod url {
 
     #[route("/v1/responses/compact", post = http)]
     pub struct Compact;
+
+    #[route("/v1/images/generations", post = http)]
+    pub struct ImageGenerations;
+
+    #[route("/v1/images/edits", post = http)]
+    pub struct ImageEdits;
 }
 
 /// `reply(res, status)`: `{"error":{"message":"Inference relay HTTP <status>","type":"relay_error"}}`.
@@ -174,6 +180,11 @@ fn reply(status: StatusCode) -> Out {
 fn valid_body(data: &[u8]) -> bool {
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(data) else { return false };
     body.get("model").and_then(Value::as_str).is_some_and(|m| !m.is_empty() && m.encode_utf16().count() <= 128)
+}
+
+/// Image tools may omit `model`; the Codex provider supplies its account's default image model.
+fn valid_image_body(data: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(data).is_ok_and(|value| value.is_object())
 }
 
 /// Whether an error is a refused connect anywhere in its chain: the pool never got the request.
@@ -458,11 +469,16 @@ async fn http(State(inf): State<Inf>, peer: Option<ClientIp>, req: Request) -> O
     } else if encoding != "identity" && !encoding.is_empty() {
         return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    if !valid_body(&body) {
+    let route = parts.uri.path().to_string();
+    let valid = if matches!(route.as_str(), "/v1/images/generations" | "/v1/images/edits") {
+        valid_image_body(&body)
+    } else {
+        valid_body(&body)
+    };
+    if !valid {
         return reply(StatusCode::BAD_REQUEST);
     }
     let deadline = tokio::time::Instant::now() + c.stream_timeout;
-    let route = parts.uri.path().to_string();
     inf.0.counters.http_requests.fetch_add(1, Ordering::SeqCst);
     inf.emit("inference-request", json!({ "transport": "http", "route": route }));
     let url = inf.0.pool.http(&route);

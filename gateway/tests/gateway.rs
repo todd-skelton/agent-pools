@@ -328,6 +328,49 @@ async fn image_endpoints_reach_the_pool_with_the_pool_key_only() {
 }
 
 #[tokio::test]
+async fn bearer_prefixed_x_api_key_is_the_machine_credential() {
+    let f = fixture().await;
+    let r = f
+        .call(
+            "POST",
+            "/v1/responses",
+            &[("x-api-key", &format!("Bearer {MACHINE_KEY}")), ("authorization", "Bearer chatgpt-access-token")],
+            Some("{}"),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let got = f.pool_seen().pop().unwrap();
+    assert_eq!(got.headers["x-api-key"], POOL_KEY);
+    assert!(!got.headers.contains_key("authorization"));
+    for value in ["Bearer wrong", "Bearer ", "Basic x", "Bearerx"] {
+        assert_eq!(f.call("POST", "/v1/responses", &[("x-api-key", value)], Some("{}")).await.status, 401, "{value}");
+    }
+}
+
+/// Codex's hosted image tool uses the same machine credentials as Responses. Its ChatGPT sign-in
+/// is local to the client and must not be forwarded to the pool's accounts.
+#[tokio::test]
+async fn image_endpoints_reach_the_pool_without_forwarding_chatgpt_auth() {
+    let f = fixture().await;
+    for path in ["/v1/images/generations", "/v1/images/edits"] {
+        let r = f
+            .call(
+                "POST",
+                path,
+                &[("x-api-key", MACHINE_KEY), ("authorization", "Bearer chatgpt-access-token"), ("content-type", "application/json")],
+                Some(r#"{"model":"gpt-image-1.5","prompt":"a red dot"}"#),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        let got = f.pool_seen().pop().unwrap();
+        assert_eq!(got.path, path);
+        assert_eq!(got.headers["x-api-key"], POOL_KEY);
+        assert!(!got.headers.contains_key("authorization"));
+    }
+    assert_eq!(f.call("POST", "/v1/images/variations", &[("x-api-key", MACHINE_KEY)], Some("{}")).await.status, 404);
+}
+
+#[tokio::test]
 async fn missing_wrong_pool_and_removed_keys_are_refused_before_the_pool() {
     let f = fixture().await;
     for headers in [vec![], vec![("x-api-key", "wrong")], vec![("x-api-key", POOL_KEY)], vec![("authorization", "Bearer wrong")]] {

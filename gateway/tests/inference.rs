@@ -170,7 +170,7 @@ where
 #[tokio::test]
 async fn http_inference_and_compaction_preserve_bodies_and_separate_credentials() {
     let (r, seen) = fixture(None, |_| {}).await;
-    for route in ["/v1/responses", "/v1/responses/compact"] {
+    for route in ["/v1/responses", "/v1/responses/compact", "/v1/images/generations", "/v1/images/edits"] {
         let res = r
             .post(route, BODY, &[("chatgpt-account-id", "private"), ("cookie", "secret"), ("x-api-key", "attacker"), ("session_id", "fixture-thread")])
             .await;
@@ -185,6 +185,17 @@ async fn http_inference_and_compaction_preserve_bodies_and_separate_credentials(
             assert!(!got.headers.contains_key(k), "{k}");
         }
     }
+}
+
+#[tokio::test]
+async fn image_generation_accepts_a_provider_default_model() {
+    let (r, seen) = fixture(None, |_| {}).await;
+    let res = r.post("/v1/images/generations", r#"{"prompt":"a red dot"}"#, &[]).await;
+    assert_eq!(res.status(), 200);
+    res.text().await.unwrap();
+    let got = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(got.path, "/v1/images/generations");
+    assert_eq!(got.body, r#"{"prompt":"a red dot"}"#);
 }
 
 #[tokio::test]
@@ -251,7 +262,7 @@ async fn wrong_credentials_browsers_hosts_and_other_routes_fail_closed() {
     // A name Corten answers to (`localhost`, without TLS) is the relay's to refuse.
     let localhost = format!("localhost:{}", r.port);
     assert_eq!(r.post("/v1/responses", BODY, &[("host", &localhost)]).await.status(), 403);
-    for (path, ok) in [("/v1/responses?target=elsewhere", [404]), ("/backend-api/wham/usage", [404]), ("/v1/models", [404]), ("/v1/responses/other", [404])] {
+    for (path, ok) in [("/v1/responses?target=elsewhere", [404]), ("/backend-api/wham/usage", [404]), ("/v1/models", [404]), ("/v1/responses/other", [404]), ("/v1/images/variations", [404])] {
         let status = r.post(path, BODY, &[]).await.status().as_u16();
         assert!(ok.contains(&status), "{path}: {status}");
     }

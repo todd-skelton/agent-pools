@@ -5,7 +5,7 @@
 //!
 //! | Route | Who | Answer |
 //! |---|---|---|
-//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key |
+//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -407,7 +407,7 @@ pub mod v1 {
     #[route("/v1/chat/completions", post = inference)]
     pub struct ChatCompletions;
 
-    /// Codex's image generation tool (with a ChatGPT sign-in) posts here, beside ase_url.
+    /// Codex's hosted image tool uses the images endpoints beside the responses endpoint.
     #[route("/v1/images/generations", post = inference)]
     pub struct ImageGenerations;
 
