@@ -66,11 +66,13 @@ fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
 }
 
 /// Each OpenAI picker choice's auto-compact window, keyed by its `pool--<model>--<effort>` id as
-/// `modelSettings` names it. Claude Code knows nothing of an OpenAI model's window (it assumes
-/// 1M for an id it does not recognize), so without this a GPT session runs far past its real
-/// window before compacting. Claude choices are left to Claude Code's own per-model default:
-/// it reads a `pool--claude-…` entry as the Claude model's own, so writing one would also set
-/// the window of that model used directly.
+/// `modelSettings` names it, and by the plain model id too (`--model gpt-…`, `/model gpt-…`
+/// and the pool subagents' `model:` reach the splitter that way). Claude Code knows nothing of
+/// an OpenAI model's window (it assumes 1M for an id it does not recognize, or the profile's
+/// own `autoCompactWindow`), so without this a GPT session runs far past its real window before
+/// compacting. Claude choices are left to Claude Code's own per-model default: it reads a
+/// `pool--claude-…` entry as the Claude model's own, so writing one would also set the window
+/// of that model used directly.
 fn compact_windows(catalog: &Catalog) -> BTreeMap<String, u64> {
     let windows: BTreeMap<&str, u64> = catalog
         .models
@@ -78,16 +80,15 @@ fn compact_windows(catalog: &Catalog) -> BTreeMap<String, u64> {
         .filter(|m| m.provider == "openai")
         .filter_map(|m| Some((m.id.as_str(), m.auto_compact_window?)))
         .collect();
-    catalog.picker()["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|o| {
-            let id = o["model"].as_str()?;
-            let model = id.strip_prefix("pool--")?.rsplit_once("--")?.0;
-            Some((id.to_string(), *windows.get(model)?))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for option in catalog.picker()["options"].as_array().into_iter().flatten() {
+        let Some(id) = option["model"].as_str() else { continue };
+        let Some(model) = id.strip_prefix("pool--").and_then(|rest| rest.rsplit_once("--")).map(|(model, _)| model) else { continue };
+        let Some(&window) = windows.get(model) else { continue };
+        out.insert(id.to_string(), window);
+        out.insert(model.to_string(), window);
+    }
+    out
 }
 
 /// `settings.modelSettings[id].autoCompactWindow`.
@@ -594,6 +595,9 @@ mod tests {
         let model_settings = applied["modelSettings"].as_object().unwrap();
         assert_eq!(model_settings["pool--gpt-test--medium"], json!({"autoCompactWindow":272000}));
         assert_eq!(model_settings["pool--gpt-test--high"], json!({"autoCompactWindow":272000}));
+        // The plain id (`--model gpt-test`, a subagent's `model:`) gets the same window, once.
+        assert_eq!(model_settings["gpt-test"], json!({"autoCompactWindow":272000}));
+        assert_eq!(model_settings.len(), 4);
         // Claude choices keep Claude Code's own per-model default; the user's entry is kept.
         assert!(!model_settings.keys().any(|k| k.contains("claude-test")));
         assert_eq!(model_settings["claude-opus-5-5"], json!({"effortLevel":"high"}));
@@ -601,6 +605,7 @@ mod tests {
         let wider = windowed().with_auto_compact(&AutoCompact { openai: 300_000, anthropic: 400_000 });
         install(&profile, &config, Some(wider.clone())).unwrap();
         assert_eq!(read()["modelSettings"]["pool--gpt-test--high"]["autoCompactWindow"], 300000);
+        assert_eq!(read()["modelSettings"]["gpt-test"]["autoCompactWindow"], 300000);
         // `/autocompact 500k` on one choice is the user's from then on.
         let mut edited = read();
         edited["modelSettings"]["pool--gpt-test--high"]["autoCompactWindow"] = json!(500000);
