@@ -129,6 +129,63 @@ async fn model_catalog_requires_machine_auth_and_never_relays_private_registry_d
 }
 
 #[tokio::test]
+async fn the_catalog_carries_auto_compact_windows_only_when_asked() {
+    let f = fixture_with(sse_pool(), json_service(), |c| {
+        c.model_catalog = Arc::new(|| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
+            "gpt-fixture":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]},
+            "claude-fixture":{"role":"current","provider":"claude","efforts":["low"],"admittedEfforts":["low"]}
+        }})));
+        c.auto_compact = Arc::new(|| pools_gateway::model_catalog::AutoCompact { openai: 272_000, anthropic: 450_000 });
+    }).await;
+    // Clients that predate the field refuse unknown fields, so a plain request never gets it.
+    let plain = f.call("GET", "/v1/agent-pools/models", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!(plain.status, 200);
+    assert!(!plain.body.contains("autoCompactWindow"));
+    let r = f.call("GET", "/v1/agent-pools/models?autoCompact=1", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!(r.status, 200);
+    let catalog: pools_gateway::model_catalog::Catalog = serde_json::from_str(&r.body).unwrap();
+    catalog.validate().unwrap();
+    let window = |id: &str| catalog.models.iter().find(|m| m.id == id).unwrap().auto_compact_window;
+    assert_eq!(window("gpt-fixture"), Some(272_000));
+    assert_eq!(window("claude-fixture"), Some(450_000));
+}
+
+#[tokio::test]
+async fn codex_model_lists_gain_the_pool_auto_compact_limits() {
+    let pool: Handler = Arc::new(|s| {
+        let codex = s.path.contains("client_version=");
+        let body = if codex {
+            json!({"models":[
+                {"slug":"gpt-6.3-astra","context_window":272000,"auto_compact_token_limit":null},
+                {"slug":"claude-opus-5-5","context_window":1000000,"auto_compact_token_limit":null},
+                {"slug":"gpt-7-test","auto_compact_token_limit":123456}
+            ]})
+        } else {
+            json!({"object":"list","data":[{"id":"gpt-6.3-astra"}]})
+        };
+        Response::builder().header("content-type", "application/json").header("set-cookie", "private=1").body(Body::from(body.to_string())).unwrap()
+    });
+    let f = fixture_with(pool, json_service(), |_| {}).await;
+    let r = f.call("GET", "/v1/models?client_version=0.179.0", &[("x-api-key", MACHINE_KEY), ("accept-encoding", "gzip")], None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!r.headers.contains_key("set-cookie"));
+    let list: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(list["models"][0]["auto_compact_token_limit"], 272000);
+    assert_eq!(list["models"][1]["auto_compact_token_limit"], 400000);
+    assert_eq!(list["models"][2]["auto_compact_token_limit"], 123456);
+    let seen = f.pool_seen();
+    assert_eq!(seen[0].path, "/v1/models?client_version=0.179.0");
+    assert!(seen[0].headers.get("accept-encoding").is_none());
+    assert_eq!(seen[0].headers.get("x-api-key").and_then(|v| v.to_str().ok()), Some(POOL_KEY));
+    // Any other model list passes as it came.
+    let other = f.call("GET", "/v1/models", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!(other.status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&other.body).unwrap(), json!({"object":"list","data":[{"id":"gpt-6.3-astra"}]}));
+    let request = f.events.lock().unwrap().iter().filter(|(k, _)| k == "public-request").count();
+    assert_eq!(request, 2);
+}
+
+#[tokio::test]
 async fn a_machine_host_serves_the_machine_api_only() {
     let f = fixture_with(sse_pool(), json_service(), |c| {
         c.machine_hosts = vec!["pool.tailnet.test".into()];

@@ -2,7 +2,7 @@
 //! No login, workspace trust, tool permission or selected/default model is changed here.
 use super::private;
 use futures_util::StreamExt;
-use pools_gateway::model_catalog::Catalog;
+use pools_gateway::model_catalog::{AutoCompact, Catalog};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -54,14 +54,82 @@ fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
             .filter(|e| LEVELS.contains(&e.as_str()))
         {
             let name = format!("pool-{}-{effort}", names[model.id.as_str()]);
+            let window = model.auto_compact_window.map(|n| format!("autoCompactWindow: {n}\n")).unwrap_or_default();
             let text = format!(
-                "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named.\nmodel: {}\neffort: {effort}\n---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
+                "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named.\nmodel: {}\neffort: {effort}\n{window}---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
                 model.provider, model.id, model.id, model.provider, model.id
             );
             files.insert(format!("{name}.md"), text);
         }
     }
     files
+}
+
+/// Each OpenAI picker choice's auto-compact window, keyed by its `pool--<model>--<effort>` id as
+/// `modelSettings` names it. Claude Code knows nothing of an OpenAI model's window (it assumes
+/// 1M for an id it does not recognize), so without this a GPT session runs far past its real
+/// window before compacting. Claude choices are left to Claude Code's own per-model default:
+/// it reads a `pool--claude-…` entry as the Claude model's own, so writing one would also set
+/// the window of that model used directly.
+fn compact_windows(catalog: &Catalog) -> BTreeMap<String, u64> {
+    let windows: BTreeMap<&str, u64> = catalog
+        .models
+        .iter()
+        .filter(|m| m.provider == "openai")
+        .filter_map(|m| Some((m.id.as_str(), m.auto_compact_window?)))
+        .collect();
+    catalog.picker()["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let id = o["model"].as_str()?;
+            let model = id.strip_prefix("pool--")?.rsplit_once("--")?.0;
+            Some((id.to_string(), *windows.get(model)?))
+        })
+        .collect()
+}
+
+/// `settings.modelSettings[id].autoCompactWindow`.
+fn saved_window<'a>(settings: &'a Value, id: &str) -> Option<&'a Value> {
+    settings.get("modelSettings")?.get(id)?.get("autoCompactWindow")
+}
+
+/// Brings the windows this provisioning owns in `settings.modelSettings` from `owned` to
+/// `desired` and answers the ones it owns afterwards. A window the user changed or set
+/// (through `/autocompact` or by hand) is theirs: it is never changed or removed. An entry
+/// left empty is removed, and `modelSettings` too when it was not there before.
+fn reconcile_windows(settings: &mut Value, owned: &BTreeMap<String, u64>, desired: &BTreeMap<String, u64>, had_model_settings: bool) -> std::io::Result<BTreeMap<String, u64>> {
+    if settings.get("modelSettings").is_some_and(|m| !m.is_object()) {
+        return Err(invalid("Claude settings modelSettings must be an object; left untouched"));
+    }
+    let mut kept = BTreeMap::new();
+    for (id, value) in owned {
+        if saved_window(settings, id) != Some(&json!(value)) {
+            continue;
+        }
+        let entries = settings["modelSettings"].as_object_mut().unwrap();
+        let entry = entries.get_mut(id).and_then(Value::as_object_mut).unwrap();
+        entry.remove("autoCompactWindow");
+        if entry.is_empty() {
+            entries.remove(id);
+        }
+    }
+    for (id, value) in desired {
+        if saved_window(settings, id).is_some() {
+            continue;
+        }
+        let root = settings.as_object_mut().unwrap();
+        let entries = root.entry("modelSettings").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        let entry = entries.entry(id.clone()).or_insert_with(|| json!({}));
+        let Some(entry) = entry.as_object_mut() else { continue };
+        entry.insert("autoCompactWindow".into(), json!(value));
+        kept.insert(id.clone(), *value);
+    }
+    if !had_model_settings && settings.get("modelSettings").is_some_and(|m| m.as_object().is_some_and(serde_json::Map::is_empty)) {
+        settings.as_object_mut().unwrap().remove("modelSettings");
+    }
+    Ok(kept)
 }
 
 fn owned_file(name: &str) -> bool {
@@ -110,7 +178,7 @@ pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
         .map_err(|_| invalid("Catalog client unavailable"))?;
     let response = http
         .get(format!(
-            "{}/v1/agent-pools/models",
+            "{}/v1/agent-pools/models?autoCompact=1",
             origin.trim_end_matches('/')
         ))
         .bearer_auth(key)
@@ -129,7 +197,9 @@ pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid pool model catalog"))
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid pool model catalog"))?;
+    // A gateway that predates the windows sends none; the defaults stand in.
+    Ok(catalog.fill_auto_compact(&AutoCompact::default()))
 }
 
 pub(crate) fn parse(path: &Path) -> std::io::Result<Catalog> {
@@ -165,7 +235,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     let catalog = match args.get(3) {
-        Some(path) => parse(Path::new(path))?,
+        Some(path) => parse(Path::new(path))?.fill_auto_compact(&AutoCompact::default()),
         None => fetch(profile).await?,
     };
     catalog.validate().map_err(invalid)?;
@@ -289,10 +359,22 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         },
         |s| (s["hadPicker"] == true, s["previousPicker"].clone()),
     );
+    // The auto-compact windows a previous run wrote, and whether `modelSettings` was there
+    // before the first one (a state from before windows were managed has neither).
+    let owned_windows: BTreeMap<String, u64> = previous
+        .as_ref()
+        .and_then(|s| s["autoCompactWindows"].as_object())
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect())
+        .unwrap_or_default();
+    let had_model_settings = previous
+        .as_ref()
+        .and_then(|s| s["hadModelSettings"].as_bool())
+        .unwrap_or_else(|| settings.get("modelSettings").is_some());
     let next_state = if let Some(catalog) = &catalog {
         settings["modelPicker"] = catalog.picker();
+        let windows = reconcile_windows(&mut settings, &owned_windows, &compact_windows(catalog), had_model_settings)?;
         Some(
-            json!({"schema":"agent-pools-claude-model-settings/v1","configDirectory":config.to_string_lossy(),"hadPicker":had_picker,"previousPicker":old_picker,"appliedPicker":settings["modelPicker"],"files":desired}),
+            json!({"schema":"agent-pools-claude-model-settings/v1","configDirectory":config.to_string_lossy(),"hadPicker":had_picker,"previousPicker":old_picker,"appliedPicker":settings["modelPicker"],"files":desired,"autoCompactWindows":windows,"hadModelSettings":had_model_settings}),
         )
     } else {
         if previous.is_none() {
@@ -303,6 +385,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         } else {
             settings.as_object_mut().unwrap().remove("modelPicker");
         }
+        reconcile_windows(&mut settings, &owned_windows, &BTreeMap::new(), had_model_settings)?;
         None
     };
     private::directory(profile)?;
@@ -477,6 +560,83 @@ mod tests {
         ));
         assert!(!managed(&profile));
         assert!(!profile.exists());
+    }
+
+    fn windowed() -> Catalog {
+        Catalog::from_registry(&json!({"models":{
+            "gpt-test":{"role":"current","provider":"codex","efforts":["medium","high"],"admittedEfforts":["medium","high"]},
+            "claude-test-5":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]}}}))
+        .with_auto_compact(&AutoCompact::default())
+    }
+
+    #[test]
+    fn agents_carry_their_auto_compact_window() {
+        let files = agents(&windowed());
+        assert!(files["pool-gpt-test-high.md"].contains("model: gpt-test\neffort: high\nautoCompactWindow: 272000\n---\n"));
+        assert!(files["pool-test-high.md"].contains("model: claude-test-5\neffort: high\nautoCompactWindow: 400000\n---\n"));
+        // A catalog without windows writes the frontmatter as before.
+        let plain = agents(&Catalog::from_registry(&json!({"models":{"gpt-test":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]}}})));
+        assert!(!plain["pool-gpt-test-high.md"].contains("autoCompactWindow"));
+    }
+
+    #[test]
+    fn openai_choices_get_a_window_the_user_can_still_change() {
+        let root = std::env::temp_dir().join(format!("claude-model-windows-{}", uuid::Uuid::new_v4().simple()));
+        let profile = root.join("client");
+        let config = root.join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        let settings = json!({"model":"original","modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}});
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        install(&profile, &config, Some(windowed())).unwrap();
+        let read = || crate::live::read_json(&config.join("settings.json")).unwrap();
+        let applied = read();
+        let model_settings = applied["modelSettings"].as_object().unwrap();
+        assert_eq!(model_settings["pool--gpt-test--medium"], json!({"autoCompactWindow":272000}));
+        assert_eq!(model_settings["pool--gpt-test--high"], json!({"autoCompactWindow":272000}));
+        // Claude choices keep Claude Code's own per-model default; the user's entry is kept.
+        assert!(!model_settings.keys().any(|k| k.contains("claude-test")));
+        assert_eq!(model_settings["claude-opus-5-5"], json!({"effortLevel":"high"}));
+        // A new window from the pool replaces the one written before.
+        let wider = windowed().with_auto_compact(&AutoCompact { openai: 300_000, anthropic: 400_000 });
+        install(&profile, &config, Some(wider.clone())).unwrap();
+        assert_eq!(read()["modelSettings"]["pool--gpt-test--high"]["autoCompactWindow"], 300000);
+        // `/autocompact 500k` on one choice is the user's from then on.
+        let mut edited = read();
+        edited["modelSettings"]["pool--gpt-test--high"]["autoCompactWindow"] = json!(500000);
+        edited["modelSettings"]["pool--gpt-test--high"]["effortLevel"] = json!("high");
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&edited).unwrap()).unwrap();
+        install(&profile, &config, Some(windowed())).unwrap();
+        let after = read();
+        assert_eq!(after["modelSettings"]["pool--gpt-test--high"], json!({"autoCompactWindow":500000,"effortLevel":"high"}));
+        assert_eq!(after["modelSettings"]["pool--gpt-test--medium"]["autoCompactWindow"], 272000);
+        // Disable removes only the windows it wrote, and keeps the user's.
+        install(&profile, &config, None).unwrap();
+        let restored = read();
+        assert!(restored.get("modelPicker").is_none());
+        assert_eq!(restored["modelSettings"], json!({"claude-opus-5-5":{"effortLevel":"high"},"pool--gpt-test--high":{"autoCompactWindow":500000,"effortLevel":"high"}}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_settings_added_only_for_windows_are_removed_on_disable() {
+        let root = std::env::temp_dir().join(format!("claude-model-windows-{}", uuid::Uuid::new_v4().simple()));
+        let profile = root.join("client");
+        let config = root.join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        let settings = json!({"model":"original"});
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        install(&profile, &config, Some(windowed())).unwrap();
+        assert!(crate::live::read_json(&config.join("settings.json")).unwrap()["modelSettings"].is_object());
+        install(&profile, &config, None).unwrap();
+        assert_eq!(crate::live::read_json(&config.join("settings.json")).unwrap(), settings);
+        // A `modelSettings` that is not an object is the user's problem to fix, never overwritten.
+        let broken = json!({"modelSettings":"oops"});
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&broken).unwrap()).unwrap();
+        assert!(install(&profile, &config, Some(windowed())).is_err());
+        assert_eq!(crate::live::read_json(&config.join("settings.json")).unwrap(), broken);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

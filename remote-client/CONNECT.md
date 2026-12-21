@@ -153,6 +153,10 @@ Notes:
    `-KeepDefaultProvider` avoids that, at the cost of choosing the pool per chat.
 3. Codex's model picker uses its bundled catalog. Pool models outside it (for example Claude models
    through the Responses API) can still be selected by exact id with `-m`.
+4. When Codex reads the pool's model list, each model compacts on the pool's per-provider policy
+   (OpenAI models at 272K, Claude models at 400K by default); see `Auto-compact windows` in the
+   [README](../README.md#auto-compact-windows). A `model_catalog_json` file or a
+   `model_auto_compact_token_limit` in `config.toml` replaces it.
 
 ## 4. Claude Code (Windows)
 

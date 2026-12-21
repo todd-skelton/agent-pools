@@ -10,6 +10,82 @@ const EFFORTS: &[&str] = &[
 const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const SELECTION_PREFIX: &str = "pool--";
 
+/// When clients compact a pooled conversation, in tokens, by provider. Codex takes it as a
+/// model's `auto_compact_token_limit` (it compacts at the smaller of that and 90% of the context
+/// window); Claude Code as the model's `autoCompactWindow` (it compacts a little below it). The
+/// defaults follow the providers: Codex's 272K window for OpenAI models, and Claude Code's 400K
+/// for current 1M-context Claude models. The pool host overrides them in `state/install.json`
+/// `autoCompactWindows`; update them there when a provider changes its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoCompact {
+    pub openai: u64,
+    pub anthropic: u64,
+}
+
+impl Default for AutoCompact {
+    fn default() -> Self {
+        Self { openai: 272_000, anthropic: 400_000 }
+    }
+}
+
+impl AutoCompact {
+    /// Claude Code's smallest auto-compact window.
+    pub const MIN: u64 = 100_000;
+    pub const MAX: u64 = 10_000_000;
+
+    /// `{"openai": n, "anthropic": n}`; a missing or out-of-range value keeps its default.
+    pub fn from_settings(value: Option<&Value>) -> Self {
+        let defaults = Self::default();
+        let pick = |key: &str, default: u64| {
+            value
+                .and_then(|v| v.get(key))
+                .and_then(Value::as_u64)
+                .filter(|n| (Self::MIN..=Self::MAX).contains(n))
+                .unwrap_or(default)
+        };
+        Self { openai: pick("openai", defaults.openai), anthropic: pick("anthropic", defaults.anthropic) }
+    }
+
+    /// The window for a catalog provider (`openai`, `anthropic`).
+    pub fn for_provider(&self, provider: &str) -> Option<u64> {
+        match provider {
+            "openai" => Some(self.openai),
+            "anthropic" => Some(self.anthropic),
+            _ => None,
+        }
+    }
+
+    /// The window for a raw model id, by its name: `claude-*` is Anthropic's, `gpt-*` and
+    /// `codex-*` OpenAI's. Any other id gets none.
+    pub fn for_model_id(&self, id: &str) -> Option<u64> {
+        if id.starts_with("claude-") {
+            Some(self.anthropic)
+        } else if id.starts_with("gpt-") || id.starts_with("codex-") {
+            Some(self.openai)
+        } else {
+            None
+        }
+    }
+
+    /// Codex's model list (`{"models": [...]}`, as `GET /v1/models?client_version=` answers
+    /// it) with `auto_compact_token_limit` set on each model that has none of its own. `None`
+    /// when the body is not such a list or nothing changed.
+    pub fn codex_model_list(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let mut doc: Value = serde_json::from_slice(body).ok()?;
+        let mut changed = false;
+        for model in doc.get_mut("models")?.as_array_mut()? {
+            let Some(entry) = model.as_object_mut() else { continue };
+            if entry.get("auto_compact_token_limit").is_some_and(|v| !v.is_null()) {
+                continue;
+            }
+            let Some(limit) = entry.get("slug").and_then(Value::as_str).and_then(|id| self.for_model_id(id)) else { continue };
+            entry.insert("auto_compact_token_limit".into(), json!(limit));
+            changed = true;
+        }
+        if changed { serde_json::to_vec(&doc).ok() } else { None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Model {
@@ -17,6 +93,11 @@ pub struct Model {
     pub provider: String,
     pub efforts: Vec<String>,
     pub admitted_efforts: Vec<String>,
+    /// When a client should compact a conversation on this model, in tokens. Only a catalog
+    /// asked for with `?autoCompact=1` carries it, so clients that predate it still parse
+    /// the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,10 +168,30 @@ impl Catalog {
                     provider: provider.into(),
                     efforts,
                     admitted_efforts,
+                    auto_compact_window: None,
                 });
             }
         }
         catalog
+    }
+
+    /// Each model's auto-compact window from `policy`, by its provider.
+    pub fn with_auto_compact(mut self, policy: &AutoCompact) -> Self {
+        for model in &mut self.models {
+            model.auto_compact_window = policy.for_provider(&model.provider);
+        }
+        self
+    }
+
+    /// `policy`'s window for each model the catalog gave none (one from a gateway that predates
+    /// the field).
+    pub fn fill_auto_compact(mut self, policy: &AutoCompact) -> Self {
+        for model in &mut self.models {
+            if model.auto_compact_window.is_none() {
+                model.auto_compact_window = policy.for_provider(&model.provider);
+            }
+        }
+        self
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -119,6 +220,9 @@ impl Catalog {
                     .admitted_efforts
                     .iter()
                     .any(|e| !model.efforts.contains(e))
+                || model
+                    .auto_compact_window
+                    .is_some_and(|n| !(AutoCompact::MIN..=AutoCompact::MAX).contains(&n))
             {
                 return Err("Invalid model capabilities");
             }
@@ -338,5 +442,63 @@ mod tests {
         ] {
             assert!(c.annotate(&mut json!({"model":id})).is_err());
         }
+    }
+
+    #[test]
+    fn auto_compact_defaults_follow_the_providers_and_settings_override_them() {
+        let defaults = AutoCompact::default();
+        assert_eq!((defaults.openai, defaults.anthropic), (272_000, 400_000));
+        assert_eq!(AutoCompact::from_settings(None), defaults);
+        let set = AutoCompact::from_settings(Some(&json!({"openai":300000,"anthropic":500000})));
+        assert_eq!((set.openai, set.anthropic), (300_000, 500_000));
+        // A value Claude Code would refuse, or one that is not a count, keeps its default.
+        let bad = AutoCompact::from_settings(Some(&json!({"openai":50000,"anthropic":"1M"})));
+        assert_eq!(bad, defaults);
+        assert_eq!(defaults.for_model_id("claude-opus-5-5"), Some(400_000));
+        assert_eq!(defaults.for_model_id("gpt-6.2-sol"), Some(272_000));
+        assert_eq!(defaults.for_model_id("codex-auto-review"), Some(272_000));
+        assert_eq!(defaults.for_model_id("gemini-3-pro"), None);
+    }
+
+    #[test]
+    fn codex_model_list_gains_a_limit_only_where_the_model_has_none() {
+        let list = json!({"models":[
+            {"slug":"gpt-6.3-astra","context_window":272000,"auto_compact_token_limit":null},
+            {"slug":"claude-opus-5-5","context_window":1000000},
+            {"slug":"gpt-7-test","auto_compact_token_limit":123456},
+            {"slug":"gemini-3-pro","auto_compact_token_limit":null}
+        ],"etag":"kept"});
+        let out: Value = serde_json::from_slice(&AutoCompact::default().codex_model_list(&serde_json::to_vec(&list).unwrap()).unwrap()).unwrap();
+        assert_eq!(out["models"][0]["auto_compact_token_limit"], 272000);
+        assert_eq!(out["models"][1]["auto_compact_token_limit"], 400000);
+        assert_eq!(out["models"][2]["auto_compact_token_limit"], 123456);
+        assert!(out["models"][3]["auto_compact_token_limit"].is_null());
+        assert_eq!(out["etag"], "kept");
+        assert_eq!(out["models"][1]["context_window"], 1000000);
+        // Nothing to change, or not a Codex list: left as it came.
+        assert!(AutoCompact::default().codex_model_list(&serde_json::to_vec(&out).unwrap()).is_none());
+        assert!(AutoCompact::default().codex_model_list(br#"{"data":[{"id":"gpt-6.3-astra"}]}"#).is_none());
+        assert!(AutoCompact::default().codex_model_list(b"not json").is_none());
+    }
+
+    #[test]
+    fn catalog_windows_are_serialized_only_when_asked_for() {
+        let plain = Catalog::from_registry(&registry());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("autoCompactWindow"));
+        let windows = plain.clone().with_auto_compact(&AutoCompact::default());
+        windows.validate().unwrap();
+        let text = serde_json::to_string(&windows).unwrap();
+        let parsed: Catalog = serde_json::from_str(&text).unwrap();
+        let by_id = |id: &str| parsed.models.iter().find(|m| m.id == id).unwrap().auto_compact_window;
+        assert_eq!(by_id("gpt-fixture"), Some(272_000));
+        assert_eq!(by_id("claude-fixture"), Some(400_000));
+        // A catalog from a gateway that predates the windows gets the defaults; one with its
+        // own keeps them.
+        let filled = plain.fill_auto_compact(&AutoCompact { openai: 111_111, anthropic: 222_222 });
+        assert_eq!(filled.models.iter().find(|m| m.id == "gpt-fixture").unwrap().auto_compact_window, Some(111_111));
+        assert_eq!(parsed.fill_auto_compact(&AutoCompact { openai: 111_111, anthropic: 222_222 }).models, windows.models);
+        let mut too_small = windows;
+        too_small.models[0].auto_compact_window = Some(1_000);
+        assert!(too_small.validate().is_err());
     }
 }
