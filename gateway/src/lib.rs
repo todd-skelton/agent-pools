@@ -5,7 +5,8 @@
 //!
 //! | Route | Who | Answer |
 //! |---|---|---|
-//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key |
+//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key; Codex's model list (`/v1/models?client_version=`) gains the pool's auto-compact limits |
+//! | `GET /v1/agent-pools/models` | a machine key | the pool's model catalog; with `?autoCompact=1`, each model's auto-compact window too |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -86,6 +87,8 @@ pub struct Config {
     pub pool_key: Hook<Option<String>>,
     /// Sanitized capabilities, never the registry's account/probe records.
     pub model_catalog: Hook<model_catalog::Catalog>,
+    /// When clients compact pooled conversations (`install.json` `autoCompactWindows`).
+    pub auto_compact: Hook<model_catalog::AutoCompact>,
     /// The session cookie's signing secret.
     pub session_secret: Hook<Result<String, String>>,
     /// An event (`public-request`, `public-login`, `public-auth-rejected`, `public-gateway-problem`).
@@ -108,6 +111,7 @@ impl Config {
             clients: Arc::new(Vec::new),
             pool_key: Arc::new(|| None),
             model_catalog: Arc::new(model_catalog::Catalog::empty),
+            auto_compact: Arc::new(model_catalog::AutoCompact::default),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
             session_days: 30.0,
@@ -244,7 +248,7 @@ impl Headers {
         headers.insert(header::AUTHORIZATION, auth);
         let probe = gw.0.http.get(format!("{}/v1/models", gw.0.pool.origin)).headers(headers).timeout(std::time::Duration::from_secs(15)).send().await;
         match probe {
-            Ok(r) if r.status() == StatusCode::OK => Ok(catalog_answer(gw).into_response()),
+            Ok(r) if r.status() == StatusCode::OK => Ok(catalog_answer(gw, parts.uri.query()).into_response()),
             _ => Err(Request::from_parts(parts, body)),
         }
     }
@@ -426,12 +430,22 @@ pub mod v1 {
     }
 }
 
-async fn catalog(State(gw): State<Gw>, _: corten::Caller<Machine>) -> Out {
-    catalog_answer(&gw)
+async fn catalog(State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
+    catalog_answer(&gw, req.uri().query())
 }
 
-fn catalog_answer(gw: &Gw) -> Out {
-    let catalog = (gw.0.config.model_catalog)();
+/// Whether a query names `key=1`.
+fn query_flag(query: Option<&str>, key: &str) -> bool {
+    query.is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == key && v == "1"))
+}
+
+/// The catalog; each model's auto-compact window only when asked (`?autoCompact=1`), since
+/// clients that predate the field refuse a catalog that has it.
+fn catalog_answer(gw: &Gw, query: Option<&str>) -> Out {
+    let mut catalog = (gw.0.config.model_catalog)();
+    if query_flag(query, "autoCompact") {
+        catalog = catalog.with_auto_compact(&(gw.0.config.auto_compact)());
+    }
     if catalog.validate().is_err() { return error(StatusCode::SERVICE_UNAVAILABLE, "Model capabilities unavailable", "api_error"); }
     Out::Own(Response::builder().header(header::CONTENT_TYPE, "application/json").header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(serde_json::to_vec(&catalog).unwrap_or_default())).unwrap())
@@ -691,6 +705,40 @@ impl Gw {
         });
         Out::Relay(Relay::new(status, out, Body::from_stream(body)))
     }
+
+    /// Codex's model list from the pool, with the pool's auto-compact limit set on each model
+    /// that has none of its own. A compressed, failed or unexpected answer is passed on as it
+    /// came.
+    async fn codex_models(&self, path: &str, mut headers: HeaderMap, done: impl FnOnce(u16) + Send + 'static) -> Out {
+        // An identity answer, so the list can be read and changed here.
+        headers.remove(header::ACCEPT_ENCODING);
+        let sent = self.0.http.get(format!("{}{path}", self.0.pool.origin)).headers(headers).send().await;
+        let Ok(res) = sent else {
+            done(502);
+            return error(StatusCode::BAD_GATEWAY, "Pool unreachable", "api_error");
+        };
+        let status = res.status();
+        let mut out = res.headers().clone();
+        for h in HOP_BY_HOP {
+            out.remove(h);
+        }
+        out.remove(header::SET_COOKIE);
+        let Ok(bytes) = res.bytes().await else {
+            done(502);
+            return error(StatusCode::BAD_GATEWAY, "Pool unreachable", "api_error");
+        };
+        let body = if status == StatusCode::OK && !out.contains_key(header::CONTENT_ENCODING) {
+            (self.c().auto_compact)().codex_model_list(&bytes).map_or(bytes, Into::into)
+        } else {
+            bytes
+        };
+        out.remove(header::CONTENT_LENGTH);
+        done(status.as_u16());
+        let mut response = Response::new(Body::from(body));
+        *response.status_mut() = status;
+        *response.headers_mut() = out;
+        Out::Own(response)
+    }
 }
 
 /// A stream fed by `produce` through a channel of one, so each piece goes on as it arrives and
@@ -764,6 +812,9 @@ async fn inference(State(gw): State<Gw>, corten::Caller(Machine(client)): corten
         let ms = (g2.c().now)() - started;
         g2.emit("public-request", json!({ "client": client.name, "method": method.as_str(), "path": path, "status": status, "ms": ms }));
     };
+    if parts.method == Method::GET && parts.uri.path() == "/v1/models" && parts.uri.query().is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "client_version")) {
+        return gw.codex_models(&path_q, headers, done).await;
+    }
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
     gw.forward(&gw.0.pool, parts.method, &path_q, headers, body, done).await
 }

@@ -1494,6 +1494,38 @@ run `sync` against `state/model-registry.json` after the hourly refresh (for exa
 at :20); on a client, set `splitter.json` `codexCatalog` and the splitter's hourly catalog
 refresh runs it. Codex reads the file at startup, so restart it to see a new entry.
 
+### Auto-compact windows
+
+Pooled sessions compact on one policy per provider, whichever client runs them. The defaults
+follow the providers: 272,000 tokens for OpenAI models (Codex's context window for most of them)
+and 400,000 for Claude models (Claude Code's own default on current 1M-context models since
+v2.1.334). Override them on the pool host in `state/install.json`, read on every request:
+
+```json
+"autoCompactWindows": { "openai": 272000, "anthropic": 400000 }
+```
+
+A value under 100,000 or over 10,000,000 keeps its default. Update these when a provider changes
+its own; nothing else needs to change.
+
+1. Codex: the gateway's `GET /v1/models?client_version=` (Codex's model list) sets
+   `auto_compact_token_limit` on each model the pool's list leaves without one, `claude-*` from
+   `anthropic` and `gpt-*` and `codex-*` from `openai`. Codex compacts at the smaller of that and
+   90% of the model's context window, so a 272K GPT model still compacts at 244,800, a 500K one
+   at 272,000, and a 1M Claude model at 400,000. A `model_catalog_json` file or a
+   `model_auto_compact_token_limit` in `config.toml` replaces the pool's list or limit. The
+   proxy's own port (8317) does not add the limits; machines reach them through the gateway.
+2. Claude Code: `GET /v1/agent-pools/models?autoCompact=1` gives each model its window
+   (without the query the catalog is unchanged, so older clients still read it).
+   `claude-models configure` and the splitter's hourly refresh write it into each generated
+   agent's frontmatter (`autoCompactWindow`) and, for OpenAI choices, into `settings.json`
+   `modelSettings["pool--<model>--<effort>"].autoCompactWindow`; Claude Code otherwise assumes
+   1M for a model id it does not know. Claude choices keep Claude Code's own default, because
+   Claude Code reads a `pool--claude-…` entry as that Claude model's own and it would also change
+   the model used directly. A window the user changes with `/autocompact` is theirs from then on,
+   and disable removes only the windows provisioning wrote. A gateway without the field leaves
+   the client on the defaults above.
+
 ### Managed Claude projects
 
 On Windows, the native Claude client can also own persistent Remote Control servers.

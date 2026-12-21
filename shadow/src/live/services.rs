@@ -236,6 +236,9 @@ pub async fn serve_gateway(install: Install) -> std::io::Result<()> {
         let registry = super::read_json(&catalog_root.join("state/model-registry.json")).unwrap_or(Value::Null);
         pools_gateway::model_catalog::Catalog::from_registry(&registry)
     });
+    // `autoCompactWindows` (`{"openai": n, "anthropic": n}`), read again on each request.
+    let compact = install.clone();
+    config.auto_compact = Arc::new(move || pools_gateway::model_catalog::AutoCompact::from_settings(compact.settings().get("autoCompactWindows")));
     config.session_secret = Arc::new(move || match secrets.get().get("publicGatewaySessionSecret").and_then(Value::as_str) {
         Some(s) if s.chars().count() >= 32 => Ok(s.to_string()),
         _ => Err("publicGatewaySessionSecret missing".into()),
