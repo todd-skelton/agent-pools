@@ -1,5 +1,7 @@
 //! Native provisioning of the shared catalog and named, explicitly configured Claude agents.
-//! No login, workspace trust, tool permission or selected/default model is changed here.
+//! No login, workspace trust, tool permission or selected/default model is changed here. While
+//! the pool hides models (`visibleModelFamilies`), `availableModels` is set to the models it
+//! shows, so Claude Code's own lineup follows the pool too; disable restores the user's.
 use super::private;
 use futures_util::StreamExt;
 use pools_gateway::model_catalog::{AutoCompact, Catalog};
@@ -47,7 +49,7 @@ fn agent_names(catalog: &Catalog) -> BTreeMap<&str, String> {
 fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     let names = agent_names(catalog);
-    for model in &catalog.models {
+    for model in catalog.shown() {
         for effort in model
             .admitted_efforts
             .iter()
@@ -133,6 +135,50 @@ fn reconcile_windows(settings: &mut Value, owned: &BTreeMap<String, u64>, desire
     Ok(kept)
 }
 
+/// The `availableModels` the pool's visibility policy asks for: each shown model's plain id
+/// and its picker choices. `None` while the pool shows every model.
+fn allowlist(catalog: &Catalog) -> Option<Value> {
+    if !catalog.hides_any() {
+        return None;
+    }
+    let mut ids: Vec<String> = catalog.shown().map(|m| m.id.clone()).collect();
+    ids.extend(catalog.picker()["options"].as_array().into_iter().flatten().filter_map(|o| o["model"].as_str().map(str::to_string)));
+    Some(json!(ids))
+}
+
+/// Brings `settings.availableModels` to `desired` and answers the state to keep for it
+/// (`{"had", "previous", "applied"}`). The list is owned only while it is the one last
+/// applied: once the user changes it, it is theirs (`{"applied": null}`) until disable. With
+/// `desired` `None` an owned list goes back to what it was before the first run.
+fn reconcile_allowlist(settings: &mut Value, owned: Option<&Value>, desired: Option<Value>, disable: bool) -> Option<Value> {
+    let root = settings.as_object_mut().unwrap();
+    if let Some(o) = owned
+        && (o["applied"].is_null() || root.get("availableModels") != Some(&o["applied"]))
+    {
+        return (!disable).then(|| json!({"applied": null}));
+    }
+    let (had, previous) = owned.map_or_else(
+        || (root.contains_key("availableModels"), root.get("availableModels").cloned().unwrap_or(Value::Null)),
+        |o| (o["had"] == true, o["previous"].clone()),
+    );
+    match desired {
+        Some(list) => {
+            root.insert("availableModels".into(), list.clone());
+            Some(json!({"had": had, "previous": previous, "applied": list}))
+        }
+        None => {
+            if owned.is_some() {
+                if had {
+                    root.insert("availableModels".into(), previous);
+                } else {
+                    root.remove("availableModels");
+                }
+            }
+            None
+        }
+    }
+}
+
 fn owned_file(name: &str) -> bool {
     name.len() <= 200
         && name
@@ -179,7 +225,7 @@ pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
         .map_err(|_| invalid("Catalog client unavailable"))?;
     let response = http
         .get(format!(
-            "{}/v1/agent-pools/models?autoCompact=1",
+            "{}/v1/agent-pools/models?autoCompact=1&visibility=1",
             origin.trim_end_matches('/')
         ))
         .bearer_auth(key)
@@ -371,12 +417,16 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         .as_ref()
         .and_then(|s| s["hadModelSettings"].as_bool())
         .unwrap_or_else(|| settings.get("modelSettings").is_some());
+    let owned_allowlist = previous.as_ref().and_then(|s| s.get("availableModels")).filter(|v| v.is_object()).cloned();
     let next_state = if let Some(catalog) = &catalog {
         settings["modelPicker"] = catalog.picker();
         let windows = reconcile_windows(&mut settings, &owned_windows, &compact_windows(catalog), had_model_settings)?;
-        Some(
-            json!({"schema":"agent-pools-claude-model-settings/v1","configDirectory":config.to_string_lossy(),"hadPicker":had_picker,"previousPicker":old_picker,"appliedPicker":settings["modelPicker"],"files":desired,"autoCompactWindows":windows,"hadModelSettings":had_model_settings}),
-        )
+        let allowed = reconcile_allowlist(&mut settings, owned_allowlist.as_ref(), allowlist(catalog), false);
+        let mut state = json!({"schema":"agent-pools-claude-model-settings/v1","configDirectory":config.to_string_lossy(),"hadPicker":had_picker,"previousPicker":old_picker,"appliedPicker":settings["modelPicker"],"files":desired,"autoCompactWindows":windows,"hadModelSettings":had_model_settings});
+        if let Some(allowed) = allowed {
+            state["availableModels"] = allowed;
+        }
+        Some(state)
     } else {
         if previous.is_none() {
             return Err(invalid("No managed model settings to disable"));
@@ -387,6 +437,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
             settings.as_object_mut().unwrap().remove("modelPicker");
         }
         reconcile_windows(&mut settings, &owned_windows, &BTreeMap::new(), had_model_settings)?;
+        reconcile_allowlist(&mut settings, owned_allowlist.as_ref(), None, true);
         None
     };
     private::directory(profile)?;
@@ -620,6 +671,61 @@ mod tests {
         let restored = read();
         assert!(restored.get("modelPicker").is_none());
         assert_eq!(restored["modelSettings"], json!({"claude-opus-5-5":{"effortLevel":"high"},"pool--gpt-test--high":{"autoCompactWindow":500000,"effortLevel":"high"}}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn shown_only_claude() -> Catalog {
+        windowed().with_visibility(&pools_gateway::model_catalog::Visibility::families(["claude-test"]))
+    }
+
+    #[test]
+    fn the_pool_visibility_policy_sets_the_picker_agents_and_allowlist() {
+        let root = std::env::temp_dir().join(format!("claude-model-visibility-{}", uuid::Uuid::new_v4().simple()));
+        let profile = root.join("client");
+        let config = root.join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        let settings = json!({"model":"original","availableModels":["claude-sonnet-5-5"]});
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        let read = || crate::live::read_json(&config.join("settings.json")).unwrap();
+        install(&profile, &config, Some(shown_only_claude())).unwrap();
+        let applied = read();
+        assert_eq!(applied["availableModels"], json!(["claude-test-5", "pool--claude-test-5--high"]));
+        assert_eq!(applied["modelPicker"]["options"].as_array().unwrap().len(), 1);
+        assert!(applied.get("modelSettings").is_none(), "a hidden GPT model gets no window");
+        let agents: Vec<String> = std::fs::read_dir(config.join("agents")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(agents, ["pool-test-high.md"]);
+        // Again: nothing to change. Without the policy, the user's list comes back.
+        install(&profile, &config, Some(shown_only_claude())).unwrap();
+        assert_eq!(read()["availableModels"], applied["availableModels"]);
+        install(&profile, &config, Some(windowed())).unwrap();
+        assert_eq!(read()["availableModels"], json!(["claude-sonnet-5-5"]));
+        assert_eq!(read()["modelPicker"]["options"].as_array().unwrap().len(), 3);
+        // A list the user changes after it was applied is theirs, through disable too.
+        install(&profile, &config, Some(shown_only_claude())).unwrap();
+        let mut edited = read();
+        edited["availableModels"] = json!(["claude-test-5"]);
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&edited).unwrap()).unwrap();
+        install(&profile, &config, Some(shown_only_claude())).unwrap();
+        assert_eq!(read()["availableModels"], json!(["claude-test-5"]));
+        install(&profile, &config, None).unwrap();
+        assert_eq!(read()["availableModels"], json!(["claude-test-5"]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_allowlist_the_pool_added_is_removed_on_disable() {
+        let root = std::env::temp_dir().join(format!("claude-model-visibility-{}", uuid::Uuid::new_v4().simple()));
+        let profile = root.join("client");
+        let config = root.join("claude");
+        std::fs::create_dir_all(&config).unwrap();
+        let config = std::fs::canonicalize(config).unwrap();
+        let settings = json!({"model":"original"});
+        std::fs::write(config.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        install(&profile, &config, Some(shown_only_claude())).unwrap();
+        assert!(crate::live::read_json(&config.join("settings.json")).unwrap()["availableModels"].is_array());
+        install(&profile, &config, None).unwrap();
+        assert_eq!(crate::live::read_json(&config.join("settings.json")).unwrap(), settings);
         std::fs::remove_dir_all(root).unwrap();
     }
 

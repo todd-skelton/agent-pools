@@ -63,13 +63,12 @@ pub fn display_name(id: &str) -> String {
 }
 
 impl Row {
-    /// One row per current OpenAI model with at least one admitted effort Claude can send.
-    /// Claude models are already in the account's own lineup, and only the Code tab's local
-    /// sessions reach the splitter.
+    /// One row per current OpenAI model the pool shows, with at least one admitted effort Claude
+    /// can send. Claude models are already in the account's own lineup, and only the Code tab's
+    /// local sessions reach the splitter.
     pub fn openai(catalog: &crate::model_catalog::Catalog) -> Vec<Row> {
         catalog
-            .models
-            .iter()
+            .shown()
             .filter(|m| m.provider == "openai")
             .filter_map(|m| {
                 let efforts: Vec<String> =

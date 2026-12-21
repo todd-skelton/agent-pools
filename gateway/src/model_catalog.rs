@@ -10,6 +10,44 @@ const EFFORTS: &[&str] = &[
 const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const SELECTION_PREFIX: &str = "pool--";
 
+/// `gpt-6.3-astra` is family `gpt-astra` at version `6.3`; `claude-opus-5-5` is `claude-opus`
+/// at `5-5`. An id without a numeric part has no version.
+pub fn family(id: &str) -> (String, String) {
+    let numeric = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let (version, name): (Vec<&str>, Vec<&str>) = id.split('-').partition(|t| numeric(t));
+    (name.join("-"), version.join("-"))
+}
+
+/// Which model families clients show in their pickers and subagent lists (`install.json`
+/// `visibleModelFamilies`, such as `["gpt-astra", "claude-opus", "claude-fable"]`). Only the
+/// current version of a listed family is shown, so a promoted version replaces its predecessor
+/// without a settings change. Every other model stays usable by name: it is hidden from the
+/// lists, never refused. Without the setting every model is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Visibility {
+    families: Option<BTreeSet<String>>,
+}
+
+impl Visibility {
+    /// An array of family names; anything else, or an empty array, shows every model.
+    pub fn from_settings(value: Option<&Value>) -> Self {
+        let families: Option<BTreeSet<String>> = value.and_then(Value::as_array).map(|list| {
+            list.iter().filter_map(Value::as_str).filter(|f| valid_id(f)).map(str::to_string).collect()
+        });
+        Self { families: families.filter(|f| !f.is_empty()) }
+    }
+
+    pub fn families<I: IntoIterator<Item = S>, S: Into<String>>(families: I) -> Self {
+        let families: BTreeSet<String> = families.into_iter().map(Into::into).collect();
+        Self { families: (!families.is_empty()).then_some(families) }
+    }
+
+    /// Whether a model's family is shown.
+    pub fn shows(&self, id: &str) -> bool {
+        self.families.as_ref().is_none_or(|f| f.contains(&family(id).0))
+    }
+}
+
 /// When clients compact a pooled conversation, in tokens, by provider. Codex takes it as a
 /// model's `auto_compact_token_limit` (it compacts at the smaller of that and 90% of the context
 /// window); Claude Code as the model's `autoCompactWindow` (it compacts a little below it). The
@@ -98,6 +136,10 @@ pub struct Model {
     /// the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
+    /// Kept out of pickers and subagent lists (the pool's `visibleModelFamilies`), though still
+    /// usable by name. Only a catalog asked for with `?visibility=1` carries it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,6 +211,7 @@ impl Catalog {
                     efforts,
                     admitted_efforts,
                     auto_compact_window: None,
+                    hidden: false,
                 });
             }
         }
@@ -192,6 +235,54 @@ impl Catalog {
             }
         }
         self
+    }
+
+    /// Each model hidden unless `visibility` shows its family. A policy that would hide every
+    /// model is ignored, so a misspelled family never empties the pickers.
+    pub fn with_visibility(mut self, visibility: &Visibility) -> Self {
+        if self.models.iter().any(|m| visibility.shows(&m.id)) {
+            for model in &mut self.models {
+                model.hidden = !visibility.shows(&model.id);
+            }
+        }
+        self
+    }
+
+    /// The models pickers and subagent lists show.
+    pub fn shown(&self) -> impl Iterator<Item = &Model> {
+        self.models.iter().filter(|m| !m.hidden)
+    }
+
+    /// Whether a visibility policy is in force (some current model is hidden).
+    pub fn hides_any(&self) -> bool {
+        self.models.iter().any(|m| m.hidden)
+    }
+
+    /// Whether Codex should list `slug`: a current model this catalog shows. Older versions and
+    /// models the pool does not count as current (image, review) are hidden, never removed.
+    pub fn lists(&self, slug: &str) -> bool {
+        !self.hides_any() || self.shown().any(|m| m.id == slug && !m.admitted_efforts.is_empty())
+    }
+
+    /// Codex's model list (`{"models": [...]}`) with each entry's `visibility` set to whether
+    /// this catalog lists it. `None` when no policy is in force, the body is not such a list,
+    /// or nothing changed.
+    pub fn codex_visibility(&self, body: &[u8]) -> Option<Vec<u8>> {
+        if !self.hides_any() {
+            return None;
+        }
+        let mut doc: Value = serde_json::from_slice(body).ok()?;
+        let mut changed = false;
+        for model in doc.get_mut("models")?.as_array_mut()? {
+            let Some(entry) = model.as_object_mut() else { continue };
+            let Some(slug) = entry.get("slug").and_then(Value::as_str) else { continue };
+            let want = if self.lists(slug) { "list" } else { "hide" };
+            if entry.get("visibility").and_then(Value::as_str) != Some(want) {
+                entry.insert("visibility".into(), json!(want));
+                changed = true;
+            }
+        }
+        if changed { serde_json::to_vec(&doc).ok() } else { None }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -232,7 +323,7 @@ impl Catalog {
 
     pub fn picker(&self) -> Value {
         // Explicit pairs also work when the first-party UI does not expose effort for a custom ID.
-        json!({"replaceBuiltInOptions":false,"options":self.models.iter().flat_map(|m| {
+        json!({"replaceBuiltInOptions":false,"options":self.shown().flat_map(|m| {
             m.admitted_efforts.iter().filter(|e| CLAUDE_EFFORTS.contains(&e.as_str())).map(|e| {
                 json!({"model":format!("{SELECTION_PREFIX}{}--{e}",m.id),
                     "label":format!("{} / {} / {e}", if m.provider == "openai" {"OpenAI"} else {"Anthropic"}, m.id),
@@ -500,5 +591,67 @@ mod tests {
         let mut too_small = windows;
         too_small.models[0].auto_compact_window = Some(1_000);
         assert!(too_small.validate().is_err());
+    }
+
+    fn pool_models() -> Catalog {
+        Catalog::from_registry(&json!({"models":{
+            "gpt-6.3-astra":{"role":"current","provider":"codex","efforts":["medium","high"],"admittedEfforts":["medium","high"]},
+            "gpt-6-luna":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]},
+            "claude-opus-5-6":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-opus-5-5":{"role":"historical","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-fable-5-2":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]},
+            "claude-sonnet-5-6":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]}
+        }}))
+    }
+
+    #[test]
+    fn visibility_shows_the_current_version_of_each_listed_family_and_hides_without_refusing() {
+        assert_eq!(family("claude-opus-5-6").0, "claude-opus");
+        let policy = Visibility::from_settings(Some(&json!(["gpt-astra", "claude-opus", "claude-fable", 7, "../x"])));
+        assert_eq!(policy, Visibility::families(["gpt-astra", "claude-opus", "claude-fable"]));
+        let c = pool_models().with_visibility(&policy);
+        let shown: Vec<&str> = c.shown().map(|m| m.id.as_str()).collect();
+        assert_eq!(shown, ["gpt-6.3-astra", "claude-opus-5-6", "claude-fable-5-2"]);
+        assert!(c.hides_any());
+        let options: Vec<String> = c.picker()["options"].as_array().unwrap().iter().map(|o| o["model"].as_str().unwrap().to_string()).collect();
+        assert_eq!(options, ["pool--gpt-6.3-astra--medium", "pool--gpt-6.3-astra--high", "pool--claude-opus-5-6--high", "pool--claude-fable-5-2--high"]);
+        // A hidden model still resolves, by its picker id or its own.
+        let mut picked = json!({"model":"pool--gpt-6-luna--low"});
+        assert_eq!(c.annotate(&mut picked).unwrap().unwrap()["model"], "gpt-6-luna");
+        assert!(c.annotate(&mut json!({"model":"claude-sonnet-5-6"})).unwrap().is_some());
+        // Only a catalog asked for visibility carries the field, and only where it is set.
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(text.matches("\"hidden\":true").count(), 2);
+        assert!(!serde_json::to_string(&pool_models()).unwrap().contains("hidden"));
+        assert_eq!(serde_json::from_str::<Catalog>(&text).unwrap().models, c.models);
+        // No setting, an empty one, or one that would hide every model shows everything.
+        for none in [Visibility::default(), Visibility::from_settings(Some(&json!([]))), Visibility::from_settings(Some(&json!("gpt-astra"))), Visibility::families(["gpt-astra-typo"])] {
+            assert!(!pool_models().with_visibility(&none).hides_any());
+        }
+    }
+
+    #[test]
+    fn codex_lists_only_shown_current_models_and_keeps_every_entry() {
+        let list = json!({"models":[
+            {"slug":"gpt-6.3-astra","visibility":"list"},
+            {"slug":"gpt-6-luna","visibility":"list"},
+            {"slug":"gpt-reserve","visibility":"hide"},
+            {"slug":"codex-auto-review","visibility":"hide"},
+            {"slug":"claude-opus-5-6","visibility":"hide"},
+            {"slug":"claude-opus-5-5","visibility":"list"},
+            {"slug":"claude-fable-5-2"},
+            {"slug":"gpt-image-2","visibility":"list"}
+        ]});
+        let body = serde_json::to_vec(&list).unwrap();
+        assert!(pool_models().codex_visibility(&body).is_none());
+        let c = pool_models().with_visibility(&Visibility::families(["gpt-astra", "claude-opus", "claude-fable"]));
+        let out: Value = serde_json::from_slice(&c.codex_visibility(&body).unwrap()).unwrap();
+        let shown: Vec<(&str, &str)> = out["models"].as_array().unwrap().iter().map(|m| (m["slug"].as_str().unwrap(), m["visibility"].as_str().unwrap())).collect();
+        assert_eq!(shown, [
+            ("gpt-6.3-astra", "list"), ("gpt-6-luna", "hide"), ("gpt-reserve", "hide"), ("codex-auto-review", "hide"),
+            ("claude-opus-5-6", "list"), ("claude-opus-5-5", "hide"), ("claude-fable-5-2", "list"), ("gpt-image-2", "hide"),
+        ]);
+        assert!(c.codex_visibility(&serde_json::to_vec(&out).unwrap()).is_none());
+        assert!(c.codex_visibility(b"not json").is_none());
     }
 }

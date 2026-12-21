@@ -5,8 +5,8 @@
 //!
 //! | Route | Who | Answer |
 //! |---|---|---|
-//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key; Codex's model list (`/v1/models?client_version=`) gains the pool's auto-compact limits |
-//! | `GET /v1/agent-pools/models` | a machine key | the pool's model catalog; with `?autoCompact=1`, each model's auto-compact window too |
+//! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key; Codex's model list (`/v1/models?client_version=`) gains the pool's auto-compact limits and hides the families `visibleModelFamilies` leaves out |
+//! | `GET /v1/agent-pools/models` | a machine key | the pool's model catalog; with `?autoCompact=1`, each model's auto-compact window too; with `?visibility=1`, which models pickers hide |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -89,6 +89,8 @@ pub struct Config {
     pub model_catalog: Hook<model_catalog::Catalog>,
     /// When clients compact pooled conversations (`install.json` `autoCompactWindows`).
     pub auto_compact: Hook<model_catalog::AutoCompact>,
+    /// Which model families clients list (`install.json` `visibleModelFamilies`).
+    pub visibility: Hook<model_catalog::Visibility>,
     /// The session cookie's signing secret.
     pub session_secret: Hook<Result<String, String>>,
     /// An event (`public-request`, `public-login`, `public-auth-rejected`, `public-gateway-problem`).
@@ -112,6 +114,7 @@ impl Config {
             pool_key: Arc::new(|| None),
             model_catalog: Arc::new(model_catalog::Catalog::empty),
             auto_compact: Arc::new(model_catalog::AutoCompact::default),
+            visibility: Arc::new(model_catalog::Visibility::default),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
             session_days: 30.0,
@@ -439,12 +442,16 @@ fn query_flag(query: Option<&str>, key: &str) -> bool {
     query.is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == key && v == "1"))
 }
 
-/// The catalog; each model's auto-compact window only when asked (`?autoCompact=1`), since
-/// clients that predate the field refuse a catalog that has it.
+/// The catalog; each model's auto-compact window (`?autoCompact=1`) and whether it is hidden
+/// from pickers (`?visibility=1`) only when asked, since clients that predate a field refuse a
+/// catalog that has it.
 fn catalog_answer(gw: &Gw, query: Option<&str>) -> Out {
     let mut catalog = (gw.0.config.model_catalog)();
     if query_flag(query, "autoCompact") {
         catalog = catalog.with_auto_compact(&(gw.0.config.auto_compact)());
+    }
+    if query_flag(query, "visibility") {
+        catalog = catalog.with_visibility(&(gw.0.config.visibility)());
     }
     if catalog.validate().is_err() { return error(StatusCode::SERVICE_UNAVAILABLE, "Model capabilities unavailable", "api_error"); }
     Out::Own(Response::builder().header(header::CONTENT_TYPE, "application/json").header(header::CACHE_CONTROL, "no-store")
@@ -707,8 +714,9 @@ impl Gw {
     }
 
     /// Codex's model list from the pool, with the pool's auto-compact limit set on each model
-    /// that has none of its own. A compressed, failed or unexpected answer is passed on as it
-    /// came.
+    /// that has none of its own, and, under `visibleModelFamilies`, only the current versions of
+    /// the listed families left visible (the rest hidden, still usable by name). A compressed,
+    /// failed or unexpected answer is passed on as it came.
     async fn codex_models(&self, path: &str, mut headers: HeaderMap, done: impl FnOnce(u16) + Send + 'static) -> Out {
         // An identity answer, so the list can be read and changed here.
         headers.remove(header::ACCEPT_ENCODING);
@@ -728,7 +736,9 @@ impl Gw {
             return error(StatusCode::BAD_GATEWAY, "Pool unreachable", "api_error");
         };
         let body = if status == StatusCode::OK && !out.contains_key(header::CONTENT_ENCODING) {
-            (self.c().auto_compact)().codex_model_list(&bytes).map_or(bytes, Into::into)
+            let bytes = (self.c().auto_compact)().codex_model_list(&bytes).map_or(bytes, Into::into);
+            let catalog = (self.c().model_catalog)().with_visibility(&(self.c().visibility)());
+            catalog.codex_visibility(&bytes).map_or(bytes, Into::into)
         } else {
             bytes
         };

@@ -1528,6 +1528,30 @@ its own; nothing else needs to change.
    and disable removes only the windows provisioning wrote. A gateway without the field leaves
    the client on the defaults above.
 
+### Visible models
+
+The pool host can limit which models clients offer with `state/install.json`
+`"visibleModelFamilies": ["gpt-astra", "claude-opus", "claude-fable"]`. A family is a model id
+without its version (`gpt-6.3-astra` is `gpt-astra`, `claude-opus-5-6` is `claude-opus`), and
+only the pool's current version of each listed family is shown, so a promoted version replaces
+its predecessor without a settings change. The setting is read on every request. Without it,
+or when it would hide every model, everything is shown as before.
+
+Hidden models are kept out of lists only. Nothing refuses them: requests that name one by id
+(image generation, Codex's auto-review, the splitter's GPT classifier, a pinned thread) are
+served as before.
+
+1. Codex: the gateway's model list marks every other entry `"visibility": "hide"` (older
+   versions, image and review models included) and lists the shown current models, so the
+   picker and subagent list show only those. A `codexCatalog` file kept by the splitter gets the
+   same visibility on its hourly refresh.
+2. Claude Code: `GET /v1/agent-pools/models?visibility=1` marks hidden models (`"hidden": true`;
+   without the query the catalog is unchanged). `claude-models configure` and the splitter's
+   refresh then write picker entries and agents for the shown models only, and set
+   `availableModels` to the shown ids and their picker entries, which also limits Claude Code's
+   built-in lineup. The user's previous list is kept and comes back on disable or when the pool
+   drops the setting; a list the user edits after it was applied is theirs from then on.
+
 ### Managed Claude projects
 
 On Windows, the native Claude client can also own persistent Remote Control servers.
