@@ -7,6 +7,8 @@
 //! |---|---|---|
 //! | `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/compact`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`; `GET /v1/models`, `/v1/models/{id}` | a machine key (`x-api-key` or Bearer) | the pool's answer, relayed as it streams, sent with the pool's own key; Codex's model list (`/v1/models?client_version=`) gains the pool's auto-compact limits and hides the families `visibleModelFamilies` leaves out |
 //! | `GET /v1/agent-pools/models` | a machine key | the pool's model catalog; with `?autoCompact=1`, each model's auto-compact window too; with `?visibility=1`, which models pickers hide |
+//! | `GET /v1/agent-pools/client`, `/v1/agent-pools/client/{version}` | a machine key | the signed manifest of the client release the pool approved, or of another it mirrors; 404 without one |
+//! | `GET /v1/agent-pools/client/{version}/{file}` | a machine key | a file that manifest names |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -51,6 +53,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub mod backend;
+pub mod client_release;
 pub mod inference;
 pub mod claude_split;
 pub mod desktop_picker;
@@ -91,6 +94,8 @@ pub struct Config {
     pub auto_compact: Hook<model_catalog::AutoCompact>,
     /// Which model families clients list (`install.json` `visibleModelFamilies`).
     pub visibility: Hook<model_catalog::Visibility>,
+    /// The signed client builds machines update from.
+    pub client_releases: Hook<client_release::Releases>,
     /// The session cookie's signing secret.
     pub session_secret: Hook<Result<String, String>>,
     /// An event (`public-request`, `public-login`, `public-auth-rejected`, `public-gateway-problem`).
@@ -115,6 +120,7 @@ impl Config {
             model_catalog: Arc::new(model_catalog::Catalog::empty),
             auto_compact: Arc::new(model_catalog::AutoCompact::default),
             visibility: Arc::new(model_catalog::Visibility::default),
+            client_releases: Arc::new(client_release::Releases::default),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
             session_days: 30.0,
@@ -229,15 +235,17 @@ pub struct Headers {
 }
 
 impl Headers {
-    /// On a machine host, the catalog for a key the pool's proxy itself accepts (a workstation's
-    /// relay or splitter key, which already reaches inference there): the proxy is asked with
-    /// `GET /v1/models`. Anything else, a locked-out address included, goes on to the registered
-    /// machine check, which answers and counts the failure.
-    async fn proxy_key_catalog(&self, req: Request) -> Result<Response, Request> {
+    /// On a machine host, the catalog and the client releases for a key the pool's proxy itself
+    /// accepts (a workstation's relay or splitter key, which already reaches inference there):
+    /// the proxy is asked with `GET /v1/models`. Anything else, a locked-out address included,
+    /// goes on to the registered machine check, which answers and counts the failure.
+    async fn proxy_key_read(&self, req: Request) -> Result<Response, Request> {
         let (parts, body) = req.into_parts();
         let gw = &self.gw;
+        let path = parts.uri.path();
+        let client = path == CLIENT || path.strip_prefix(CLIENT).is_some_and(|rest| rest.starts_with('/'));
         let key = match presented_key(&parts.headers) {
-            Some((key, _)) if parts.method == Method::GET && parts.uri.path() == "/v1/agent-pools/models" && gw.find_client(Some(&key)).is_none() => key,
+            Some((key, _)) if parts.method == Method::GET && (client || path == "/v1/agent-pools/models") && gw.find_client(Some(&key)).is_none() => key,
             _ => return Err(Request::from_parts(parts, body)),
         };
         let mut own = parts.clone();
@@ -251,6 +259,7 @@ impl Headers {
         headers.insert(header::AUTHORIZATION, auth);
         let probe = gw.0.http.get(format!("{}/v1/models", gw.0.pool.origin)).headers(headers).timeout(std::time::Duration::from_secs(15)).send().await;
         match probe {
+            Ok(r) if r.status() == StatusCode::OK && client => Ok(client_answer(gw, parts.uri.path()).await.into_response()),
             Ok(r) if r.status() == StatusCode::OK => Ok(catalog_answer(gw, parts.uri.query()).into_response()),
             _ => Err(Request::from_parts(parts, body)),
         }
@@ -266,7 +275,7 @@ impl corten::Middleware for Headers {
     async fn call(&self, req: Request, next: impl corten::Next) -> Response {
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
         let mut res = if self.machine_request(host, req.uri().path()) {
-            match self.proxy_key_catalog(req).await {
+            match self.proxy_key_read(req).await {
                 Ok(res) => res,
                 Err(req) => next.run(req).await,
             }
@@ -427,6 +436,20 @@ pub mod v1 {
     #[route("/v1/agent-pools/models", get = catalog)]
     pub struct PoolModels;
 
+    #[route("/v1/agent-pools/client", get = client_approved)]
+    pub struct ClientApproved;
+
+    #[route("/v1/agent-pools/client/{version}", get = client_version)]
+    pub struct ClientVersion<'a> {
+        pub version: &'a str,
+    }
+
+    #[route("/v1/agent-pools/client/{version}/{file}", get = client_file)]
+    pub struct ClientFile<'a> {
+        pub version: &'a str,
+        pub file: &'a str,
+    }
+
     #[route("/v1/models/{id}", get = inference_model)]
     pub struct Model<'a> {
         pub id: &'a str,
@@ -435,6 +458,39 @@ pub mod v1 {
 
 async fn catalog(State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
     catalog_answer(&gw, req.uri().query())
+}
+
+const CLIENT: &str = "/v1/agent-pools/client";
+
+async fn client_approved(State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
+    client_answer(&gw, req.uri().path()).await
+}
+
+async fn client_version(_: Params<v1::ClientVersion<'_>>, State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
+    client_answer(&gw, req.uri().path()).await
+}
+
+async fn client_file(_: Params<v1::ClientFile<'_>>, State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
+    client_answer(&gw, req.uri().path()).await
+}
+
+/// The signed manifest or file a `/v1/agent-pools/client` path names. The path is read as it
+/// was sent: an escaped segment is no release's name.
+async fn client_answer(gw: &Gw, path: &str) -> Out {
+    let releases = (gw.0.config.client_releases)();
+    let segments: Vec<String> = path.strip_prefix(CLIENT).unwrap_or_default().split('/').skip(1).map(str::to_string).collect();
+    // A build is tens of megabytes, read off the runtime's threads.
+    let found = tokio::task::spawn_blocking(move || match segments.as_slice() {
+        [] => releases.envelope(None).map(|v| ("application/json", v.to_string().into_bytes())),
+        [version] => releases.envelope(Some(version)).map(|v| ("application/json", v.to_string().into_bytes())),
+        [version, file] => releases.file(version, file).map(|b| ("application/octet-stream", b)),
+        _ => None,
+    })
+    .await;
+    match found {
+        Ok(Some((kind, bytes))) => Out::Own(Response::builder().header(header::CONTENT_TYPE, kind).body(Body::from(bytes)).unwrap()),
+        _ => error(StatusCode::NOT_FOUND, "No such client release", "not_found_error"),
+    }
 }
 
 /// Whether a query names `key=1`.

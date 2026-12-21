@@ -1212,7 +1212,8 @@ claude
 A machine that cannot build (no admin for the MSVC tools) or should not get files copied to it
 installs from a clone of this repo instead. `.github/workflows/client-release.yml` publishes
 `pools-rs.exe` and its SHA-256 as the latest `client-<sha>` release on every push to `main`
-that touches the Rust crates, and `remote-client/Bootstrap-SignedInCode.ps1` downloads it,
+that touches the Rust crates. `remote-client/Bootstrap-SignedInCode.ps1` downloads the release the
+pool approved ([Client updates](#client-updates)), or the latest when it approved none,
 checks the hash, runs the installer above, then `Register-ClaudeModels.ps1`. On a machine
 already in Desktop gateway mode it takes the pool URL and machine key from the `Agent Pools`
 gateway entry, so it runs unattended (the key is never printed):
@@ -1222,7 +1223,7 @@ git clone https://github.com/todd-skelton/agent-pools
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\agent-pools\remote-client\Bootstrap-SignedInCode.ps1
 ```
 
-Rerun it after a pull to upgrade. It needs no admin rights; signing in to Claude.ai, switching
+[Client updates](#client-updates) covers upgrades. It needs no admin rights; signing in to Claude.ai, switching
 Desktop out of gateway mode and Remote Control consent stay with the user.
 
 On a machine that reaches the pool over the tailnet instead, create its key first with
@@ -1566,6 +1567,42 @@ served as before.
    `availableModels` to the shown ids and their picker entries, which also limits Claude Code's
    built-in lineup. The user's previous list is kept and comes back on disable or when the pool
    drops the setting; a list the user edits after it was applied is theirs from then on.
+
+### Client updates
+
+The pool offers its machines one approved client build, and a machine installs it with one command.
+
+| Step | Where | Command |
+|---|---|---|
+| Mirror a release to try it | pool host | `pools-rs client-release fetch <root> latest --live` |
+| Try it on one machine | that machine | `update.cmd --version client-<sha>` |
+| Offer it to every machine | pool host | `pools-rs client-release approve <root> client-<sha> --live` |
+| Install the approved build | each machine | `update.cmd` (`--check` only reports) |
+| Roll back | pool host, then each machine | `approve` the older release, then `update.cmd` |
+
+`update.cmd` is in the client directory (`~/.agent-pools/claude-split` by default); the splitter
+writes it at startup and it runs `pools-rs update` for that directory. `client-release list` shows
+what is mirrored under `<root>/client-releases/`. The approved version is `clientRelease` in
+`state/install.json`; the gateway reads it on every request and serves it at
+`GET /v1/agent-pools/client` with a machine key.
+
+**Trust.** The release workflow signs each release's `client-manifest.json` (version, and each
+platform's file, size and SHA-256) with an Ed25519 key held only as the repository secret
+`CLIENT_SIGNING_KEY`. The public half, `shadow/src/client_release/release-key.pem`, is compiled
+into the client, which refuses a manifest without a valid signature and a file that does not match
+it. A compromised gateway can therefore withhold an update or offer an older signed release, but
+cannot supply its own build. A compromised repository or its CI can. To rotate the key, publish and
+install a release signed with the old key that carries the new public key, then replace the secret.
+
+**Installing.** `update` downloads the build into `bin/<sha256>/`, points the splitter's scheduled
+task at it, restarts the task, and checks that the new program is the one listening and that it
+reaches the pool. If not, the task goes back to the previous build, which stays on disk. It then
+reruns `claude-models configure` where that is managed. The restart cuts Claude sessions using the
+splitter, so nothing installs by itself: the splitter's hourly check shows one notification per
+approved build, writes `client-update.json` and logs `client-update-available`.
+
+Windows clients only. The manifest lists builds by platform (`windows-x64`), so others can be added.
+This does not update the pool host's own services, which still install with `deploy/`.
 
 ### Managed Claude projects
 

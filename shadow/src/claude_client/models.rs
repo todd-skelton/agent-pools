@@ -197,7 +197,9 @@ fn catalog_origin(config: &Value) -> &str {
     config["catalogOrigin"].as_str().unwrap_or_else(|| config["poolOrigin"].as_str().unwrap_or_default())
 }
 
-pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
+/// `GET <path>` from the pool's gateway with this machine's key: the status and at most `limit`
+/// bytes of the answer.
+pub(super) async fn pool_get(profile: &Path, path: &str, limit: usize, timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
     let config = super::config(profile)?;
     let origin = catalog_origin(&config);
     let url = reqwest::Url::parse(origin).map_err(|_| invalid("Invalid pool origin"))?;
@@ -220,29 +222,32 @@ pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .build()
         .map_err(|_| invalid("Catalog client unavailable"))?;
     let response = http
-        .get(format!(
-            "{}/v1/agent-pools/models?autoCompact=1&visibility=1",
-            origin.trim_end_matches('/')
-        ))
+        .get(format!("{}{path}", origin.trim_end_matches('/')))
         .bearer_auth(key)
         .send()
         .await
-        .map_err(|_| invalid("Pool model catalog unavailable"))?;
-    if !response.status().is_success() {
-        return Err(invalid("Pool model catalog rejected; no settings changed"));
-    }
+        .map_err(|_| invalid("Pool gateway unavailable"))?;
+    let status = response.status().as_u16();
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| invalid("Catalog transfer failed"))?;
-        if bytes.len() + chunk.len() > 1024 * 1024 {
-            return Err(invalid("Catalog exceeds size limit"));
+        let chunk = chunk.map_err(|_| invalid("Pool gateway transfer failed"))?;
+        if bytes.len() + chunk.len() > limit {
+            return Err(invalid("Pool gateway answer exceeds size limit"));
         }
         bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, bytes))
+}
+
+pub(super) async fn fetch(profile: &Path) -> std::io::Result<Catalog> {
+    let (status, bytes) = pool_get(profile, "/v1/agent-pools/models?autoCompact=1&visibility=1", 1024 * 1024, Duration::from_secs(30)).await?;
+    if !(200..300).contains(&status) {
+        return Err(invalid("Pool model catalog rejected; no settings changed"));
     }
     let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid pool model catalog"))?;
     // A gateway that predates the windows sends none; the defaults stand in.
@@ -307,6 +312,12 @@ pub enum Refresh {
 /// splitter's periodic refresh re-provisions only such a profile; nothing is opted in by it.
 pub fn managed(profile: &Path) -> bool {
     profile.join(STATE).exists()
+}
+
+/// The Claude config directory `configure` manages for this profile, if any.
+pub(super) fn managed_directory(profile: &Path) -> Option<PathBuf> {
+    let state = crate::live::read_json(&profile.join(STATE)).ok()?;
+    state["configDirectory"].as_str().map(PathBuf::from)
 }
 
 /// The splitter's periodic refresh: when the pool's current models change (a promoted version

@@ -236,6 +236,58 @@ async fn the_pool_visibility_policy_hides_models_from_lists_only() {
 }
 
 #[tokio::test]
+async fn client_releases_are_handed_to_machines_only_and_only_as_the_manifest_names_them() {
+    let dir = std::env::temp_dir().join(format!("client-releases-{}", std::process::id()));
+    let release = dir.join("client-abc1234");
+    std::fs::create_dir_all(&release).unwrap();
+    let manifest = "{\"version\":\"client-abc1234\",\n \"builds\":{\"windows-x64\":{\"file\":\"pools-rs.exe\"}}}\n";
+    std::fs::write(release.join("client-manifest.json"), manifest).unwrap();
+    std::fs::write(release.join("client-manifest.json.sig"), "c2ln\n").unwrap();
+    std::fs::write(release.join("pools-rs.exe"), "a build").unwrap();
+    std::fs::write(release.join("notes.txt"), "not named").unwrap();
+    std::fs::write(dir.join("outside.txt"), "outside").unwrap();
+    let approved = Arc::new(Mutex::new(None::<String>));
+    let proxy: Handler = Arc::new(|s| {
+        let ok = s.headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer proxy-fixture-key");
+        Response::builder().status(if ok { 200 } else { 401 }).body(Body::from("{}")).unwrap()
+    });
+    let (d, a) = (dir.clone(), approved.clone());
+    let f = fixture_with(proxy, json_service(), move |c| {
+        c.machine_hosts = vec!["pool.tailnet.test".into()];
+        c.client_releases = Arc::new(move || pools_gateway::client_release::Releases { dir: Some(d.clone()), approved: a.lock().unwrap().clone() });
+    })
+    .await;
+    let key = [("x-api-key", MACHINE_KEY)];
+    // Nothing approved yet; a mirrored release can still be asked for by name, to try it first.
+    assert_eq!(f.call("GET", "/v1/agent-pools/client", &key, None).await.status, 404);
+    let named = f.call("GET", "/v1/agent-pools/client/client-abc1234", &key, None).await;
+    assert_eq!(named.status, 200, "{}", named.body);
+    *approved.lock().unwrap() = Some("client-abc1234".into());
+    let r = f.call("GET", "/v1/agent-pools/client", &key, None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    // The manifest travels as the exact text that was signed.
+    let envelope: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(envelope, json!({"schema":"agent-pools-client/v1","version":"client-abc1234","manifest":manifest,"signature":"c2ln"}));
+    let file = f.call("GET", "/v1/agent-pools/client/client-abc1234/pools-rs.exe", &key, None).await;
+    assert_eq!((file.status, file.body.as_str()), (200, "a build"));
+    for path in ["client-zzz", "client-abc1234/notes.txt", "client-abc1234/client-manifest.json.sig", "client-abc1234/..%2Foutside.txt", "..%2F..", "client-abc1234/missing.exe"] {
+        let r = f.call("GET", &format!("/v1/agent-pools/client/{path}"), &key, None).await;
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    for path in ["", "/client-abc1234", "/client-abc1234/pools-rs.exe"] {
+        let path = format!("/v1/agent-pools/client{path}");
+        assert_eq!(f.call("GET", &path, &[], None).await.status, 401, "{path}");
+        // A workstation's proxy key reads them on a machine host, as it reads the catalog.
+        let tailnet = ("host", "pool.tailnet.test:8330");
+        assert_eq!(f.call("GET", &path, &[tailnet, ("authorization", "Bearer proxy-fixture-key")], None).await.status, 200, "{path}");
+        assert_eq!(f.call("GET", &path, &[tailnet, ("authorization", "Bearer wrong")], None).await.status, 401, "{path}");
+        assert_eq!(f.call("GET", &path, &[("authorization", "Bearer proxy-fixture-key")], None).await.status, 401, "{path}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_machine_host_serves_the_machine_api_only() {
     let f = fixture_with(sse_pool(), json_service(), |c| {
         c.machine_hosts = vec!["pool.tailnet.test".into()];
