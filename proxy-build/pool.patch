@@ -899,6 +899,147 @@ index 0000000000000000000000000000000000000000..e2b9c289e1463581e6e1ce29ead3b0f2
 +		t.Fatalf("profile budget = %s, want its own %s", got, claudeRefreshProfileTimeout)
 +	}
 +}
+diff --git a/internal/client/codex/models/models.go b/internal/client/codex/models/models.go
+index 147846c4eaad71e6c49e9549c74981567b00b317..89b1748435557592be81cb5daef1e1b31dd26d16 100644
+--- a/internal/client/codex/models/models.go
++++ b/internal/client/codex/models/models.go
+@@ -47,6 +47,14 @@ var codexClientLegacyAllowedReasoningLevels = map[string]struct{}{
+ 	"xhigh":   {},
+ }
+ 
++// codexClientPersistentReasoningLevel is Codex's Persistent mode. Codex 0.151.0
++// and later send it as reasoning.effort "disabled"; an older client would take
++// it for an unknown effort and send "persistent" itself, which no model accepts.
++const (
++	codexClientPersistentReasoningLevel = "persistent"
++	codexClientPersistentMinVersion     = "0.151.0"
++)
++
+ // BuildResponse builds a Codex client model response from available models.
+ func BuildResponse(availableModels []map[string]any, providersForModel ProvidersForModelFunc, optimizeMultiAgentV2 bool) map[string]any {
+ 	return BuildResponseForClient(availableModels, providersForModel, optimizeMultiAgentV2, "")
+@@ -702,6 +710,12 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
+ 		}
+ 		return level
+ 	}
++	if level == codexClientPersistentReasoningLevel {
++		if !supportsPersistentReasoningLevel(clientVersion) {
++			return ""
++		}
++		return level
++	}
+ 	if _, ok := codexClientAllowedReasoningLevels[level]; !ok {
+ 		return ""
+ 	}
+@@ -723,6 +737,22 @@ func supportsExtendedReasoningLevels(clientVersion string) bool {
+ 	return cmp >= 0
+ }
+ 
++// supportsPersistentReasoningLevel reports whether clientVersion sends the
++// "persistent" level as "disabled" (Codex >= 0.151.0). Like
++// supportsExtendedReasoningLevels, an empty or unparseable version counts as
++// current.
++func supportsPersistentReasoningLevel(clientVersion string) bool {
++	clientVersion = strings.TrimSpace(clientVersion)
++	if clientVersion == "" {
++		return true
++	}
++	cmp, ok := compareDottedVersions(clientVersion, codexClientPersistentMinVersion)
++	if !ok {
++		return true
++	}
++	return cmp >= 0
++}
++
+ func parseDottedVersion(version string) []int64 {
+ 	version = strings.TrimSpace(version)
+ 	if strings.HasPrefix(version, "v") || strings.HasPrefix(version, "V") {
+diff --git a/internal/client/codex/models/models_test.go b/internal/client/codex/models/models_test.go
+index 723cf8111e5f299a08508b94780e0e2a234edda5..a5081ed07b365fa39d2e0670896718cf81bee70c 100644
+--- a/internal/client/codex/models/models_test.go
++++ b/internal/client/codex/models/models_test.go
+@@ -2,6 +2,7 @@ package models
+ 
+ import (
+ 	"encoding/json"
++	"reflect"
+ 	"testing"
+ 
+ 	"github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
+@@ -318,6 +319,73 @@ func TestSupportsExtendedReasoningLevels(t *testing.T) {
+ 	}
+ }
+ 
++// Codex 0.151.0 and later send the "persistent" level as reasoning.effort
++// "disabled", which the proxy routes for a model offering persistent. An older
++// client would send "persistent" itself, so it is not offered the level.
++func TestCodexClientModelsResponse_ServesPersistentFromCodex0151(t *testing.T) {
++	var base codexClientModelsPayload
++	if err := json.Unmarshal(registry.GetCodexClientModelsJSON(), &base); err != nil {
++		t.Fatal(err)
++	}
++	var template map[string]any
++	for _, model := range base.Models {
++		if stringModelValue(model, "slug") == "gpt-5.5" {
++			template = cloneCodexClientModelMap(model)
++		}
++	}
++	if template == nil {
++		t.Fatal("base catalog has no gpt-5.5")
++	}
++	template["slug"] = "gpt-persistent-test"
++	template["default_reasoning_level"] = "medium"
++	template["supported_reasoning_levels"] = []any{
++		map[string]any{"effort": "low", "description": "Low"},
++		map[string]any{"effort": "medium", "description": "Medium"},
++		map[string]any{"effort": "max", "description": "Max"},
++		map[string]any{"effort": "ultra", "description": "Ultra"},
++		map[string]any{"effort": "persistent", "description": "Keep working on long-running tasks"},
++	}
++	if _, rejected := registry.SetCodexClientLiveTemplates([]map[string]any{template}); len(rejected) > 0 {
++		t.Fatalf("live template rejected: %v", rejected)
++	}
++	t.Cleanup(func() { registry.SetCodexClientLiveTemplates(nil) })
++
++	for _, tt := range []struct {
++		version string
++		want    []string
++	}{
++		{"0.179.0", []string{"low", "medium", "max", "ultra", "persistent"}},
++		{"0.151.0", []string{"low", "medium", "max", "ultra", "persistent"}},
++		{"", []string{"low", "medium", "max", "ultra", "persistent"}},
++		{"0.150.9", []string{"low", "medium", "max", "ultra"}},
++		{"0.143.0", []string{"low", "medium"}},
++	} {
++		resp := BuildResponseForClient([]map[string]any{{"id": "gpt-persistent-test"}}, nil, false, tt.version)
++		models, _ := resp["models"].([]map[string]any)
++		var entry map[string]any
++		for _, model := range models {
++			if stringModelValue(model, "slug") == "gpt-persistent-test" {
++				entry = model
++			}
++		}
++		if entry == nil {
++			t.Fatalf("client %q: no gpt-persistent-test entry", tt.version)
++		}
++		var got []string
++		levels, _ := entry["supported_reasoning_levels"].([]any)
++		for _, raw := range levels {
++			level, _ := raw.(map[string]any)
++			got = append(got, stringModelValue(level, "effort"))
++		}
++		if !reflect.DeepEqual(got, tt.want) {
++			t.Errorf("client %q: efforts %v, want %v", tt.version, got, tt.want)
++		}
++		if def := stringModelValue(entry, "default_reasoning_level"); def != "medium" {
++			t.Errorf("client %q: default_reasoning_level %q, want medium", tt.version, def)
++		}
++	}
++}
++
+ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
+ 	codexClientModelTemplatesMu.Lock()
+ 	previousLoaded := codexClientModelTemplatesLoaded
 diff --git a/internal/client/codex/optimize-multi-agent-v2/delegation_content.go b/internal/client/codex/optimize-multi-agent-v2/delegation_content.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..fb0d2210ae8dc268a2f449607693332008c25d87
@@ -18336,10 +18477,10 @@ index a1a648f09cda5e963edd190a7185f36d3f113956..0732f951b90c765545ea8dd907b6f2f6
  
 diff --git a/sdk/cliproxy/live_models.go b/sdk/cliproxy/live_models.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..bc4c7e034037ae6a03f9186e715ef37029bbf452
+index 0000000000000000000000000000000000000000..5212dc2909ed92b1b1e3616e3639d9b6cb8b569b
 --- /dev/null
 +++ b/sdk/cliproxy/live_models.go
-@@ -0,0 +1,959 @@
+@@ -0,0 +1,971 @@
 +package cliproxy
 +
 +import (
@@ -19029,6 +19170,11 @@ index 0000000000000000000000000000000000000000..bc4c7e034037ae6a03f9186e715ef370
 +// stays in the client template but not in the routing metadata.
 +var liveModelThinkingLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 +
++// codexPersistentWireLevel is the reasoning.effort Codex sends for a model's
++// "persistent" level: Persistent mode keeps "persistent" in the client's own
++// settings, and the Responses API calls it "disabled".
++const codexPersistentWireLevel = "disabled"
++
 +func orderedThinkingLevels(supported map[string]bool) []string {
 +	levels := make([]string, 0, len(liveModelThinkingLevels))
 +	for _, level := range liveModelThinkingLevels {
@@ -19288,7 +19434,14 @@ index 0000000000000000000000000000000000000000..bc4c7e034037ae6a03f9186e715ef370
 +				}
 +			}
 +		}
-+		if levels := orderedThinkingLevels(efforts); len(levels) > 0 {
++		levels := orderedThinkingLevels(efforts)
++		// Routed after every ordinary level, so Levels[0] stays the lowest real
++		// effort: the one a "none" request falls back to on a model that cannot
++		// turn reasoning off.
++		if efforts["persistent"] && len(levels) > 0 {
++			levels = append(levels, codexPersistentWireLevel)
++		}
++		if len(levels) > 0 {
 +			info.Thinking = &registry.ThinkingSupport{Levels: levels}
 +		}
 +		if known := static[slug]; known != nil {
@@ -19301,10 +19454,10 @@ index 0000000000000000000000000000000000000000..bc4c7e034037ae6a03f9186e715ef370
 +}
 diff --git a/sdk/cliproxy/live_models_test.go b/sdk/cliproxy/live_models_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca560f7571e261463d1c0517250e4191dde78f63
+index 0000000000000000000000000000000000000000..90b93fd28c44cebe98f678af95a54a0dfd4655a8
 --- /dev/null
 +++ b/sdk/cliproxy/live_models_test.go
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,612 @@
 +package cliproxy
 +
 +import (
@@ -19324,8 +19477,10 @@ index 0000000000000000000000000000000000000000..ca560f7571e261463d1c0517250e4191
 +	internalconfig "github.com/router-for-me/CLIProxyAPI/v7/internal/config"
 +	"github.com/router-for-me/CLIProxyAPI/v7/internal/livemodels"
 +	internalregistry "github.com/router-for-me/CLIProxyAPI/v7/internal/registry"
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/thinking"
 +	coreauth "github.com/router-for-me/CLIProxyAPI/v7/sdk/cliproxy/auth"
 +	"github.com/router-for-me/CLIProxyAPI/v7/sdk/config"
++	"github.com/tidwall/gjson"
 +)
 +
 +// Recorded 2026-09-28 from GET https://api.anthropic.com/v1/models (trimmed
@@ -19405,6 +19560,58 @@ index 0000000000000000000000000000000000000000..ca560f7571e261463d1c0517250e4191
 +	}
 +	if models[1].Thinking != nil || !reflect.DeepEqual(models[1].SupportedInputModalities, []string{"text"}) {
 +		t.Fatalf("reserve = %+v", models[1])
++	}
++}
++
++// Codex keeps Persistent mode as "persistent" in its own settings and sends
++// reasoning.effort "disabled". A model whose template offers persistent admits
++// that value after its ordinary levels; a model that does not still refuses it.
++func TestCodexModelInfosAdmitPersistentAsDisabled(t *testing.T) {
++	levels := func(efforts ...string) []any {
++		out := make([]any, 0, len(efforts))
++		for _, effort := range efforts {
++			out = append(out, map[string]any{"effort": effort})
++		}
++		return out
++	}
++	models, _ := codexModelInfos([]map[string]any{
++		{"slug": "gpt-astra-test", "supported_reasoning_levels": levels("low", "medium", "high", "xhigh", "max", "ultra", "persistent")},
++		{"slug": "gpt-sol-test", "supported_reasoning_levels": levels("low", "high", "ultra")},
++	})
++	astra, sol := models[0], models[1]
++	if astra.Thinking == nil || !reflect.DeepEqual(astra.Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max", "disabled"}) {
++		t.Fatalf("astra thinking = %+v", astra.Thinking)
++	}
++	if sol.Thinking == nil || !reflect.DeepEqual(sol.Thinking.Levels, []string{"low", "high"}) {
++		t.Fatalf("sol thinking = %+v", sol.Thinking)
++	}
++
++	// The request path every Codex executor takes (helps.ApplyRequestThinking).
++	for _, tc := range []struct {
++		info    *ModelInfo
++		effort  string
++		want    string
++		wantErr bool
++	}{
++		{info: astra, effort: "disabled", want: "disabled"},
++		{info: astra, effort: "high", want: "high"},
++		// "none" still falls back to the lowest real level, never to Persistent.
++		{info: astra, effort: "none", want: "low"},
++		// The client's own name for the mode is not a wire value.
++		{info: astra, effort: "persistent", wantErr: true},
++		{info: sol, effort: "disabled", wantErr: true},
++	} {
++		body := []byte(`{"model":"` + tc.info.ID + `","reasoning":{"effort":"` + tc.effort + `"}}`)
++		out, err := thinking.ApplyThinkingWithModelInfo(body, nil, tc.info.ID, "openai-response", "codex", "codex", tc.info)
++		if tc.wantErr {
++			if err == nil {
++				t.Errorf("%s effort %q: accepted as %q", tc.info.ID, tc.effort, gjson.GetBytes(out, "reasoning.effort").String())
++			}
++			continue
++		}
++		if got := gjson.GetBytes(out, "reasoning.effort").String(); err != nil || got != tc.want {
++			t.Errorf("%s effort %q: got %q, err %v; want %q", tc.info.ID, tc.effort, got, err, tc.want)
++		}
 +	}
 +}
 +

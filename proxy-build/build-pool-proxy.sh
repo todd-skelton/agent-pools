@@ -51,7 +51,7 @@ cd "$source_dir"
 # Build-Pool-Proxy.ps1's first gate (the plugin-directory tests are skipped there too).
 go test ./sdk/cliproxy ./sdk/cliproxy/auth ./sdk/api/handlers/... ./internal/registry ./internal/clientversion \
   ./internal/livemodels ./internal/api/handlers/management ./internal/runtime/executor/helps \
-  ./internal/translator/claude/... ./internal/translator/common ./internal/auth/claude \
+  ./internal/translator/claude/... ./internal/translator/common ./internal/auth/claude ./internal/client/codex/models \
   -skip 'ReturnsNotFoundForUnknownPlugin' -count=1 -timeout 300s
 
 # Its executor gate: only the pool's own suites in that package.
