@@ -3,17 +3,13 @@
 //! the listed predecessor's entry is copied under the new id (its name's version changed, every
 //! other field kept) and the predecessor is hidden, so threads pinned to it keep its metadata.
 //! A family the catalog does not list is a new model, not a version bump, and is left alone.
+//! Under the pool's `visibleModelFamilies` (a catalog with hidden models), only the shown
+//! current models stay listed; every other entry is hidden, never removed, so it still works
+//! by name.
 use pools_gateway::model_catalog::Catalog;
+pub(crate) use pools_gateway::model_catalog::family;
 use serde_json::{Value, json};
 use std::path::Path;
-
-/// `gpt-6.3-astra` is family `gpt-astra` at version `6.3`; `claude-opus-5-5` is `claude-opus`
-/// at `5-5`. An id without a numeric part has no version.
-pub(crate) fn family(id: &str) -> (String, String) {
-    let numeric = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let (version, name): (Vec<&str>, Vec<&str>) = id.split('-').partition(|t| numeric(t));
-    (name.join("-"), version.join("-"))
-}
 
 fn slug(m: &Value) -> &str {
     m["slug"].as_str().unwrap_or_default()
@@ -27,7 +23,8 @@ fn listed(m: &Value) -> bool {
 pub fn sync(doc: &mut Value, catalog: &Catalog) -> Result<Vec<Value>, &'static str> {
     let models = doc.get_mut("models").and_then(Value::as_array_mut).ok_or("Codex model catalog has no models list")?;
     let mut changes = Vec::new();
-    for current in catalog.models.iter().filter(|m| !m.admitted_efforts.is_empty()) {
+    let policy = catalog.hides_any();
+    for current in catalog.shown().filter(|m| !m.admitted_efforts.is_empty()) {
         let (name, version) = family(&current.id);
         if version.is_empty() {
             continue;
@@ -36,24 +33,38 @@ pub fn sync(doc: &mut Value, catalog: &Catalog) -> Result<Vec<Value>, &'static s
             .filter(|&i| slug(&models[i]) != current.id && { let (n, v) = family(slug(&models[i])); n == name && !v.is_empty() })
             .collect();
         let shown: Vec<usize> = siblings.iter().copied().filter(|&i| listed(&models[i])).collect();
-        let Some(&template) = shown.first() else { continue };
+        // A family the pool shows is brought in from a hidden predecessor too.
+        let Some(&template) = shown.first().or(if policy { siblings.first() } else { None }) else { continue };
         let hidden: Vec<String> = shown.iter().map(|&i| slug(&models[i]).to_string()).collect();
         for &i in &shown {
             models[i]["visibility"] = json!("hide");
         }
         if let Some(i) = models.iter().position(|m| slug(m) == current.id) {
+            if shown.is_empty() && listed(&models[i]) {
+                continue;
+            }
             models[i]["visibility"] = json!("list");
             changes.push(json!({"shown":current.id,"hidden":hidden}));
             continue;
         }
+        let from = slug(&models[template]).to_string();
         let mut entry = models[template].clone();
-        let old = family(slug(&models[template])).1.replace('-', ".");
+        let old = family(&from).1.replace('-', ".");
         let display = entry["display_name"].as_str().unwrap_or_default();
         entry["display_name"] = json!(if display.contains(&old) { display.replace(&old, &version.replace('-', ".")) } else { current.id.clone() });
         entry["slug"] = json!(current.id);
         entry["visibility"] = json!("list");
         models.insert(template, entry);
-        changes.push(json!({"added":current.id,"from":hidden[0],"hidden":hidden}));
+        changes.push(json!({"added":current.id,"from":from,"hidden":hidden}));
+    }
+    if policy {
+        for model in models.iter_mut() {
+            let want = if catalog.lists(slug(model)) { "list" } else { "hide" };
+            if model["visibility"] != want {
+                model["visibility"] = json!(want);
+                changes.push(json!({"visibility":want,"model":slug(model)}));
+            }
+        }
     }
     Ok(changes)
 }
@@ -160,6 +171,31 @@ mod tests {
         assert_eq!(changes, [json!({"shown":"gpt-6.3-astra","hidden":["gpt-6.2-astra"]})]);
         assert_eq!(d["models"][0]["visibility"], "list");
         assert_eq!(d["models"][1]["visibility"], "hide");
+    }
+
+    #[test]
+    fn the_pool_visibility_policy_lists_only_shown_current_models_and_hides_the_rest() {
+        use pools_gateway::model_catalog::Visibility;
+        let mut d = doc();
+        d["models"].as_array_mut().unwrap().push(json!({"slug":"claude-fable-5-1","display_name":"Claude Fable 5.1","visibility":"hide","priority":7}));
+        d["models"].as_array_mut().unwrap().push(json!({"slug":"gpt-image-2","display_name":"GPT Image 2","visibility":"list","priority":50}));
+        let c = catalog(&[("gpt-6.3-astra", &["high"]), ("gpt-6.2-sol", &["high"]), ("claude-opus-5-6", &["high"]), ("claude-fable-5-2", &["high"])])
+            .with_visibility(&Visibility::families(["gpt-astra", "claude-opus", "claude-fable"]));
+        assert!(!sync(&mut d, &c).unwrap().is_empty());
+        let m = d["models"].as_array().unwrap();
+        let listed: Vec<&str> = m.iter().filter(|e| listed(e)).map(slug).collect();
+        assert_eq!(listed, ["gpt-6.3-astra", "claude-opus-5-6", "claude-fable-5-2"]);
+        // Every entry is kept, hidden, so pinned threads and models used by name still work.
+        for kept in ["gpt-6.2-astra", "gpt-6.2-sol", "claude-opus-5-5", "codex-auto-review", "claude-fable-5-1", "gpt-image-2"] {
+            assert_eq!(m.iter().find(|e| slug(e) == kept).unwrap()["visibility"], "hide", "{kept}");
+        }
+        // A shown family is brought in from a hidden predecessor.
+        assert_eq!(m.iter().find(|e| slug(e) == "claude-fable-5-2").unwrap()["display_name"], "Claude Fable 5.2");
+        assert!(sync(&mut d, &c).unwrap().is_empty());
+        // Without the policy, the file is left as the owner has it.
+        let before = d.clone();
+        assert!(sync(&mut d, &catalog(&[("gpt-6.3-astra", &["high"])])).unwrap().is_empty());
+        assert_eq!(d, before);
     }
 
     #[test]

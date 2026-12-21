@@ -186,6 +186,56 @@ async fn codex_model_lists_gain_the_pool_auto_compact_limits() {
 }
 
 #[tokio::test]
+async fn the_pool_visibility_policy_hides_models_from_lists_only() {
+    let pool: Handler = Arc::new(|s| {
+        let body = if s.path.contains("client_version=") {
+            json!({"models":[
+                {"slug":"gpt-6.3-astra","visibility":"list"},
+                {"slug":"gpt-6-luna","visibility":"list"},
+                {"slug":"claude-opus-5-6","visibility":"list"},
+                {"slug":"claude-opus-5-5","visibility":"list"},
+                {"slug":"gpt-image-2","visibility":"list"}
+            ]})
+        } else {
+            json!({"ok":true})
+        };
+        Response::builder().header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+    });
+    let f = fixture_with(pool, json_service(), |c| {
+        c.model_catalog = Arc::new(|| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
+            "gpt-6.3-astra":{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]},
+            "gpt-6-luna":{"role":"current","provider":"codex","efforts":["low"],"admittedEfforts":["low"]},
+            "claude-opus-5-6":{"role":"current","provider":"claude","efforts":["high"],"admittedEfforts":["high"]}
+        }})));
+        c.visibility = Arc::new(|| pools_gateway::model_catalog::Visibility::families(["gpt-astra", "claude-opus"]));
+    }).await;
+    // Older clients refuse unknown fields, so only a client that asks learns what is hidden.
+    let plain = f.call("GET", "/v1/agent-pools/models?autoCompact=1", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert!(!plain.body.contains("hidden"));
+    let r = f.call("GET", "/v1/agent-pools/models?autoCompact=1&visibility=1", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!(r.status, 200);
+    let catalog: pools_gateway::model_catalog::Catalog = serde_json::from_str(&r.body).unwrap();
+    catalog.validate().unwrap();
+    assert_eq!(catalog.shown().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.3-astra", "claude-opus-5-6"]);
+    assert_eq!(catalog.models.len(), 3);
+    // Codex lists the shown current models; the rest stay in its list, hidden.
+    let codex = f.call("GET", "/v1/models?client_version=0.179.0", &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!(codex.status, 200);
+    let list: Value = serde_json::from_str(&codex.body).unwrap();
+    let seen: Vec<(&str, &str)> = list["models"].as_array().unwrap().iter().map(|m| (m["slug"].as_str().unwrap(), m["visibility"].as_str().unwrap())).collect();
+    assert_eq!(seen, [("gpt-6.3-astra", "list"), ("gpt-6-luna", "hide"), ("claude-opus-5-6", "list"), ("claude-opus-5-5", "hide"), ("gpt-image-2", "hide")]);
+    // Hidden models are still served: a request for one goes to the pool as asked.
+    let image_body = json!({"model":"gpt-image-2","prompt":"x"}).to_string();
+    let image = f.call("POST", "/v1/images/generations", &[("x-api-key", MACHINE_KEY), ("content-type", "application/json")], Some(&image_body)).await;
+    assert_eq!(image.status, 200, "{}", image.body);
+    let luna_body = json!({"model":"gpt-6-luna","input":"x"}).to_string();
+    let luna = f.call("POST", "/v1/responses", &[("x-api-key", MACHINE_KEY), ("content-type", "application/json")], Some(&luna_body)).await;
+    assert_eq!(luna.status, 200, "{}", luna.body);
+    let paths: Vec<String> = f.pool_seen().iter().map(|s| s.path.clone()).collect();
+    assert!(paths.iter().any(|p| p == "/v1/images/generations") && paths.iter().any(|p| p == "/v1/responses"), "{paths:?}");
+}
+
+#[tokio::test]
 async fn a_machine_host_serves_the_machine_api_only() {
     let f = fixture_with(sse_pool(), json_service(), |c| {
         c.machine_hosts = vec!["pool.tailnet.test".into()];
