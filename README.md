@@ -1071,6 +1071,16 @@ llvm-mingw (`<install>\build`).
    400s. 7.2.158-pool.59 (2026-12-10) puts each such turn right before the next assistant
    message, or last; leading developer messages, non-text ones, and models that reject a
    mid-conversation system turn keep the top-level placement.
+   7.2.158-pool.61 (2026-12-21) routes Codex's Persistent mode. Codex 0.151.0 and later keep the
+   mode as the effort `persistent` in their own settings and send `reasoning.effort` `"disabled"`.
+   The proxy admitted only the ordinary efforts a model's live template lists, so it refused such
+   a request itself with 400 (`level "disabled" not supported`), and its Codex catalog removed
+   `persistent`, which hid the mode from clients reading it. A model whose template offers
+   `persistent` (gpt-6.3-astra on 2026-12-21) now also admits `"disabled"`, after its ordinary
+   efforts, so a `none` request still falls back to the lowest of those. The catalog keeps
+   `persistent` for clients from 0.151.0 on; an older one would send `"persistent"` itself. The
+   request log and the ledger record these turns at effort `disabled`, and quota fallback never
+   moves one to Claude, since no Claude model admits that effort.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
@@ -1493,6 +1503,11 @@ file, with the previous copy kept as `<file>.bak` and its line endings preserved
 run `sync` against `state/model-registry.json` after the hourly refresh (for example from cron
 at :20); on a client, set `splitter.json` `codexCatalog` and the splitter's hourly catalog
 refresh runs it. Codex reads the file at startup, so restart it to see a new entry.
+
+`sync` never adds an effort, so a file offers only the efforts its owner listed. Codex's
+Persistent mode needs `persistent` in the model's `supported_reasoning_levels` and, for its
+24-hour deadline, `model_messages.persistent_turn_budget`; the pool's own list
+(`GET /v1/models?client_version=`) carries both for a model that offers the mode.
 
 ### Auto-compact windows
 

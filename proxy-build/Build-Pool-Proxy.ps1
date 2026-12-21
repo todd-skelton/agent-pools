@@ -35,7 +35,9 @@ try {
   # pool.17 adds the live model list, tool route and installed client version
   # packages (sdk/cliproxy, sdk/api/handlers, registry, clientversion, livemodels).
   # pool.19 adds the Claude refresh client (internal/auth/claude).
-  & $poolGo test ./sdk/cliproxy ./sdk/cliproxy/auth ./sdk/api/handlers/... ./internal/registry ./internal/clientversion ./internal/livemodels ./internal/api/handlers/management ./internal/runtime/executor/helps ./internal/translator/claude/... ./internal/translator/common ./internal/auth/claude -skip 'ReturnsNotFoundForUnknownPlugin' -count=1 -timeout 300s
+  # pool.61 adds the Codex client catalog (internal/client/codex/models), which
+  # serves the Persistent level only to clients that send it as "disabled".
+  & $poolGo test ./sdk/cliproxy ./sdk/cliproxy/auth ./sdk/api/handlers/... ./internal/registry ./internal/clientversion ./internal/livemodels ./internal/api/handlers/management ./internal/runtime/executor/helps ./internal/translator/claude/... ./internal/translator/common ./internal/auth/claude ./internal/client/codex/models -skip 'ReturnsNotFoundForUnknownPlugin' -count=1 -timeout 300s
   if ($LASTEXITCODE -ne 0) { throw 'Proxy tests failed' }
   # The executor package as a whole has unrelated upstream failures
   # (OpenAICompat tool-result modalities, a timing-sensitive Antigravity pool
