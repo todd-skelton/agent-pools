@@ -294,7 +294,8 @@ fn launcher(profile: &Path, exe: &Path) -> String {
         Err(_) => exe.display().to_string().replace('%', "%%"),
     };
     // One line that ends the script: the restarted splitter rewrites this file while it runs.
-    format!("@\"{exe}\" update \"%~dp0.\" %* & exit /b\r\n")
+    // A bare `exit /b` would answer 0 for a failed update.
+    format!("@\"{exe}\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n")
 }
 
 /// Once per approved release that is not the running build (`running`, its hash): a line in the
@@ -382,7 +383,7 @@ mod tests {
     #[test]
     fn the_launcher_names_a_build_inside_the_client_directory_relatively() {
         let profile = Path::new(r"C:\Users\x\client");
-        assert_eq!(launcher(profile, &profile.join(r"bin\ab\pools-rs.exe")), "@\"%~dp0bin\\ab\\pools-rs.exe\" update \"%~dp0.\" %* & exit /b\r\n");
-        assert_eq!(launcher(profile, Path::new(r"D:\100%\pools-rs.exe")), "@\"D:\\100%%\\pools-rs.exe\" update \"%~dp0.\" %* & exit /b\r\n");
+        assert_eq!(launcher(profile, &profile.join(r"bin\ab\pools-rs.exe")), "@\"%~dp0bin\\ab\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
+        assert_eq!(launcher(profile, Path::new(r"D:\100%\pools-rs.exe")), "@\"D:\\100%%\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
     }
 }

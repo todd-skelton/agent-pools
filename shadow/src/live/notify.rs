@@ -14,6 +14,22 @@ pub fn payload(title: &str, body: &str) -> String {
 }
 
 #[cfg(windows)]
+const APP: &str = "Agent Pools";
+
+/// Names the sender for this user (`HKCU\Software\Classes\AppUserModelId\Agent Pools`). Windows
+/// takes a toast from a program without a shortcut or this entry, but does not list it as a
+/// sender.
+#[cfg(windows)]
+fn register() {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, value, name) = (wide(&format!(r"Software\Classes\AppUserModelId\{APP}")), wide("DisplayName"), wide(APP));
+    // SAFETY: each pointer is to a NUL-terminated buffer that outlives the call, and the size is
+    // the data's in bytes. A failure leaves the toast as it was without the entry.
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, name.as_ptr().cast(), (name.len() * 2) as u32) };
+}
+
+#[cfg(windows)]
 fn show(xml: &str) -> windows::core::Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
@@ -22,10 +38,11 @@ fn show(xml: &str) -> windows::core::Result<()> {
     // SAFETY: joins this (blocking-pool) thread to the multithreaded apartment; an already
     // initialized thread answers S_FALSE or RPC_E_CHANGED_MODE, and either way WinRT works.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    register();
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(xml))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("Agent Pools"))?.Show(&toast)
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP))?.Show(&toast)
 }
 
 #[cfg(not(windows))]
