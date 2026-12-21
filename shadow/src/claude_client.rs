@@ -6,6 +6,7 @@ pub mod desktop_picker;
 mod private;
 pub mod projects;
 pub mod models;
+pub mod update;
 
 use base64::Engine;
 use pools_gateway::claude_split;
@@ -238,6 +239,12 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let state_path = profile.join("probe-proxy.json");
     private::write(&state_path, json!({"schema":"claude-splitter/v1","runtime":"pools-rs","port":port,"pid":std::process::id(),"instanceId":handle.instance_id(),"proxyKey":key,"poolOrigin":c["poolOrigin"]}).to_string().as_bytes())?;
     println!("Agent Pools Claude splitter on 127.0.0.1:{port}");
+    if cfg!(windows)
+        && update::standalone()
+        && let Err(error) = update::write_launcher(profile)
+    {
+        log(profile, json!({"route":"client-update-launcher","error":error.to_string()}));
+    }
     let renew = async {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -264,9 +271,14 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     // Code (generated agents, picker and the live catalog) without a manual configure. Shortly
     // after startup, then hourly after the pool's :15 registry refresh.
     let refresh_models = async {
+        // The file is read once: a build is never replaced in place.
+        let running = update::standalone().then(|| std::env::current_exe().and_then(std::fs::read).ok()).flatten().map(|b| crate::client_release::sha256(&b));
         tokio::time::sleep(CATALOG_FIRST).await;
         loop {
             refresh_catalog(profile, &handle, picker_handle.as_ref()).await;
+            if let Some(running) = &running {
+                update::notice(profile, running).await;
+            }
             tokio::time::sleep(crate::writer::models::until_minute(CATALOG_MINUTE)).await;
         }
     };
@@ -301,7 +313,13 @@ async fn refresh_catalog(profile: &Path, handle: &claude_split::Handle, picker: 
     };
     if managed {
         match models::apply(profile, catalog.clone()) {
-            Ok(models::Refresh::Unchanged) => {}
+            // Provisioned already, perhaps by `configure` since this process read the catalog.
+            Ok(models::Refresh::Unchanged) => {
+                let _ = handle.replace_catalog(catalog.clone());
+                if let Some(p) = picker {
+                    let _ = p.replace_rows(pools_gateway::desktop_picker::Row::openai(&catalog));
+                }
+            }
             Ok(models::Refresh::Changed { catalog, summary }) => {
                 let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
                 let live = handle.replace_catalog(catalog.clone()).err();

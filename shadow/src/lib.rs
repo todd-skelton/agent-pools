@@ -16,6 +16,7 @@
 
 mod app;
 pub mod claude_client;
+mod client_release;
 pub mod codex_catalog;
 mod dash;
 mod design;
@@ -57,6 +58,15 @@ fn secs(key: &str, default: u64) -> Duration {
 /// `pools-rs.exe` (the same with no console, for the scheduled tasks) both call this.
 pub fn run() -> std::io::Result<()> {
     match std::env::args().nth(1).as_deref() {
+        Some("update") => {
+            claude_client::update::attach_console();
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::update::command(&args));
+        }
+        Some("client-release") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(client_release::command(&args));
+        }
         Some("claude-models") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::models::command(&args));

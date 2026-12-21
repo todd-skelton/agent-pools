@@ -17,8 +17,8 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
    the client's DPAPI store, replacing a stored one. Without an entry, an installed client's key
    is used, then the URL and key set up by Connect-Machine.ps1 under -MachineRoot
    (default $HOME\.agent-pools). -PromptKey asks for the key instead (hidden input).
-2. Downloads pools-rs.exe and its .sha256 from the GitHub release (-Release, default the
-   latest) and refuses a file whose hash does not match.
+2. Downloads pools-rs.exe and its .sha256 from the GitHub release (-Release, default the one the
+   pool approved, or the latest when it approved none) and refuses a file whose hash does not match.
 3. Runs Connect-ClaudeCode.ps1 (protected client directory, at-logon task, health and pool
    checks, Claude settings), then Register-ClaudeModels.ps1 (OpenAI and Claude picker entries
    and pool subagents) and restarts the client so it serves them.
@@ -26,12 +26,13 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
 The gateway entry is left in place. Afterwards sign in to Claude.ai (claude auth login
 --claudeai), switch Claude Desktop to 'Sign in with Claude.ai' and local Code, and turn on
 Remote Control. -StageOnly downloads and stages the client without changing Claude or tasks.
-Rerun it to upgrade to a newer release.
+Later releases install with <client directory>\update.cmd, which needs no clone; rerunning this
+script upgrades too.
 #>
 [CmdletBinding()]
 param(
   [string]$Url,
-  [string]$Release = 'latest',
+  [string]$Release,
   [string]$Repo = 'todd-skelton/agent-pools',
   [string]$ClientRoot = (Join-Path $HOME '.agent-pools\claude-split'),
   [string]$ClaudeProfile = $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }),
@@ -43,7 +44,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'The client uses Windows DPAPI and Task Scheduler.' }
 if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw '-Repo must be owner/name.' }
-if ($Release -ne 'latest' -and $Release -notmatch '^[A-Za-z0-9_.-]+$') { throw '-Release must be latest or a release tag.' }
+if ($Release -and $Release -notmatch '^[A-Za-z0-9_.-]+$') { throw '-Release must be latest or a release tag.' }
 $ClientRoot = [IO.Path]::GetFullPath($ClientRoot)
 $taskName = 'Agent Pools - Claude split'
 
@@ -131,6 +132,20 @@ catch {
   throw "Could not check the key against $Url (HTTP $code, $($_.Exception.GetType().Name)). Nothing was installed."
 }
 "The pool accepted the key."
+if (-not $Release) {
+  # The release the pool approved for its machines. A pool without one, or an older gateway, answers 404.
+  $Release = 'latest'
+  try { $approved = [string](Invoke-RestMethod -Uri "$Url/v1/agent-pools/client" -Headers @{ Authorization = "Bearer $key" } -NoProxy -TimeoutSec 30 -MaximumRedirection 0).version }
+  catch {
+    $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+    if ($code -ne 404) { throw "Could not read the pool's approved client release (HTTP $code, $($_.Exception.GetType().Name)). Nothing was installed; pass -Release to choose one." }
+    $approved = $null
+  }
+  if ($approved) {
+    if ($approved -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { throw "The pool's approved client release has an invalid name. Nothing was installed." }
+    $Release = $approved
+  }
+}
 $connect.PoolKey = ConvertTo-SecureString -String $key -AsPlainText -Force
 $key = $null
 

@@ -242,6 +242,9 @@ pub async fn serve_gateway(install: Install) -> std::io::Result<()> {
     // `visibleModelFamilies` (`["gpt-astra", "claude-opus", ...]`), read again on each request.
     let visible = install.clone();
     config.visibility = Arc::new(move || pools_gateway::model_catalog::Visibility::from_settings(visible.settings().get("visibleModelFamilies")));
+    // `clientRelease`, the approved client build, read again on each request.
+    let releases = install.clone();
+    config.client_releases = Arc::new(move || crate::client_release::offered(&releases.root, &releases.settings()));
     config.session_secret = Arc::new(move || match secrets.get().get("publicGatewaySessionSecret").and_then(Value::as_str) {
         Some(s) if s.chars().count() >= 32 => Ok(s.to_string()),
         _ => Err("publicGatewaySessionSecret missing".into()),

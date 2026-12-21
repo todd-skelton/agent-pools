@@ -1,6 +1,8 @@
 # Builds the Windows client binary (pools-rs.exe) that remote-client\Bootstrap-SignedInCode.ps1
 # downloads. Pull requests only build it; a push to main also publishes it as the latest
-# release (tag client-<short sha>) with its SHA-256 next to it.
+# release (tag client-<short sha>) with its SHA-256 and a signed manifest next to it. The
+# manifest is signed with the CLIENT_SIGNING_KEY secret (Ed25519); clients check it against
+# shadow/src/client_release/release-key.pem, compiled into the build they already run.
 name: Client release
 
 on:
@@ -48,15 +50,36 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: shadow/src/client_release/release-key.pem
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           name: pools-rs-windows-x64
+      - name: Sign
+        env:
+          CLIENT_SIGNING_KEY: ${{ secrets.CLIENT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          jq -n --arg version "client-${GITHUB_SHA::7}" --arg commit "$GITHUB_SHA" \
+            --arg sha256 "$(sha256sum pools-rs.exe | cut -d' ' -f1)" --argjson size "$(stat -c %s pools-rs.exe)" \
+            '{schema: "agent-pools-client/v1", version: $version, commit: $commit,
+              builds: {"windows-x64": {file: "pools-rs.exe", sha256: $sha256, size: $size}}}' > client-manifest.json
+          key="$RUNNER_TEMP/signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$CLIENT_SIGNING_KEY" > "$key")
+          openssl pkeyutl -sign -rawin -inkey "$key" -in client-manifest.json -out manifest.sig
+          # A key that is not the compiled-in one's other half must not reach a release.
+          openssl pkeyutl -verify -rawin -pubin -inkey shadow/src/client_release/release-key.pem \
+            -in client-manifest.json -sigfile manifest.sig
+          base64 -w0 manifest.sig > client-manifest.json.sig
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="client-${GITHUB_SHA::7}"
-          gh release create "$tag" pools-rs.exe pools-rs.exe.sha256 \
+          gh release create "$tag" pools-rs.exe pools-rs.exe.sha256 client-manifest.json client-manifest.json.sig \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "Windows client ${GITHUB_SHA::7}" \
             --notes "pools-rs.exe built from ${GITHUB_SHA}. Install it with remote-client/Bootstrap-SignedInCode.ps1."

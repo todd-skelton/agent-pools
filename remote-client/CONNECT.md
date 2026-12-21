@@ -167,8 +167,9 @@ claude -p "Reply with exactly: gateway-ok"
 ```
 
 The bootstrap takes the pool URL and key from step 1 (`~/.agent-pools/machine.json` and
-`machine-key.dpapi`), checks the key with the pool, downloads the released `pools-rs.exe` and
-refuses it unless its published SHA-256 matches, installs the at-logon splitter task
+`machine-key.dpapi`), checks the key with the pool, downloads the `pools-rs.exe` release the pool
+approved (the latest when it approved none), refuses it unless its published SHA-256 matches,
+installs the at-logon splitter task
 (`Agent Pools - Claude split`), points Claude Code's settings at the local splitter, and adds the
 pool's models to the picker. No admin rights are needed. Only Messages, token counting and model
 discovery go to the pool; sign-in, sessions, policy and Remote Control stay with the first-party
@@ -177,6 +178,18 @@ Control consent are the user's steps. Details: the `Signed-in Claude Code` secti
 [README](../README.md#signed-in-claude-code).
 
 macOS and Linux: not supported yet (the splitter uses DPAPI and Task Scheduler).
+
+To update later, when the pool approves a newer build (a notification says so), run this while no
+Claude session is working, because it restarts the splitter:
+
+```powershell
+& "$HOME\.agent-pools\claude-split\update.cmd" --check   # what is offered
+& "$HOME\.agent-pools\claude-split\update.cmd"
+```
+
+It checks the build's signature, keeps the machine's key and settings, and returns to the previous
+build if the new one does not answer. A client installed before `update.cmd` existed needs one
+more run of the bootstrap above.
 
 ## 5. Report
 
