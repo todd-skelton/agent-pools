@@ -1519,8 +1519,10 @@ its own; nothing else needs to change.
    (without the query the catalog is unchanged, so older clients still read it).
    `claude-models configure` and the splitter's hourly refresh write it into each generated
    agent's frontmatter (`autoCompactWindow`) and, for OpenAI choices, into `settings.json`
-   `modelSettings["pool--<model>--<effort>"].autoCompactWindow`; Claude Code otherwise assumes
-   1M for a model id it does not know. Claude choices keep Claude Code's own default, because
+   `modelSettings["pool--<model>--<effort>"].autoCompactWindow` and the plain
+   `modelSettings["<model>"]` (for `--model gpt-…` and `/model gpt-…`); Claude Code otherwise
+   assumes 1M, or the profile's own `autoCompactWindow`, for a model id it does not know.
+   Claude choices keep Claude Code's own default, because
    Claude Code reads a `pool--claude-…` entry as that Claude model's own and it would also change
    the model used directly. A window the user changes with `/autocompact` is theirs from then on,
    and disable removes only the windows provisioning wrote. A gateway without the field leaves
