@@ -1652,7 +1652,8 @@ message looks like the user's own. The gateway keeps a request in memory while i
 at most) and logs who asked whom, never what.
 
 **Delivery.** To ChatGPT with `codex queue`: `started` when the thread took the message within eight
-seconds, else `queued` until its turn ends or it is opened. To Claude with `$.session.send` from a
+seconds, else `queued` until its turn ends or it is opened. The command waits while Codex is busy; after
+30 s the answer is `pending`, and it goes on delivering. To Claude with `$.session.send` from a
 mod in a one-shot `claude -p`, which drops its own prompt, so no model runs: `delivered` once the
 session has it. The session must be running, and one that bypasses permission prompts holds the
 message for its user unless its `crossSessionInbound` setting is `accept`.

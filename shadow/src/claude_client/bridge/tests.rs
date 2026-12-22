@@ -107,3 +107,29 @@ async fn one_machine_asks_another_through_the_gateway() {
     receiver.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Codex can keep `codex queue` waiting; the sender gets an answer, and the message still goes in.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_slow_codex_is_left_to_finish() {
+    let profile = std::env::temp_dir().join(format!("bridge-slow-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let codex = profile.join("codex.cmd");
+    std::fs::write(&codex, "@ping -n 3 127.0.0.1 >nul\r\n@echo sent> \"%~dp0sent\"\r\n").unwrap();
+    let settings = Settings { codex: Some(codex.to_string_lossy().into()), ..Settings::default() };
+    let mut local = Local::new(&profile, &settings);
+    local.queue_wait = Duration::from_millis(200);
+    let answer = local.send(App::ChatGpt, ID, "hi", &sender(false)).await.unwrap();
+    assert_eq!(answer["status"], "pending", "{answer}");
+    let sent = profile.join("sent");
+    assert!(!sent.exists());
+    for _ in 0..100 {
+        if sent.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(sent.exists(), "the command was stopped");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::remove_dir_all(profile).unwrap();
+}

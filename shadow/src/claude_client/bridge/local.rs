@@ -14,6 +14,9 @@ use super::{App, Sender, Settings, title};
 use crate::live::machine::hide_window;
 
 const COMMAND: Duration = Duration::from_secs(30);
+/// How long a send waits for `codex queue` before it answers without it. The command waits inside
+/// Codex while Codex is busy: 0.4 s when idle, 2 to 6 s during a turn, and once more than 30 s.
+const QUEUE: Duration = Duration::from_secs(30);
 /// How long a send watches for the thread to take the message.
 const PICKUP: Duration = Duration::from_secs(8);
 /// How long a send waits for the sender's own title, which it can go without.
@@ -31,6 +34,7 @@ pub(super) struct Local {
     claude: String,
     codex: String,
     sender: PathBuf,
+    pub(super) queue_wait: Duration,
 }
 
 impl Local {
@@ -39,6 +43,7 @@ impl Local {
             claude: settings.claude.clone().unwrap_or_else(|| "claude".into()),
             codex: settings.codex.clone().unwrap_or_else(|| "codex".into()),
             sender: profile.join("bridge-sender"),
+            queue_wait: QUEUE,
         }
     }
 
@@ -161,7 +166,14 @@ impl Local {
     }
 
     async fn to_chatgpt(&self, id: &str, text: &str) -> Result<Value, String> {
-        let out = run(&self.codex, &["queue", &format!("--thread={id}"), &format!("--message={text}")], "").await?;
+        let mut queue = command(&self.codex);
+        // Never stopped halfway: the sender could not tell whether the message went in.
+        queue.args(["queue", &format!("--thread={id}"), &format!("--message={text}")]).kill_on_drop(false);
+        let queue = tokio::spawn(finish(queue, format!("{} queue", self.codex), String::new()));
+        let Ok(out) = tokio::time::timeout(self.queue_wait, queue).await else {
+            return Ok(json!({ "status": "pending", "note": "Codex is busy and has not confirmed the message yet. It keeps trying, so do not send it again." }));
+        };
+        let out = out.map_err(|e| format!("codex queue: {e}"))??;
         let queued = out.split_once("Queued message ").and_then(|(_, rest)| rest.split_whitespace().next()).ok_or("codex queue did not confirm the message")?;
 
         // The message is sent. What follows only tells the sender more, so it may not take long:
@@ -213,24 +225,24 @@ fn command(program: &str) -> Command {
     cmd
 }
 
-fn not_started(program: &str, error: &std::io::Error) -> String {
-    format!("could not start {program}: {error}")
+async fn run(program: &str, args: &[&str], input: &str) -> Result<String, String> {
+    let what = format!("{program} {}", args.first().copied().unwrap_or_default());
+    let mut cmd = command(program);
+    cmd.args(args);
+    tokio::time::timeout(COMMAND, finish(cmd, what.clone(), input.into())).await.unwrap_or_else(|_| Err(format!("{what} took too long")))
 }
 
-async fn run(program: &str, args: &[&str], input: &str) -> Result<String, String> {
-    let mut child = command(program).args(args).stderr(Stdio::piped()).spawn().map_err(|e| not_started(program, &e))?;
+/// Runs `cmd`, which errors call `what`, to its end; its output.
+async fn finish(mut cmd: Command, what: String, input: String) -> Result<String, String> {
+    let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("could not start {what}: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         // A program that does not read its input may have closed it.
         let _ = stdin.write_all(input.as_bytes()).await;
     }
-    let what = args.first().copied().unwrap_or_default();
-    let out = tokio::time::timeout(COMMAND, child.wait_with_output())
-        .await
-        .map_err(|_| format!("{program} {what} took too long"))?
-        .map_err(|e| format!("{program} {what}: {e}"))?;
+    let out = child.wait_with_output().await.map_err(|e| format!("{what}: {e}"))?;
     if !out.status.success() {
         let error = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{program} {what} failed: {}", error.trim().chars().take(300).collect::<String>()));
+        return Err(format!("{what} failed: {}", error.trim().chars().take(300).collect::<String>()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -246,7 +258,7 @@ struct Codex {
 
 impl Codex {
     async fn start(program: &str) -> Result<Codex, String> {
-        let mut child = command(program).arg("app-server").stderr(Stdio::null()).spawn().map_err(|e| not_started(program, &e))?;
+        let mut child = command(program).arg("app-server").stderr(Stdio::null()).spawn().map_err(|e| format!("could not start {program}: {e}"))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         let mut codex = Codex { _child: child, stdin, lines: BufReader::new(stdout).lines(), next: 0 };
         let client = json!({ "clientInfo": { "name": "agent-pools-bridge", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } });
