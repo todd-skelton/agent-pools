@@ -1582,6 +1582,10 @@ The pool offers its machines one approved client build, and a machine installs i
 | Install the approved build | each machine | `update.cmd` (`--check` only reports) |
 | Roll back | pool host, then each machine | `approve` the older release, then `update.cmd` |
 
+On a Linux pool host, `pools-rs` is `<root>/pool-rs/current/pools-rs`, and these commands need
+`AGENT_POOLS_ROOT=<root>` in the environment, as the systemd units set it; without it `--live`
+is refused.
+
 `update.cmd` is in the client directory (`~/.agent-pools/claude-split` by default); the splitter
 writes it at startup and it runs `pools-rs update` for that directory. `client-release list` shows
 what is mirrored under `<root>/client-releases/`. The approved version is `clientRelease` in
