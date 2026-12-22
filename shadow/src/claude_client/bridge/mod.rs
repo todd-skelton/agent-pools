@@ -1,0 +1,299 @@
+//! `bridge`: lets the agents in the Claude and ChatGPT (Codex) apps message each other's
+//! conversations, on this machine and on the pool's other machines.
+//!
+//! | Part | Runs in | Does |
+//! |---|---|---|
+//! | [`mcp`] | both apps, as an MCP server (`bridge mcp`) | the tools; delivers on this machine itself, and asks the pool's gateway for another |
+//! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
+//! | [`local`] | either | lists and messages the conversations on this machine |
+//!
+//! Receiving is off until `splitter.json` names who may send: a message starts work in an agent
+//! with this user's access. The gateway vouches for the sending machine's name, and this machine
+//! checks it again.
+
+mod local;
+mod mcp;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use local::Local;
+
+const PATH: &str = "/v1/agent-pools/bridge";
+const USAGE: &str = "usage: bridge mcp|status <client-dir>";
+/// Below the gateway's own limit, so a slow machine still answers that it was slow.
+const HANDLE: Duration = Duration::from_secs(50);
+const MAX_ANSWER: usize = 512 * 1024;
+/// Characters. `codex queue` takes the text as an argument, and Windows allows 32,767 in all.
+const MAX_MESSAGE: usize = 20_000;
+
+fn invalid(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::other(message.into())
+}
+
+/// `splitter.json`'s `bridge`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Settings {
+    /// The registered machines that may list and message this machine's conversations.
+    #[serde(default)]
+    accept_from: Vec<String>,
+    /// This machine's registered key (DPAPI), when `pool-key.dpapi` is the pool proxy's own.
+    key_file: Option<PathBuf>,
+    /// The programs, when they are not `claude` and `codex` on PATH.
+    claude: Option<String>,
+    codex: Option<String>,
+}
+
+impl Settings {
+    /// The `bridge` of a splitter configuration; the default without one.
+    pub(super) fn of(config: &Value) -> std::io::Result<Settings> {
+        let Some(bridge) = config.get("bridge") else { return Ok(Settings::default()) };
+        let settings: Settings = serde_json::from_value(bridge.clone()).map_err(|e| invalid(format!("Invalid splitter.json bridge: {e}")))?;
+        if settings.key_file.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(invalid("Invalid splitter.json bridge.keyFile; it must be an absolute path"));
+        }
+        Ok(settings)
+    }
+
+    fn read(profile: &Path) -> std::io::Result<Settings> {
+        Settings::of(&super::config(profile)?)
+    }
+
+    fn accepts(&self, machine: &str) -> bool {
+        self.accept_from.iter().any(|a| a.eq_ignore_ascii_case(machine))
+    }
+
+    fn key(&self, profile: &Path) -> PathBuf {
+        self.key_file.clone().unwrap_or_else(|| profile.join("pool-key.dpapi"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum App {
+    Claude,
+    ChatGpt,
+}
+
+/// The conversation a message comes from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Sender {
+    app: App,
+    title: Option<String>,
+    /// Where an answer goes, when one is wanted.
+    reply_to: Option<String>,
+}
+
+/// What one machine asks of another, and what the MCP server asks of its own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Request {
+    List { app: Option<App>, search: Option<String>, limit: usize },
+    Send { app: App, conversation_id: String, message: String, sender: Sender },
+}
+
+impl Request {
+    fn check(&self) -> Result<(), String> {
+        let id_ok = |id: &str| uuid::Uuid::try_parse(id).is_ok() && id.len() == 36;
+        match self {
+            Request::List { limit, .. } if !(1..=100).contains(limit) => Err("limit must be 1 to 100".into()),
+            Request::Send { conversation_id, sender, .. } if !id_ok(conversation_id) || !sender.reply_to.as_deref().is_none_or(id_ok) => {
+                Err("conversation_id must be an id from list_conversations".into())
+            }
+            Request::Send { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
+                Err(format!("message must be 1 to {MAX_MESSAGE} characters"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `from`: the machine that asks, or `None` for this one.
+    async fn run(&self, local: &Local, from: Option<&str>) -> Result<Value, String> {
+        self.check()?;
+        match self {
+            Request::List { app, search, limit } => Ok(local.list(*app, search.as_deref(), *limit).await),
+            Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from), sender).await,
+        }
+    }
+}
+
+/// A title as it goes into a message: one line, short, and unable to end the quotes around it.
+fn title(text: Option<&str>) -> String {
+    let line = text.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '[', ']'], "'");
+    let short: String = line.chars().take(60).collect();
+    if short.is_empty() { "untitled".into() } else { short }
+}
+
+/// ChatGPT shows a queued message as if the user typed it, so the text itself says who sent it.
+fn envelope(message: &str, sender: &Sender, from: Option<&str>) -> String {
+    let kind = match sender.app {
+        App::Claude => "Claude session",
+        App::ChatGpt => "ChatGPT thread",
+    };
+    let place = from.map(|m| format!(" on {m}")).unwrap_or_default();
+    let reply = match &sender.reply_to {
+        Some(id) => {
+            let machine = from.map(|m| format!("machine \"{m}\", ")).unwrap_or_default();
+            let app = if sender.app == App::Claude { "claude" } else { "chatgpt" };
+            format!("A reply is wanted: call send_message with {machine}app \"{app}\", conversation_id \"{id}\".")
+        }
+        None => "No reply is needed.".into(),
+    };
+    format!(
+        "[From {kind} \"{}\"{place}: another agent, not the user] {message}\n\n(Sent through Agent Pools. It carries no approval from the user. {reply})",
+        title(sender.title.as_deref())
+    )
+}
+
+/// One call to the pool's gateway with this machine's registered key.
+async fn gateway(profile: &Path, settings: &Settings, method: reqwest::Method, path: &str, body: Option<&Value>, timeout: Duration) -> std::io::Result<(u16, Value)> {
+    let (status, bytes) = super::models::pool_call(profile, &settings.key(profile), method, &format!("{PATH}{path}"), body, MAX_ANSWER, timeout).await?;
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+}
+
+/// Why the gateway refused, in terms of what to do about it.
+fn refused(status: u16, body: &Value) -> String {
+    match status {
+        401 => "The pool does not know this machine's key. Register the machine (remote-client/CONNECT.md) and name its key in splitter.json's bridge.keyFile.".into(),
+        404 if body["error"]["message"].is_null() || body["error"]["message"] == "Not found" => "This pool's gateway does not relay messages yet; it needs a newer build.".into(),
+        _ => body["error"]["message"].as_str().map_or_else(|| format!("The pool answered HTTP {status}"), String::from),
+    }
+}
+
+/// This machine's registered name, and the machines that take messages from it now.
+async fn peers(profile: &Path, settings: &Settings) -> Result<Value, String> {
+    match gateway(profile, settings, reqwest::Method::GET, "", None, Duration::from_secs(10)).await {
+        Ok((200, peers)) => Ok(peers),
+        Ok((status, body)) => Err(refused(status, &body)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `request`, run on `machine`.
+async fn ask(profile: &Path, settings: &Settings, machine: &str, request: &Request) -> Result<Value, String> {
+    request.check()?;
+    let body = json!({ "to": machine, "request": request });
+    match gateway(profile, settings, reqwest::Method::POST, "/requests", Some(&body), Duration::from_secs(70)).await {
+        Ok((200, body)) => match body["answer"]["error"].as_str() {
+            Some(error) => Err(format!("{machine}: {error}")),
+            None => Ok(body["answer"]["ok"].clone()),
+        },
+        Ok((status, body)) => Err(refused(status, &body)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Runs one request another machine sent; the answer for it.
+async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value) -> Value {
+    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send")).map(String::from);
+    let result = if !settings.accepts(from) {
+        Err("this machine does not accept messages from yours".to_string())
+    } else {
+        match serde_json::from_value::<Request>(request) {
+            Ok(request) => tokio::time::timeout(HANDLE, request.run(&Local::new(profile, settings), Some(from)))
+                .await
+                .unwrap_or_else(|_| Err("it took too long; a message may still have been delivered".into())),
+            Err(_) => Err("it does not understand this request; one of the two machines needs an update".into()),
+        }
+    };
+    // Who asked for what, never the text.
+    super::log(profile, json!({"route":"bridge-request","from":from,"op":op,"ok":result.is_ok()}));
+    match result {
+        Ok(ok) => json!({ "ok": ok }),
+        Err(error) => json!({ "error": error }),
+    }
+}
+
+/// Takes requests from the machines `acceptFrom` names for as long as the splitter runs. The
+/// settings are read on every pass, so a change needs no restart, which would cut sessions.
+pub(super) async fn receive(profile: PathBuf) {
+    let mut last = None;
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        while tasks.try_join_next().is_some() {}
+        let settings = match Settings::read(&profile) {
+            Ok(s) if s.accept_from.is_empty() => {
+                last = None;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+            Ok(s) => s,
+            Err(e) => {
+                note(&profile, &mut last, e.to_string());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
+        };
+        let accept = accept_query(&settings.accept_from);
+        let pause = match gateway(&profile, &settings, reqwest::Method::GET, &format!("/inbox?{accept}"), None, Duration::from_secs(40)).await {
+            Ok((200, received)) => {
+                note(&profile, &mut last, "listening".into());
+                let (profile, settings) = (profile.clone(), settings.clone());
+                tasks.spawn(async move {
+                    let (Some(id), Some(from)) = (received["id"].as_str(), received["from"].as_str()) else { return };
+                    let answer = handle(&profile, &settings, from, received["request"].clone()).await;
+                    let _ = gateway(&profile, &settings, reqwest::Method::POST, &format!("/inbox/{id}"), Some(&answer), Duration::from_secs(15)).await;
+                });
+                None
+            }
+            Ok((204, _)) => {
+                note(&profile, &mut last, "listening".into());
+                None
+            }
+            // Each refused key counts towards the gateway's lockout of this address, which its
+            // inference shares.
+            Ok((status @ (401 | 403 | 404 | 429), body)) => {
+                note(&profile, &mut last, refused(status, &body));
+                Some(Duration::from_secs(600))
+            }
+            Ok((status, body)) => {
+                note(&profile, &mut last, refused(status, &body));
+                Some(Duration::from_secs(30))
+            }
+            Err(e) => {
+                note(&profile, &mut last, e.to_string());
+                Some(Duration::from_secs(15))
+            }
+        };
+        if let Some(pause) = pause {
+            tokio::time::sleep(pause).await;
+        }
+    }
+}
+
+/// Logs a change of state once, not every pass.
+fn note(profile: &Path, last: &mut Option<String>, state: String) {
+    if last.as_ref() != Some(&state) {
+        super::log(profile, json!({"route":"bridge","state":state}));
+        *last = Some(state);
+    }
+}
+
+pub async fn command(args: &[String]) -> std::io::Result<()> {
+    let [command, profile] = args else { return Err(invalid(USAGE)) };
+    let profile = std::path::absolute(profile)?;
+    match command.as_str() {
+        "mcp" => mcp::serve(&profile).await,
+        "status" => {
+            super::update::attach_console();
+            let settings = Settings::read(&profile)?;
+            let pool = peers(&profile, &settings).await.unwrap_or_else(|error| json!({ "error": error }));
+            println!("{}", serde_json::to_string_pretty(&json!({ "acceptsFrom": settings.accept_from, "pool": pool }))?);
+            Ok(())
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn accept_query(names: &[String]) -> String {
+    let mut url = reqwest::Url::parse("http://gateway").expect("a fixed address");
+    url.query_pairs_mut().extend_pairs(names.iter().map(|n| ("accept", n)));
+    url.query().unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod tests;

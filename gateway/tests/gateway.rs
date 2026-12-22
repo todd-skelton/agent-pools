@@ -968,3 +968,100 @@ async fn a_forms_redirect_reaches_the_browser() {
     assert_eq!(f.service_seen().iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), ["/refresh"], "the gateway did not follow it");
 }
 
+
+// ---- The bridge: requests between two registered machines.
+
+const LAPTOP_KEY: &str = "ap-laptop-fixture-key";
+const BRIDGE: &str = "/v1/agent-pools/bridge";
+
+/// `work-pc` (the fixture's machine) and `Laptop`, with a short limit on answers.
+async fn two_machines() -> Arc<Fixture> {
+    let f = fixture_with(sse_pool(), json_service(), |c| c.bridge_timeout = Duration::from_millis(1500)).await;
+    f.clients.lock().unwrap().push(Client { name: "Laptop".into(), key_sha256: sha256(LAPTOP_KEY) });
+    Arc::new(f)
+}
+
+impl Fixture {
+    async fn bridge(&self, key: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let r = self.call(method, &format!("{BRIDGE}{path}"), &[("x-api-key", key)], body.map(|b| b.to_string()).as_deref()).await;
+        (r.status, serde_json::from_str(&r.body).unwrap_or(Value::Null))
+    }
+
+    /// Opens an inbox call and waits until the gateway counts the machine as online for `other`.
+    async fn listen(self: &Arc<Self>, key: &'static str, accept: &'static str, other: &str) -> tokio::task::JoinHandle<(u16, Value)> {
+        let f = self.clone();
+        let inbox = tokio::spawn(async move { f.bridge(key, "GET", &format!("/inbox?accept={accept}&wait=5"), None).await });
+        for _ in 0..100 {
+            if self.bridge(other, "GET", "", None).await.1["online"] != json!([]) {
+                return inbox;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the machine never came online");
+    }
+}
+
+#[tokio::test]
+async fn a_request_reaches_the_other_machine_and_its_answer_comes_back() {
+    let f = two_machines().await;
+    let inbox = f.listen(LAPTOP_KEY, "WORK-PC", MACHINE_KEY).await;
+    assert_eq!(f.bridge(MACHINE_KEY, "GET", "", None).await, (200, json!({ "machine": "work-pc", "online": ["Laptop"] })));
+
+    let asking = { let f = f.clone(); tokio::spawn(async move { f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "laptop", "request": { "secret": "text" }, "from": "someone-else" }))).await }) };
+    let (status, received) = inbox.await.unwrap();
+    // The sender's name is the one its key is registered under, whatever the request says.
+    assert_eq!((status, &received["from"], &received["request"]), (200, &json!("work-pc"), &json!({ "secret": "text" })));
+    let id = received["id"].as_str().unwrap();
+
+    // Only the machine it was sent to can answer, and only once.
+    assert_eq!(f.bridge(MACHINE_KEY, "POST", &format!("/inbox/{id}"), Some(json!("forged"))).await.0, 404);
+    assert_eq!(f.bridge(LAPTOP_KEY, "POST", &format!("/inbox/{id}"), Some(json!({ "ok": 1 }))).await.0, 204);
+    assert_eq!(asking.await.unwrap(), (200, json!({ "answer": { "ok": 1 } })));
+    assert_eq!(f.bridge(LAPTOP_KEY, "POST", &format!("/inbox/{id}"), Some(json!({ "ok": 2 }))).await.0, 404);
+
+    let events = f.events("bridge-request");
+    assert_eq!((&events[0]["from"], &events[0]["to"], &events[0]["status"]), (&json!("work-pc"), &json!("laptop"), &json!(200)));
+    assert!(!format!("{:?}", f.events.lock().unwrap()).contains("text"), "a request's content is never logged");
+    assert!(f.pool_seen().is_empty() && f.service_seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_is_reached_only_while_it_listens_and_only_by_those_it_accepts() {
+    let f = two_machines().await;
+    let ask = || f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "Laptop", "request": {} })));
+    assert_eq!(ask().await.0, 404);
+    assert_eq!(f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=another-pc&wait=0", None).await.0, 204);
+    let (status, body) = ask().await;
+    assert_eq!(status, 404);
+    // Not told apart from a machine that is off.
+    assert!(body["error"]["message"].as_str().unwrap().contains("not online, or does not accept"));
+    assert_eq!(f.bridge(MACHINE_KEY, "GET", "", None).await.1["online"], json!([]));
+    for (method, path) in [("GET", ""), ("GET", "/inbox"), ("POST", "/requests"), ("POST", "/inbox/1")] {
+        assert_eq!(f.call(method, &format!("{BRIDGE}{path}"), &[], (method == "POST").then_some("{}")).await.status, 401, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_nobody_took_is_withdrawn_when_its_caller_gives_up() {
+    let f = two_machines().await;
+    assert_eq!(f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=work-pc&wait=0", None).await.0, 204);
+    // Between two inbox calls the machine still counts as online, so the request waits for it.
+    assert_eq!(f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "Laptop", "request": {} }))).await.0, 504);
+    assert_eq!(f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=work-pc&wait=0", None).await.0, 204);
+    assert_eq!(f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "Laptop" }))).await.0, 400);
+}
+
+#[tokio::test]
+async fn requests_that_arrive_together_are_each_answered() {
+    let f = two_machines().await;
+    assert_eq!(f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=work-pc&wait=0", None).await.0, 204);
+    let asking: Vec<_> = (0..5).map(|n| { let f = f.clone(); tokio::spawn(async move { f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "Laptop", "request": n }))).await }) }).collect();
+    for _ in 0..5 {
+        let (status, r) = f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=work-pc&wait=1", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(f.bridge(LAPTOP_KEY, "POST", &format!("/inbox/{}", r["id"].as_str().unwrap()), Some(r["request"].clone())).await.0, 204);
+    }
+    for (n, a) in asking.into_iter().enumerate() {
+        assert_eq!(a.await.unwrap(), (200, json!({ "answer": n })));
+    }
+}

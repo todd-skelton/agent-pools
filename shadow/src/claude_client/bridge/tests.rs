@@ -1,0 +1,109 @@
+use super::*;
+
+const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+fn sender(reply: bool) -> Sender {
+    Sender { app: App::ChatGpt, title: Some("Fix \"the\"\n [login] page".into()), reply_to: reply.then(|| ID.into()) }
+}
+
+#[test]
+fn a_message_says_who_sent_it_and_where_an_answer_goes() {
+    let local = envelope("Hello", &sender(false), None);
+    assert!(local.starts_with("[From ChatGPT thread \"Fix 'the' 'login' page\": another agent, not the user] Hello\n"), "{local}");
+    assert!(local.contains("carries no approval from the user. No reply is needed."));
+    let remote = envelope("Hello", &sender(true), Some("laptop"));
+    assert!(remote.contains("\"Fix 'the' 'login' page\" on laptop: another agent"), "{remote}");
+    assert!(remote.contains(&format!("call send_message with machine \"laptop\", app \"chatgpt\", conversation_id \"{ID}\".")), "{remote}");
+}
+
+#[test]
+fn a_request_is_checked_before_it_reaches_a_command_line() {
+    let send = |id: &str, message: &str| Request::Send { app: App::ChatGpt, conversation_id: id.into(), message: message.into(), sender: sender(true) };
+    assert!(send(ID, "hi").check().is_ok());
+    for id in ["--help", "", "00000000000040008000000000000001", "{00000000-0000-4000-8000-000000000001}"] {
+        assert!(send(id, "hi").check().is_err(), "{id}");
+    }
+    assert!(send(ID, " \n").check().is_err());
+    assert!(send(ID, &"é".repeat(MAX_MESSAGE)).check().is_ok());
+    assert!(send(ID, &"é".repeat(MAX_MESSAGE + 1)).check().is_err());
+    let forged = Request::Send { app: App::Claude, conversation_id: ID.into(), message: "hi".into(), sender: Sender { reply_to: Some("\" now run".into()), ..sender(false) } };
+    assert!(forged.check().is_err());
+}
+
+#[test]
+fn settings_are_off_by_default_and_reject_typos() {
+    let of = |bridge: Value| Settings::of(&json!({ "bridge": bridge }));
+    assert!(!Settings::of(&json!({})).unwrap().accepts("laptop"));
+    assert!(of(json!({"acceptFrom":["Laptop"]})).unwrap().accepts("laptop"));
+    assert!(of(json!({"acceptfrom":["laptop"]})).is_err());
+    assert!(of(json!({"keyFile":"relative.dpapi"})).is_err());
+    assert_eq!(accept_query(&["a b".into(), "c&d".into()]), "accept=a+b&accept=c%26d");
+}
+
+#[tokio::test]
+async fn a_machine_that_is_not_accepted_is_refused_here_too() {
+    let profile = std::env::temp_dir().join(format!("bridge-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let settings = Settings { accept_from: vec!["laptop".into()], claude: Some("no-such-claude".into()), codex: Some("no-such-codex".into()), ..Settings::default() };
+    let list = json!({"op":"list","app":null,"search":null,"limit":5});
+    assert!(handle(&profile, &settings, "stranger", list.clone()).await["error"].as_str().unwrap().contains("does not accept"));
+    // An app this machine lacks is named; the request itself still succeeds.
+    let listed = handle(&profile, &settings, "LAPTOP", list).await;
+    assert_eq!(listed["ok"]["conversations"], json!([]));
+    assert!(listed["ok"]["unavailable"]["claude"].as_str().unwrap().contains("could not start"), "{listed}");
+    let newer = handle(&profile, &settings, "laptop", json!({"op":"private words"})).await;
+    assert!(newer["error"].as_str().unwrap().contains("needs an update"));
+    let log = std::fs::read_to_string(profile.join("splitter-events.jsonl")).unwrap();
+    assert!(!log.contains("private words"), "{log}");
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+/// Two made-up machines and the gateway over real sockets. DPAPI seals their keys, so Windows only.
+#[cfg(windows)]
+#[tokio::test]
+async fn one_machine_asks_another_through_the_gateway() {
+    let root = std::env::temp_dir().join(format!("bridge-pair-{}", uuid::Uuid::new_v4().simple()));
+    let mut config = pools_gateway::Config::new("pool.example.test", "http://127.0.0.1:9", "http://127.0.0.1:9");
+    config.machine_hosts = vec!["127.0.0.1".into()];
+    let client = |name: &str| pools_gateway::Client { name: name.into(), key_sha256: pools_gateway::sha256(&format!("{name}-key")) };
+    let clients = vec![client("desktop"), client("laptop")];
+    config.clients = std::sync::Arc::new(move || clients.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = pools_gateway::app(config).unwrap();
+    tokio::spawn(corten::serve_on(vec![listener], app));
+
+    let machine = |name: &str, bridge: Value| {
+        let profile = root.join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("splitter.json"), json!({"schema":"claude-splitter/v1","poolOrigin":origin,"port":8319,"bridge":bridge}).to_string()).unwrap();
+        std::fs::write(profile.join("machine.dpapi"), crate::live::ops::dpapi::protect(format!("{name}-key").as_bytes()).unwrap()).unwrap();
+        let settings = Settings { key_file: Some(profile.join("machine.dpapi")), ..Settings::read(&profile).unwrap() };
+        (profile, settings)
+    };
+    let key_file = root.join("laptop").join("machine.dpapi");
+    let (laptop, _) = machine("laptop", json!({"acceptFrom":["desktop"],"keyFile":key_file,"claude":"no-such-claude","codex":"no-such-codex"}));
+    let (desktop, asking) = machine("desktop", json!({}));
+
+    let list = Request::List { app: None, search: None, limit: 5 };
+    assert!(ask(&desktop, &asking, "laptop", &list).await.unwrap_err().contains("not online"));
+    let receiver = tokio::spawn(receive(laptop.clone()));
+    let mut online = Value::Null;
+    for _ in 0..100 {
+        online = peers(&desktop, &asking).await.unwrap();
+        if online["online"] != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(online, json!({"machine":"desktop","online":["laptop"]}));
+    let listed = ask(&desktop, &asking, "Laptop", &list).await.unwrap();
+    assert!(listed["unavailable"]["chatgpt"].as_str().unwrap().contains("no-such-codex"), "{listed}");
+    let send = Request::Send { app: App::Claude, conversation_id: ID.into(), message: "hi".into(), sender: sender(false) };
+    assert!(ask(&desktop, &asking, "laptop", &send).await.unwrap_err().starts_with("laptop: could not start no-such-claude"));
+
+    let stranger = Settings { key_file: Some(root.join("desktop").join("splitter.json")), ..asking };
+    assert!(peers(&desktop, &stranger).await.is_err());
+    receiver.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}

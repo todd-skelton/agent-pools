@@ -1610,6 +1610,62 @@ approved build, writes `client-update.json` and logs `client-update-available`.
 Windows clients only. The manifest lists builds by platform (`windows-x64`), so others can be added.
 This does not update the pool host's own services, which still install with `deploy/`.
 
+### Messages between conversations
+
+An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app and send one a
+message, on its own machine or on another machine of the pool. Both apps run the same MCP server,
+`pools-rs bridge mcp <client-dir>`, which has two tools: `list_conversations` and `send_message`.
+
+| Part | Where | What |
+|---|---|---|
+| `shadow/src/claude_client/bridge/` | each Windows client | the MCP server, and the splitter's receiver for requests from other machines |
+| `gateway/src/bridge.rs` | the pool's gateway | passes a request to the machine it names and its answer back |
+
+**Set up** (Windows, with the splitter installed). The splitter writes `bridge.cmd` in the client
+directory at startup; it keeps its name as builds change. Restart both apps afterwards.
+
+```powershell
+$bridge = "$HOME\.agent-pools\claude-split\bridge.cmd"
+claude mcp add --scope user agent-pools -- cmd /d /c $bridge
+codex mcp add agent-pools -- cmd /d /c $bridge
+```
+
+That is enough on one machine. For messages between machines, each needs its own registered key
+([CONNECT.md](remote-client/CONNECT.md)), and a machine receives only from those its `splitter.json`
+names, by the name they are registered under:
+
+```json
+"bridge": { "acceptFrom": ["work-laptop"] }
+```
+
+The splitter reads this again within a minute, without a restart. Optional: `keyFile` (this machine's
+registered key, sealed with DPAPI, when `pool-key.dpapi` is the proxy's own key, which names no
+machine), and `claude` and `codex` (the programs, when they are not on `PATH`). `pools-shadow bridge
+status <client-dir>` shows the machine's registered name and which machines accept it now.
+
+**Trust.** A message starts work in an agent that has the user's access, so receiving is off until
+`acceptFrom` names someone, and `"*"` is not accepted. Accepting a machine also lets it list this
+one's conversation titles and folders. The gateway takes the sender's name from the key it
+presented, and the receiving machine checks that name again. A message says which agent sent it and
+that it carries no approval from the user; ChatGPT has no other way to show that, since a queued
+message looks like the user's own. The gateway keeps a request in memory while its caller waits (60 s
+at most) and logs who asked whom, never what.
+
+**Delivery.** To ChatGPT with `codex queue`: `started` when the thread took the message within eight
+seconds, else `queued` until its turn ends or it is opened. To Claude with `$.session.send` from a
+mod in a one-shot `claude -p`, which drops its own prompt, so no model runs: `delivered` once the
+session has it. The session must be running, and one that bypasses permission prompts holds the
+message for its user unless its `crossSessionInbound` setting is `accept`.
+
+**Limits.** A machine that is off is an error for the sender, not a queue. macOS and Linux clients
+have no splitter, so they can neither send nor receive. Regular chats, outside Claude's Code tab and
+Codex threads, are not reached. Nothing but `expects_reply` being off by default stops two agents from
+answering each other.
+
+`cargo test -p pools-gateway --test gateway` covers the gateway's part and `cargo test -p pools-shadow
+--lib claude_client::bridge` the client's, with (on Windows) a request between two made-up machines
+through a real gateway. Neither starts a model.
+
 ### Managed Claude projects
 
 On Windows, the native Claude client can also own persistent Remote Control servers.

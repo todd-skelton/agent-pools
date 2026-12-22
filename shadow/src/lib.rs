@@ -63,6 +63,10 @@ pub fn run() -> std::io::Result<()> {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::update::command(&args));
         }
+        Some("bridge") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::bridge::command(&args));
+        }
         Some("client-release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(client_release::command(&args));
