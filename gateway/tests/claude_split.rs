@@ -359,33 +359,35 @@ async fn compressed_picker_selection_resolves_for_messages_and_token_counting() 
         assert!(forwarded["system"][0]["text"].as_str().unwrap().contains("provider=openai"));
     }
     let response = f.client.post("https://api.anthropic.com/v1/messages")
-        .body(r#"{"model":"pool--gpt-fixture--low"}"#).send().await.unwrap();
+        .body(r#"{"model":"pool--gpt-fixture--medium"}"#).send().await.unwrap();
     assert_eq!(response.status(), 422);
     assert_eq!(f.pool.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn replaced_catalog_resolves_new_selections_and_an_invalid_one_is_refused() {
+async fn a_selection_works_before_and_after_the_catalog_lists_its_model() {
     let catalog = |id: &str| pools_gateway::model_catalog::Catalog::from_registry(&json!({"models":{
         id:{"role":"current","provider":"codex","efforts":["high"],"admittedEfforts":["high"]}
     }}));
     let f = fixture(|c| c.model_catalog = Some(catalog("gpt-old"))).await;
     let send = |model: &str| f.client.post("https://api.anthropic.com/v1/messages")
         .body(json!({"model":format!("pool--{model}--high"),"messages":[]}).to_string()).send();
-    assert_eq!(send("gpt-new").await.unwrap().status(), 422);
     assert!(f.handle.replace_catalog(pools_gateway::model_catalog::Catalog::empty()).is_err());
-    let response = send("gpt-old").await.unwrap();
-    assert_eq!(response.status(), 200);
-    response.bytes().await.unwrap();
-    f.handle.replace_catalog(catalog("gpt-new")).unwrap();
-    assert_eq!(send("gpt-old").await.unwrap().status(), 422);
-    let response = send("gpt-new").await.unwrap();
-    assert_eq!(response.status(), 200);
-    response.bytes().await.unwrap();
-    let seen = f.pool.lock().unwrap().last().unwrap().clone();
-    let forwarded: Value = serde_json::from_slice(&seen.body).unwrap();
-    assert_eq!(forwarded["model"], "gpt-new");
-    assert_eq!(f.pool.lock().unwrap().len(), 2);
+    for listed in ["gpt-old", "gpt-new"] {
+        f.handle.replace_catalog(catalog(listed)).unwrap();
+        for model in ["gpt-old", "gpt-new"] {
+            let response = send(model).await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.bytes().await.unwrap();
+            let seen = f.pool.lock().unwrap().last().unwrap().clone();
+            let forwarded: Value = serde_json::from_slice(&seen.body).unwrap();
+            assert_eq!(forwarded["model"], model);
+            assert_eq!(forwarded["output_config"]["effort"], "high");
+            // Only a listed model's identity is known.
+            assert_eq!(forwarded.get("system").is_some(), model == listed);
+        }
+    }
+    assert_eq!(f.pool.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

@@ -1409,8 +1409,10 @@ become choices. Desktop gateway setup (`Connect-AgentPools.ps1`) takes its model
 the same catalog; rerun it when the pool promotes a new version. A picker entry such as
 `OpenAI / gpt-example / high` selects both model and effort. Its local
 `pool--gpt-example--high` ID is resolved by the splitter before any upstream call, overriding
-the host's effort default for that explicit choice. Unverified or unknown pooled selections
-fail closed. No `behavesAs` capability impersonation is used. Raw provider model IDs also work,
+the host's effort default for that explicit choice. The lists only decide what is offered: a
+selection whose model or effort is no longer listed (a superseded version, a hidden family) is
+sent on by its plain ID, and the pool answers for it. Only a malformed selection, or an effort a
+listed model does not support, is refused locally. No `behavesAs` capability impersonation is used. Raw provider model IDs also work,
 with the effort requested by Claude. The native client must be restarted after configuration;
 new sessions then load the picker and user agents. Existing sessions may cache their picker.
 A running `serve-claude-split` re-runs it on its own, a minute after start and hourly at :25,

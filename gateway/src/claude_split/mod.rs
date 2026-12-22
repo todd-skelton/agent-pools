@@ -415,11 +415,12 @@ impl Middleware for Decrypted {
                 Err((code, message)) => return refuse(code, message),
             };
             if let Some(catalog) = &catalog {
+                let asked = parsed["model"].clone();
                 identity = match catalog.annotate(&mut parsed) {
                     Ok(i) => i,
                     Err(message) => return refuse(422, message),
                 };
-                if identity.is_some() {
+                if identity.is_some() || parsed["model"] != asked {
                     let encoded = serde_json::to_vec(&parsed).unwrap_or_default();
                     if encoded.len() > s.cfg.max_body_bytes { return refuse(413, "Identity metadata exceeds splitter body limit"); }
                     body = encoded.into();

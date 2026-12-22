@@ -334,6 +334,9 @@ impl Catalog {
 
     /// Add current request identity, not a stale startup persona. No account identifiers.
     /// Unknown IDs remain byte-for-byte pass-through, preserving normal Claude compatibility.
+    /// A picker selection is its model's own ID plus an effort, so one the catalog no longer (or
+    /// does not yet) list is sent on by that ID: a session keeps the model it picked after the
+    /// pool promotes a successor, and the pool decides whether the model exists.
     pub fn annotate(&self, body: &mut Value) -> Result<Option<Value>, &'static str> {
         let Some(id) = body["model"].as_str().map(str::to_owned) else {
             return Ok(None);
@@ -342,15 +345,8 @@ impl Catalog {
             let (id, effort) = selection
                 .rsplit_once("--")
                 .ok_or("Invalid pooled model selection")?;
-            let model = self
-                .models
-                .iter()
-                .find(|m| m.id == id)
-                .ok_or("Unknown pooled model selection; refresh the catalog")?;
-            if !model.admitted_efforts.iter().any(|e| e == effort)
-                || !CLAUDE_EFFORTS.contains(&effort)
-            {
-                return Err("Pooled model selection has not been verified; refresh the catalog");
+            if !valid_id(id) || !CLAUDE_EFFORTS.contains(&effort) {
+                return Err("Invalid pooled model selection");
             }
             let object = body.as_object_mut().ok_or("Messages must be an object")?;
             object.insert("model".into(), json!(id));
@@ -430,8 +426,10 @@ mod tests {
             ["claude-fable-5-2", "gpt-6.2-sol"]
         );
         assert_eq!(catalog.picker()["options"].as_array().unwrap().len(), 2);
+        // A session that picked the predecessor keeps it.
         let mut old = json!({"model":"pool--claude-fable-5-1--high"});
-        assert!(catalog.annotate(&mut old).is_err());
+        assert!(catalog.annotate(&mut old).unwrap().is_none());
+        assert_eq!(old, json!({"model":"claude-fable-5-1","output_config":{"effort":"high"}}));
         let mut pinned = json!({"model":"claude-fable-5-1"});
         let original = pinned.clone();
         assert!(catalog.annotate(&mut pinned).unwrap().is_none());
@@ -525,10 +523,15 @@ mod tests {
                     .starts_with(SELECTION_PREFIX)
             );
         }
+        // Supported but not probed lately: not offered, and not refused either.
+        let mut unprobed = json!({"model":"pool--gpt-fixture--high"});
+        assert_eq!(c.annotate(&mut unprobed).unwrap().unwrap()["requestedEffort"], "high");
         for id in [
-            "pool--gpt-fixture--high",
-            "pool--unknown--low",
+            "pool--gpt-fixture--medium",
             "pool--gpt-fixture--ultra",
+            "pool--unknown--sideways",
+            "pool--../unsafe--low",
+            "pool----low",
             "pool--malformed",
         ] {
             assert!(c.annotate(&mut json!({"model":id})).is_err());
