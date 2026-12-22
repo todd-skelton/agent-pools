@@ -1,6 +1,7 @@
 //! Native client-side lifecycle for the Claude splitter. It uses its own protected client
 //! directory on a pool host or a remote workstation, not the pool host's shared auth/state.
 //! The PowerShell installer is provisioning only; no PowerShell or Node runs in service.
+pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
 mod private;
@@ -223,6 +224,13 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let (app, handle) = claude_split::app(cfg).map_err(std::io::Error::other)?;
     let project_profile = profile.to_path_buf();
     let app = app.task("claude-projects", move |signal| async move { projects::supervise(project_profile, async { signal.aborted().await; }).await });
+    let bridge_profile = profile.to_path_buf();
+    let app = app.task("bridge", move |signal| async move {
+        tokio::select! {
+            _ = bridge::receive(bridge_profile) => {}
+            _ = signal.aborted() => {}
+        }
+    });
     let app = match picker {
         Some((listener, picker, _)) => {
             let picker_profile = profile.to_path_buf();
@@ -241,7 +249,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     println!("Agent Pools Claude splitter on 127.0.0.1:{port}");
     if cfg!(windows)
         && update::standalone()
-        && let Err(error) = update::write_launcher(profile)
+        && let Err(error) = update::write_launchers(profile)
     {
         log(profile, json!({"route":"client-update-launcher","error":error.to_string()}));
     }

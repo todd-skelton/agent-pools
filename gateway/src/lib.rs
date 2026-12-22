@@ -9,6 +9,7 @@
 //! | `GET /v1/agent-pools/models` | a machine key | the pool's model catalog; with `?autoCompact=1`, each model's auto-compact window too; with `?visibility=1`, which models pickers hide |
 //! | `GET /v1/agent-pools/client`, `/v1/agent-pools/client/{version}` | a machine key | the signed manifest of the client release the pool approved, or of another it mirrors; 404 without one |
 //! | `GET /v1/agent-pools/client/{version}/{file}` | a machine key | a file that manifest names |
+//! | `/v1/agent-pools/bridge`, `/requests`, `/inbox`, `/inbox/{id}` | a machine key | messages between the agents on two registered machines ([`bridge`]) |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -53,6 +54,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub mod backend;
+pub mod bridge;
 pub mod client_release;
 pub mod inference;
 pub mod claude_split;
@@ -96,6 +98,8 @@ pub struct Config {
     pub visibility: Hook<model_catalog::Visibility>,
     /// The signed client builds machines update from.
     pub client_releases: Hook<client_release::Releases>,
+    /// How long a machine may take to answer another machine's bridge request.
+    pub bridge_timeout: std::time::Duration,
     /// The session cookie's signing secret.
     pub session_secret: Hook<Result<String, String>>,
     /// An event (`public-request`, `public-login`, `public-auth-rejected`, `public-gateway-problem`).
@@ -121,6 +125,7 @@ impl Config {
             auto_compact: Arc::new(model_catalog::AutoCompact::default),
             visibility: Arc::new(model_catalog::Visibility::default),
             client_releases: Arc::new(client_release::Releases::default),
+            bridge_timeout: std::time::Duration::from_secs(60),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
             session_days: 30.0,
@@ -147,6 +152,7 @@ struct Inner {
     http: reqwest::Client,
     failures: Mutex<HashMap<String, (f64, u32)>>,
     last_reject_log: Mutex<HashMap<String, f64>>,
+    bridge: bridge::Bridge,
 }
 
 /// A loopback upstream: its origin (`http://127.0.0.1:8317`) and `host:port`.
@@ -188,6 +194,7 @@ pub fn app(config: Config) -> Result<App<Headers>, String> {
         http,
         failures: Mutex::default(),
         last_reject_log: Mutex::default(),
+        bridge: bridge::Bridge::new(config.bridge_timeout),
         config: config.clone(),
     }));
     let policy = config.machine_hosts.iter().fold(corten::security::Policy::new().host(&config.hostname), |p, h| p.host(h)).proxy("127.0.0.0/8");
@@ -450,6 +457,20 @@ pub mod v1 {
         pub file: &'a str,
     }
 
+    #[route("/v1/agent-pools/bridge", get = bridge_peers)]
+    pub struct BridgePeers;
+
+    #[route("/v1/agent-pools/bridge/requests", post = bridge_request)]
+    pub struct BridgeRequest;
+
+    #[route("/v1/agent-pools/bridge/inbox", get = bridge_inbox)]
+    pub struct BridgeInbox;
+
+    #[route("/v1/agent-pools/bridge/inbox/{id}", post = bridge_answer)]
+    pub struct BridgeAnswer<'a> {
+        pub id: &'a str,
+    }
+
     #[route("/v1/models/{id}", get = inference_model)]
     pub struct Model<'a> {
         pub id: &'a str,
@@ -490,6 +511,61 @@ async fn client_answer(gw: &Gw, path: &str) -> Out {
     match found {
         Ok(Some((kind, bytes))) => Out::Own(Response::builder().header(header::CONTENT_TYPE, kind).body(Body::from(bytes)).unwrap()),
         _ => error(StatusCode::NOT_FOUND, "No such client release", "not_found_error"),
+    }
+}
+
+fn json_answer(value: &Value) -> Out {
+    Out::Own(Response::builder().header(header::CONTENT_TYPE, "application/json").body(Body::from(value.to_string())).unwrap())
+}
+
+async fn bridge_body(body: Body) -> Option<Value> {
+    serde_json::from_slice(&corten::axum::body::to_bytes(body, bridge::MAX_BODY).await.ok()?).ok()
+}
+
+/// This machine's registered name and the machines that take requests from it now.
+async fn bridge_peers(State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, _: Request) -> Out {
+    json_answer(&json!({ "machine": client.name, "online": gw.0.bridge.online_for(&client.name) }))
+}
+
+/// `{ "to", "request" }` to another machine; the answer is that machine's own.
+async fn bridge_request(State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, req: Request) -> Out {
+    let body = bridge_body(req.into_body()).await;
+    let Some((to, request)) = body.as_ref().and_then(|b| Some((b["to"].as_str()?, b.get("request")?))) else {
+        return error(StatusCode::BAD_REQUEST, "A bridge request is JSON with `to` and `request`", "invalid_request_error");
+    };
+    let started = (gw.c().now)();
+    let answer = gw.0.bridge.ask(&client.name, to, request.clone()).await;
+    let status = answer.as_ref().map_or_else(|e| e.status(), |_| StatusCode::OK);
+    // Who asked whom, never what; `to` is the caller's text, so no more of it than a name takes.
+    let to: String = to.chars().take(48).collect();
+    gw.emit("bridge-request", json!({ "from": client.name, "to": to, "status": status.as_u16(), "ms": (gw.c().now)() - started }));
+    match answer {
+        Ok(answer) => json_answer(&json!({ "answer": answer })),
+        Err(e) => error(status, e.message(), "api_error"),
+    }
+}
+
+/// The next request for this machine, or 204 after `wait` seconds. `accept`, repeated, names the
+/// machines it takes requests from.
+async fn bridge_inbox(State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, req: Request) -> Out {
+    let query: Vec<(String, String)> = form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).into_owned().collect();
+    let accepts = query.iter().filter(|(k, _)| k == "accept").map(|(_, v)| v.clone()).collect();
+    let wait = query.iter().find(|(k, _)| k == "wait").and_then(|(_, v)| v.parse().ok()).map_or(bridge::MAX_WAIT, std::time::Duration::from_secs);
+    match gw.0.bridge.next(&client.name, accepts, wait.min(bridge::MAX_WAIT)).await {
+        Some(r) => json_answer(&json!({ "id": r.id, "from": r.from, "request": r.request })),
+        None => Out::Own(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+async fn bridge_answer(_: Params<v1::BridgeAnswer<'_>>, State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, req: Request) -> Out {
+    let id = req.uri().path().rsplit('/').next().unwrap_or_default().to_string();
+    let Some(answer) = bridge_body(req.into_body()).await else {
+        return error(StatusCode::BAD_REQUEST, "A bridge answer is JSON", "invalid_request_error");
+    };
+    if gw.0.bridge.answer(&client.name, &id, answer) {
+        Out::Own(StatusCode::NO_CONTENT.into_response())
+    } else {
+        error(StatusCode::NOT_FOUND, "Nobody is waiting for that answer", "not_found_error")
     }
 }
 

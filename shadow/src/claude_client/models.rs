@@ -200,6 +200,19 @@ fn catalog_origin(config: &Value) -> &str {
 /// `GET <path>` from the pool's gateway with this machine's key: the status and at most `limit`
 /// bytes of the answer.
 pub(super) async fn pool_get(profile: &Path, path: &str, limit: usize, timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
+    pool_call(profile, &profile.join("pool-key.dpapi"), reqwest::Method::GET, path, None, limit, timeout).await
+}
+
+/// `pool_get` with any method, JSON body and sealed key.
+pub(super) async fn pool_call(
+    profile: &Path,
+    sealed_key: &Path,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    limit: usize,
+    timeout: Duration,
+) -> std::io::Result<(u16, Vec<u8>)> {
     let config = super::config(profile)?;
     let origin = catalog_origin(&config);
     let url = reqwest::Url::parse(origin).map_err(|_| invalid("Invalid pool origin"))?;
@@ -215,7 +228,7 @@ pub(super) async fn pool_get(profile: &Path, path: &str, limit: usize, timeout: 
     {
         return Err(invalid("Catalog requires HTTPS or loopback HTTP origin"));
     }
-    let sealed = std::fs::read(profile.join("pool-key.dpapi"))?;
+    let sealed = std::fs::read(sealed_key)?;
     let key = String::from_utf8(crate::live::ops::dpapi::unprotect(&sealed)?)
         .map_err(|_| invalid("Invalid pool credential"))?;
     let http = reqwest::Client::builder()
@@ -225,9 +238,11 @@ pub(super) async fn pool_get(profile: &Path, path: &str, limit: usize, timeout: 
         .timeout(timeout)
         .build()
         .map_err(|_| invalid("Catalog client unavailable"))?;
-    let response = http
-        .get(format!("{}{path}", origin.trim_end_matches('/')))
-        .bearer_auth(key)
+    let mut request = http.request(method, format!("{}{path}", origin.trim_end_matches('/'))).bearer_auth(key);
+    if let Some(body) = body {
+        request = request.header("content-type", "application/json").body(body.to_string());
+    }
+    let response = request
         .send()
         .await
         .map_err(|_| invalid("Pool gateway unavailable"))?;

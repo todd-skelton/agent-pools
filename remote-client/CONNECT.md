@@ -191,6 +191,11 @@ It checks the build's signature, keeps the machine's key and settings, and retur
 build if the new one does not answer. A client installed before `update.cmd` existed needs one
 more run of the bootstrap above.
 
+Optional: agents in the Claude and Codex apps can message each other's conversations, on this machine
+and between machines. See `Messages between conversations` in the
+[README](../README.md#messages-between-conversations). Name another machine in `acceptFrom` only when the
+owner of this machine asks for it: it lets that machine's agents start work here.
+
 ## 5. Report
 
 The agent's final report contains: machine name, the first 12 characters of the key's hash, the

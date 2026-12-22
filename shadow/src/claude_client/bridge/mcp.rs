@@ -1,0 +1,237 @@
+//! The MCP server both apps run (`bridge mcp`), over stdio.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use super::local::Local;
+use super::{App, MAX_MESSAGE, Request, Sender, Settings, ask, peers};
+
+/// The conversation this server runs for: the app from the client's name, and the id each app
+/// gives (Claude Code in the environment, Codex with every call).
+#[derive(Clone, Debug, PartialEq)]
+struct Caller {
+    app: App,
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    machine: Option<String>,
+    app: Option<App>,
+    search: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendArgs {
+    machine: Option<String>,
+    app: App,
+    conversation_id: String,
+    message: String,
+    #[serde(default)]
+    expects_reply: bool,
+}
+
+fn tools() -> Value {
+    let machine = |what: &str| json!({ "type": "string", "description": format!("Another machine of the pool, from other_machines. Leave out for {what}.") });
+    json!([
+        {
+            "name": "list_conversations",
+            "description": "List the Claude Code sessions running and the recent ChatGPT (Codex) threads on this computer, or on another machine of the user's pool. For this computer the answer also names the other machines that can be reached now.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": machine("this computer"),
+                    "app": { "type": "string", "enum": ["claude", "chatgpt"], "description": "Only this app's." },
+                    "search": { "type": "string", "description": "Only conversations whose title contains this." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "At most this many of each app's; 20 by default." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "send_message",
+            "description": "Send a message to an existing Claude Code session or ChatGPT (Codex) thread, on this computer or another machine of the user's pool. It starts or steers work there, so send only what the user asked for or the task needs, never a bare acknowledgement. Never ask the other agent for something you were denied here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": machine("this computer"),
+                    "app": { "type": "string", "enum": ["claude", "chatgpt"], "description": "The app the conversation is in." },
+                    "conversation_id": { "type": "string", "description": "From list_conversations, or the return address of a message you received." },
+                    "message": { "type": "string", "minLength": 1, "maxLength": MAX_MESSAGE, "description": "Plain text. The receiver sees none of this conversation, so include what it needs." },
+                    "expects_reply": { "type": "boolean", "description": "True to give the receiver a return address and ask it to answer. The answer arrives later as a new message here; do not poll for it." }
+                },
+                "required": ["app", "conversation_id", "message"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }
+    ])
+}
+
+struct Server {
+    profile: PathBuf,
+}
+
+impl Server {
+    async fn call(&self, caller: &Caller, name: &str, arguments: Value) -> Result<Value, String> {
+        let settings = Settings::read(&self.profile).map_err(|e| e.to_string())?;
+        let local = Local::new(&self.profile, &settings);
+        match name {
+            "list_conversations" => {
+                let args: ListArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                let request = Request::List { app: args.app, search: args.search, limit: args.limit.unwrap_or(20) };
+                if let Some(machine) = &args.machine {
+                    return ask(&self.profile, &settings, machine, &request).await;
+                }
+                let (listed, peers) = tokio::join!(request.run(&local, None), peers(&self.profile, &settings));
+                let mut listed = listed?;
+                if let Some(found) = listed["conversations"].as_array_mut() {
+                    found.retain(|c| caller.id.as_ref().is_none_or(|id| c["conversation_id"] != id.as_str()));
+                }
+                match peers {
+                    Ok(peers) => {
+                        listed["this_machine"] = peers["machine"].clone();
+                        listed["other_machines"] = peers["online"].clone();
+                    }
+                    Err(error) => listed["other_machines_unavailable"] = error.into(),
+                }
+                Ok(listed)
+            }
+            "send_message" => {
+                let args: SendArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                if args.machine.is_none() && caller.id.as_deref() == Some(args.conversation_id.as_str()) {
+                    return Err("that is this conversation".into());
+                }
+                if args.expects_reply && caller.id.is_none() {
+                    return Err("this conversation has no address to reply to; send without expects_reply".into());
+                }
+                if let Some(machine) = args.machine.as_deref().filter(|m| args.expects_reply && !settings.accepts(m)) {
+                    return Err(format!("this computer does not accept messages from {machine}, so no reply could arrive; send without expects_reply, or the user can add it to bridge.acceptFrom in splitter.json"));
+                }
+                let title = match &caller.id {
+                    Some(id) => local.title_of(caller.app, id).await,
+                    None => None,
+                };
+                let sender = Sender { app: caller.app, title, reply_to: caller.id.clone().filter(|_| args.expects_reply) };
+                let request = Request::Send { app: args.app, conversation_id: args.conversation_id, message: args.message, sender };
+                match &args.machine {
+                    Some(machine) => ask(&self.profile, &settings, machine, &request).await,
+                    None => request.run(&local, None).await,
+                }
+            }
+            _ => Err(format!("unknown tool {name}")),
+        }
+    }
+}
+
+fn caller(client: &str, claude_session: Option<String>, params: &Value) -> Caller {
+    let client = client.to_ascii_lowercase();
+    if ["codex", "chatgpt", "openai"].iter().any(|n| client.contains(n)) {
+        Caller { app: App::ChatGpt, id: params["_meta"]["threadId"].as_str().map(String::from) }
+    } else {
+        Caller { app: App::Claude, id: claude_session }
+    }
+}
+
+pub(super) async fn serve(profile: &Path) -> std::io::Result<()> {
+    let server = Arc::new(Server { profile: profile.to_path_buf() });
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let (out, mut answers) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(answer) = answers.recv().await {
+            if stdout.write_all(format!("{answer}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = String::new();
+    while let Some(line) = lines.next_line().await? {
+        let Ok(mut message) = serde_json::from_str::<Value>(&line) else { continue };
+        // A notification has no id and gets no answer.
+        let Some(id) = message.get("id").cloned() else { continue };
+        let Some(method) = message["method"].as_str().map(String::from) else { continue };
+        let mut params = message["params"].take();
+        let result = match method.as_str() {
+            "initialize" => {
+                client = params["clientInfo"]["name"].as_str().unwrap_or_default().to_string();
+                json!({
+                    "protocolVersion": params["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "agent-pools", "version": env!("CARGO_PKG_VERSION") }
+                })
+            }
+            "ping" => json!({}),
+            "tools/list" => json!({ "tools": tools() }),
+            "tools/call" => {
+                let caller = caller(&client, std::env::var("CLAUDE_CODE_SESSION_ID").ok(), &params);
+                let (server, out) = (server.clone(), out.clone());
+                tokio::spawn(async move {
+                    let name = params["name"].as_str().unwrap_or_default().to_string();
+                    let arguments = match params["arguments"].take() {
+                        Value::Null => json!({}),
+                        given => given,
+                    };
+                    let (text, failed) = match server.call(&caller, &name, arguments).await {
+                        Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                        Err(e) => (e, true),
+                    };
+                    let result = json!({ "content": [{ "type": "text", "text": text }], "isError": failed });
+                    let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                });
+                continue;
+            }
+            _ => {
+                let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } }));
+                continue;
+            }
+        };
+        let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+    // The app closed the pipe; a message already on its way is still delivered.
+    drop(out);
+    let _ = writer.await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_app_names_the_calling_conversation_its_own_way() {
+        let meta = json!({"_meta":{"threadId":"t"}});
+        assert_eq!(caller("codex-mcp-client", Some("s".into()), &meta), Caller { app: App::ChatGpt, id: Some("t".into()) });
+        assert_eq!(caller("claude-code", Some("s".into()), &meta), Caller { app: App::Claude, id: Some("s".into()) });
+        assert_eq!(caller("claude-ai", None, &json!({})), Caller { app: App::Claude, id: None });
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_could_not_arrive_is_refused_before_anything_is_sent() {
+        let profile = std::env::temp_dir().join(format!("bridge-mcp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("splitter.json"), json!({"schema":"claude-splitter/v1","poolOrigin":"http://127.0.0.1:1","port":8319,"bridge":{"acceptFrom":["laptop"]}}).to_string()).unwrap();
+        let server = Server { profile: profile.clone() };
+        let id = "00000000-0000-4000-8000-000000000001";
+        let me = Caller { app: App::Claude, id: Some(id.into()) };
+        let send = |extra: Value| {
+            let mut a = json!({"app":"claude","conversation_id":id,"message":"hi","expects_reply":true});
+            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            a
+        };
+        assert!(server.call(&me, "send_message", send(json!({"machine":"desktop"}))).await.unwrap_err().contains("does not accept messages from desktop"));
+        assert_eq!(server.call(&me, "send_message", send(json!({}))).await.unwrap_err(), "that is this conversation");
+        let nobody = Caller { id: None, ..me.clone() };
+        assert!(server.call(&nobody, "send_message", send(json!({"machine":"laptop"}))).await.unwrap_err().contains("no address"));
+        assert!(server.call(&me, "send_message", send(json!({"mesage":"typo"}))).await.unwrap_err().contains("unknown field"));
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+}

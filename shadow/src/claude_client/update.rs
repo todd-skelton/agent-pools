@@ -275,19 +275,21 @@ pub(super) fn standalone() -> bool {
     std::env::args().nth(1).as_deref() == Some("serve-claude-split")
 }
 
-/// `<client>/update.cmd`: `update` by a name that stays the same as builds come and go. A batch
+/// `<client>/update.cmd`, and `bridge.cmd` for the apps' MCP settings: commands by a name that stays the same as builds come and go. A batch
 /// file also waits for the windowless program, which a prompt does not.
-pub(super) fn write_launcher(profile: &Path) -> std::io::Result<()> {
+pub(super) fn write_launchers(profile: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    let text = launcher(profile, &exe);
-    let file = profile.join("update.cmd");
-    if std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
-        return Ok(());
+    for (name, command) in [("update.cmd", "update"), ("bridge.cmd", "bridge mcp")] {
+        let text = launcher(profile, &exe, command);
+        let file = profile.join(name);
+        if !std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
+            private::write(&file, text.as_bytes())?;
+        }
     }
-    private::write(&file, text.as_bytes())
+    Ok(())
 }
 
-fn launcher(profile: &Path, exe: &Path) -> String {
+fn launcher(profile: &Path, exe: &Path, command: &str) -> String {
     // Relative to the file where it can be, so the client's own path needs no code page.
     let exe = match exe.strip_prefix(profile) {
         Ok(inside) => format!("%~dp0{}", inside.display()),
@@ -295,7 +297,7 @@ fn launcher(profile: &Path, exe: &Path) -> String {
     };
     // One line that ends the script: the restarted splitter rewrites this file while it runs.
     // A bare `exit /b` would answer 0 for a failed update.
-    format!("@\"{exe}\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n")
+    format!("@\"{exe}\" {command} \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n")
 }
 
 /// Once per approved release that is not the running build (`running`, its hash): a line in the
@@ -383,7 +385,7 @@ mod tests {
     #[test]
     fn the_launcher_names_a_build_inside_the_client_directory_relatively() {
         let profile = Path::new(r"C:\Users\x\client");
-        assert_eq!(launcher(profile, &profile.join(r"bin\ab\pools-rs.exe")), "@\"%~dp0bin\\ab\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
-        assert_eq!(launcher(profile, Path::new(r"D:\100%\pools-rs.exe")), "@\"D:\\100%%\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
+        assert_eq!(launcher(profile, &profile.join(r"bin\ab\pools-rs.exe"), "update"), "@\"%~dp0bin\\ab\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
+        assert_eq!(launcher(profile, Path::new(r"D:\100%\pools-rs.exe"), "update"), "@\"D:\\100%%\\pools-rs.exe\" update \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n");
     }
 }

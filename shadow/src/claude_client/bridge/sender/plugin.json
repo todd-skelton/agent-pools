@@ -1,0 +1,1 @@
+{ "name": "agent-pools-bridge-sender", "version": "0.1.0", "description": "Delivers one message to a local Claude Code session from a one-shot claude -p process, without a model call" }
