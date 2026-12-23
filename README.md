@@ -1081,6 +1081,15 @@ llvm-mingw (`<install>\build`).
    `persistent` for clients from 0.151.0 on; an older one would send `"persistent"` itself. The
    request log and the ledger record these turns at effort `disabled`, and quota fallback never
    moves one to Claude, since no Claude model admits that effort.
+   7.2.158-pool.62 (2026-12-23) shrinks an image with a side over 3000 px to fit when translating
+   a Responses request to Claude, compaction's summary requests included. Anthropic refuses such
+   an image once a request holds more than 20 images, counting earlier turns' and those in tool
+   results, so a Codex thread that had read a few full-page screenshots got 400 on every later
+   turn. The limit applies whatever the number of images, so the 21st does not change earlier
+   ones and lose the prompt cache; Claude downsizes images to at most 2576 px itself. Shrunk
+   images are kept in a 64 MB cache, since Codex resends the history every turn. An image that
+   cannot be read is sent as it is. Claude's own clients are not affected. This adds
+   `golang.org/x/image` to the proxy's modules.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
