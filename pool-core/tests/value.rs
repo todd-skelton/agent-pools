@@ -272,6 +272,28 @@ fn astra_63_prices_standard_and_long_priority_requests() {
     assert!(prices["verifiedSupplement"]["sources"]["gpt-6.3-astra"].is_string());
 }
 
+#[test]
+fn claude_56_prices_apply_from_their_verification_date() {
+    let at = |date| value::supplement_prices(input("model-prices.json"), js::date_parse(date).unwrap());
+    let before = at("2026-12-22T00:00:00Z");
+    let prices = at("2026-12-23T00:00:00Z");
+    let row = |model: &str, tier: &str| {
+        LedgerRow::from_value(&json!({
+            "model": model, "tier": tier,
+            "in": 100_000, "cr": 1_000_000, "cw": 200_000, "out": 10_000
+        }))
+    };
+    let cost = |model, tier| value::cost_of(&row(model, tier), &prices).unwrap().by_type;
+    assert_eq!(cost("claude-opus-5-6", "standard"), [0.4, 0.2, 1.0, 0.2]);
+    assert_eq!(cost("claude-opus-5-6", "priority"), [0.8, 0.4, 2.0, 0.4]);
+    assert_eq!(cost("claude-sonnet-5-6", "standard"), [0.2, 0.1, 0.5, 0.1]);
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        assert!(value::cost_of(&row(model, "standard"), &before).is_none());
+        assert!(prices["verifiedSupplement"]["sources"][model].is_string());
+    }
+    assert_eq!(prices["verifiedSupplement"]["verifiedOn"], "2026-12-23");
+}
+
 const HOUR_MS: f64 = 3_600_000.0;
 
 fn coverage_report(rows: &[Value], samples: &[Value], accounts: &[Value], now: f64, config: Value) -> Value {
