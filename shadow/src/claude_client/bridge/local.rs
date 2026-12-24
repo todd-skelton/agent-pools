@@ -1,6 +1,7 @@
 //! The conversations on this machine. Claude Code sessions are found with `claude agents` and
 //! ChatGPT (Codex) threads with a short-lived `codex app-server`; a message goes in by
-//! `$.session.send` and by `codex queue`.
+//! `$.session.send` and by `codex queue`. A queued message waits for the thread's turn to end,
+//! which can take hours, so the `PostToolUse` hook ([`Local::steer`]) hands it over during the turn.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,6 +35,9 @@ pub(super) struct Local {
     claude: String,
     codex: String,
     sender: PathBuf,
+    /// An empty file `<thread>.<queued message>` for each message the hook may take off a queue.
+    /// What the user queued has none and stays there.
+    marks: PathBuf,
     pub(super) queue_wait: Duration,
 }
 
@@ -43,6 +47,7 @@ impl Local {
             claude: settings.claude.clone().unwrap_or_else(|| "claude".into()),
             codex: settings.codex.clone().unwrap_or_else(|| "codex".into()),
             sender: profile.join("bridge-sender"),
+            marks: profile.join("bridge-queued"),
             queue_wait: QUEUE,
         }
     }
@@ -169,36 +174,79 @@ impl Local {
         let mut queue = command(&self.codex);
         // Never stopped halfway: the sender could not tell whether the message went in.
         queue.args(["queue", &format!("--thread={id}"), &format!("--message={text}")]).kill_on_drop(false);
-        let queue = tokio::spawn(finish(queue, format!("{} queue", self.codex), String::new()));
-        let Ok(out) = tokio::time::timeout(self.queue_wait, queue).await else {
+        let (what, marks, thread_id) = (format!("{} queue", self.codex), self.marks.clone(), id.to_string());
+        let queue = tokio::spawn(async move {
+            let out = finish(queue, what, String::new()).await?;
+            let queued = out.split_once("Queued message ").and_then(|(_, rest)| rest.split_whitespace().next()).filter(|id| super::is_id(id));
+            let queued = queued.ok_or("codex queue did not confirm the message")?.to_string();
+            // Without its mark the message still arrives, when the turn ends.
+            let _ = std::fs::create_dir_all(&marks).and_then(|()| std::fs::write(marks.join(format!("{thread_id}.{queued}")), ""));
+            Ok::<_, String>(queued)
+        });
+        let Ok(queued) = tokio::time::timeout(self.queue_wait, queue).await else {
             return Ok(json!({ "status": "pending", "note": "Codex is busy and has not confirmed the message yet. It keeps trying, so do not send it again." }));
         };
-        let out = out.map_err(|e| format!("codex queue: {e}"))??;
-        let queued = out.split_once("Queued message ").and_then(|(_, rest)| rest.split_whitespace().next()).ok_or("codex queue did not confirm the message")?;
+        let queued = queued.map_err(|e| format!("codex queue: {e}"))??;
 
         // The message is sent. What follows only tells the sender more, so it may not take long:
         // a first start of Codex can (12 s measured).
         let mut thread = None;
-        let started = tokio::time::timeout(PICKUP, self.taken(id, queued, &mut thread)).await.is_ok_and(|taken| taken.is_ok());
-        let (status, note) = if started {
-            ("started", "The thread took the message off its queue and started on it.")
+        let taken = tokio::time::timeout(PICKUP, self.taken(id, &queued, &mut thread)).await.is_ok_and(|taken| taken.is_ok());
+        if taken {
+            // Else the next tool call would start Codex to look for it.
+            let _ = std::fs::remove_file(self.marks.join(format!("{id}.{queued}")));
+        }
+        let (status, note) = if taken {
+            ("delivered", "The thread has the message: in the turn it was running, or as a new one.")
         } else {
-            ("queued", "In the thread's queue, not seen to start yet. It starts when the current turn ends, or when the thread is next opened in ChatGPT.")
+            ("queued", "In the thread's queue, not read yet. A running turn reads it after its current tool call if that machine has the bridge's Codex hook, else when the turn ends. A closed thread reads it when it is next opened in ChatGPT.")
         };
         Ok(json!({ "status": status, "title": thread, "note": note }))
     }
 
-    /// Waits until thread `id` has taken `queued`: the process that has the thread open takes a
-    /// message off the queue when it starts it. Puts the thread's title in `name` on the way.
+    /// Codex's `PostToolUse` hook: takes the bridge's messages off the queue of the thread that
+    /// `event` comes from. Returns their text, which the running turn reads next. It runs after
+    /// every tool call, so it starts Codex only when a message is marked.
+    pub(super) async fn steer(&self, event: &Value) -> Result<Option<String>, String> {
+        // A subagent's event carries its parent's id, and the message is for the parent.
+        let Some(id) = event["session_id"].as_str().filter(|id| super::is_id(id) && event["agent_id"].is_null()) else { return Ok(None) };
+        let prefix = format!("{id}.");
+        let mut marked: Vec<String> = std::fs::read_dir(&self.marks)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.ok()?.file_name().to_str()?.strip_prefix(&prefix).map(String::from))
+            .collect();
+        if marked.is_empty() {
+            return Ok(None);
+        }
+        let mut codex = Codex::start(&self.codex).await?;
+        let mut texts = Vec::new();
+        for message in codex.queue(id).await? {
+            let Some(queued) = message["id"].as_str().filter(|q| marked.iter().any(|m| m == q)).map(String::from) else { continue };
+            let Some(text) = message["input"][0]["text"].as_str() else { continue };
+            // Codex deletes it once, so hooks of parallel tool calls and the queue itself cannot
+            // both deliver it.
+            match codex.request("thread/queue/delete", json!({ "threadId": id, "queuedSubmissionId": queued })).await {
+                Ok(answer) if answer["deleted"] == true => texts.push(text.to_string()),
+                Ok(_) => {}
+                // The mark stays for the next tool call. What was taken before must still go out.
+                Err(_) => marked.retain(|m| *m != queued),
+            }
+        }
+        for queued in marked {
+            let _ = std::fs::remove_file(self.marks.join(format!("{prefix}{queued}")));
+        }
+        Ok(Some(texts.join("\n\n")).filter(|t| !t.is_empty()))
+    }
+
+    /// Waits until `queued` has left the queue of thread `id`: the hook took it, or the process
+    /// that has the thread open started it. Puts the thread's title in `name` on the way.
     async fn taken(&self, id: &str, queued: &str, name: &mut Option<String>) -> Result<(), String> {
         let mut codex = Codex::start(&self.codex).await?;
         let read = codex.request("thread/read", json!({ "threadId": id })).await?;
         *name = Some(title(thread_title(&read["thread"]).as_deref()));
         loop {
-            // The queue's listing is experimental in Codex.
-            let queue = codex.request("thread/queue/list", json!({ "threadId": id })).await?;
-            let waiting = queue["data"].as_array().ok_or("unexpected queue listing")?;
-            if !waiting.iter().any(|m| m["id"] == queued) {
+            if !codex.queue(id).await?.iter().any(|m| m["id"] == queued) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -269,6 +317,14 @@ impl Codex {
 
     async fn write(&mut self, message: &Value) -> Result<(), String> {
         self.stdin.write_all(format!("{message}\n").as_bytes()).await.map_err(|e| format!("codex app-server: {e}"))
+    }
+
+    /// The messages waiting for thread `id`, first to last. Experimental in Codex.
+    async fn queue(&mut self, id: &str) -> Result<Vec<Value>, String> {
+        match self.request("thread/queue/list", json!({ "threadId": id, "limit": 100 })).await?["data"].take() {
+            Value::Array(waiting) => Ok(waiting),
+            _ => Err("unexpected queue listing".into()),
+        }
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
