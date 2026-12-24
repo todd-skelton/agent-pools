@@ -275,11 +275,11 @@ pub(super) fn standalone() -> bool {
     std::env::args().nth(1).as_deref() == Some("serve-claude-split")
 }
 
-/// `<client>/update.cmd`, and `bridge.cmd` for the apps' MCP settings: commands by a name that stays the same as builds come and go. A batch
-/// file also waits for the windowless program, which a prompt does not.
+/// `<client>/update.cmd`, `bridge.cmd` for the apps' MCP settings and `bridge-hook.cmd` for Codex's hooks: commands by a name that stays the
+/// same as builds come and go. A batch file also waits for the windowless program, which a prompt does not.
 pub(super) fn write_launchers(profile: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    for (name, command) in [("update.cmd", "update"), ("bridge.cmd", "bridge mcp")] {
+    for (name, command) in [("update.cmd", "update"), ("bridge.cmd", "bridge mcp"), ("bridge-hook.cmd", "bridge hook")] {
         let text = launcher(profile, &exe, command);
         let file = profile.join(name);
         if !std::fs::read_to_string(&file).is_ok_and(|now| now == text) {

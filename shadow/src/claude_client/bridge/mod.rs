@@ -6,6 +6,7 @@
 //! | [`mcp`] | both apps, as an MCP server (`bridge mcp`) | the tools; delivers on this machine itself, and asks the pool's gateway for another |
 //! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
 //! | [`local`] | either | lists and messages the conversations on this machine |
+//! | [`hook`] | Codex, after each tool call (`bridge hook`) | gives a running turn the messages queued for it |
 //!
 //! Receiving is off until `splitter.json` names who may send: a message starts work in an agent
 //! with this user's access. The gateway vouches for the sending machine's name, and this machine
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use local::Local;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|status <client-dir>";
+const USAGE: &str = "usage: bridge mcp|hook|status <client-dir>";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -96,12 +97,15 @@ enum Request {
     Send { app: App, conversation_id: String, message: String, sender: Sender },
 }
 
+fn is_id(id: &str) -> bool {
+    uuid::Uuid::try_parse(id).is_ok() && id.len() == 36
+}
+
 impl Request {
     fn check(&self) -> Result<(), String> {
-        let id_ok = |id: &str| uuid::Uuid::try_parse(id).is_ok() && id.len() == 36;
         match self {
             Request::List { limit, .. } if !(1..=100).contains(limit) => Err("limit must be 1 to 100".into()),
-            Request::Send { conversation_id, sender, .. } if !id_ok(conversation_id) || !sender.reply_to.as_deref().is_none_or(id_ok) => {
+            Request::Send { conversation_id, sender, .. } if !is_id(conversation_id) || !sender.reply_to.as_deref().is_none_or(is_id) => {
                 Err("conversation_id must be an id from list_conversations".into())
             }
             Request::Send { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
@@ -273,11 +277,30 @@ fn note(profile: &Path, last: &mut Option<String>, state: String) {
     }
 }
 
+/// Codex's `PostToolUse` hook: the event on stdin, what the turn should read on stdout. An error is
+/// logged and not returned: Codex would show a failed hook after every tool call.
+async fn hook(profile: &Path) {
+    let steered = async {
+        let event = serde_json::from_reader(std::io::stdin().lock()).map_err(|e| format!("hook input: {e}"))?;
+        let settings = Settings::read(profile).map_err(|e| e.to_string())?;
+        Local::new(profile, &settings).steer(&event).await
+    };
+    match steered.await {
+        Ok(Some(text)) => println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": text } })),
+        Ok(None) => {}
+        Err(error) => super::log(profile, json!({"route":"bridge-hook","error":error})),
+    }
+}
+
 pub async fn command(args: &[String]) -> std::io::Result<()> {
     let [command, profile] = args else { return Err(invalid(USAGE)) };
     let profile = std::path::absolute(profile)?;
     match command.as_str() {
         "mcp" => mcp::serve(&profile).await,
+        "hook" => {
+            hook(&profile).await;
+            Ok(())
+        }
         "status" => {
             super::update::attach_console();
             let settings = Settings::read(&profile)?;

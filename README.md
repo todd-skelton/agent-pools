@@ -1639,6 +1639,17 @@ claude mcp add --scope user agent-pools -- cmd /d /c $bridge
 codex mcp add agent-pools -- cmd /d /c $bridge
 ```
 
+A message to a ChatGPT thread that is busy waits for its turn to end, which can take hours. To have
+the running turn read it after its current tool call instead, add this hook to `~/.codex/hooks.json`
+on the machine that has the thread, with the client directory's full path, and trust it when Codex
+asks (**Settings > Hooks** in the app, `/hooks` in the CLI):
+
+```json
+{ "hooks": { "PostToolUse": [ { "hooks": [
+  { "type": "command", "command": "C:\\Users\\me\\.agent-pools\\claude-split\\bridge-hook.cmd", "timeout": 30, "additionalContextLimit": 0 }
+] } ] } }
+```
+
 That is enough on one machine. For messages between machines, each needs its own registered key
 ([CONNECT.md](remote-client/CONNECT.md)), and a machine receives only from those its `splitter.json`
 names, by the name they are registered under:
@@ -1660,11 +1671,16 @@ that it carries no approval from the user; ChatGPT has no other way to show that
 message looks like the user's own. The gateway keeps a request in memory while its caller waits (60 s
 at most) and logs who asked whom, never what.
 
-**Delivery.** To ChatGPT with `codex queue`: `started` when the thread took the message within eight
-seconds, else `queued` until its turn ends or it is opened. The command waits while Codex is busy; after
-30 s the answer is `pending`, and it goes on delivering. To Claude with `$.session.send` from a
-mod in a one-shot `claude -p`, which drops its own prompt, so no model runs: `delivered` once the
-session has it. The session must be running, and one that bypasses permission prompts holds the
+**Delivery.** To ChatGPT with `codex queue`: `delivered` when the thread took the message within eight
+seconds, else `queued`. The hook takes the bridge's messages off the queue of a running turn and hands
+them to it with the tool's result; what the user queued stays there. Without the hook, or in a turn
+that calls no more tools, a message starts when the turn ends, or when the thread is opened. A tool
+call that is still running is not interrupted. The hook's text reaches the model as developer
+context, not as a user message, so the text itself says which agent it is from. The command waits
+while Codex is busy; after 30 s the answer is `pending`, and it goes on delivering.
+
+To Claude with `$.session.send` from a mod in a one-shot `claude -p`, which drops its own prompt, so
+no model runs: `delivered` once the session has it. The session must be running, and one that bypasses permission prompts holds the
 message for its user unless its `crossSessionInbound` setting is `accept`.
 
 **Limits.** A machine that is off is an error for the sender, not a queue. macOS and Linux clients

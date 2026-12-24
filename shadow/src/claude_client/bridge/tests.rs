@@ -133,3 +133,60 @@ async fn a_slow_codex_is_left_to_finish() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     std::fs::remove_dir_all(profile).unwrap();
 }
+
+#[tokio::test]
+async fn the_hook_starts_codex_only_for_a_marked_message() {
+    let profile = std::env::temp_dir().join(format!("bridge-marks-{}", uuid::Uuid::new_v4().simple()));
+    let marks = profile.join("bridge-queued");
+    let local = Local::new(&profile, &Settings { codex: Some("no-such-codex".into()), ..Settings::default() });
+    let event = json!({ "session_id": ID });
+    assert_eq!(local.steer(&event).await, Ok(None));
+    std::fs::create_dir_all(&marks).unwrap();
+    std::fs::write(marks.join("00000000-0000-4000-8000-000000000002.q"), "").unwrap();
+    assert_eq!(local.steer(&event).await, Ok(None), "another thread's message");
+    let mark = marks.join(format!("{ID}.q"));
+    std::fs::write(&mark, "").unwrap();
+    assert_eq!(local.steer(&json!({ "session_id": ID, "agent_id": "a" })).await, Ok(None), "a subagent of the thread");
+    assert!(local.steer(&event).await.unwrap_err().contains("no-such-codex"));
+    assert!(mark.exists(), "left for the next tool call");
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+/// Against a stand-in for Codex whose queue also holds a message of the user's.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_hook_takes_the_bridges_messages_and_leaves_the_users() {
+    let profile = std::env::temp_dir().join(format!("bridge-steer-{}", uuid::Uuid::new_v4().simple()));
+    let marks = profile.join("bridge-queued");
+    std::fs::create_dir_all(&marks).unwrap();
+    let codex = profile.join("codex.cmd");
+    std::fs::write(&codex, "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0codex.ps1\"\r\n").unwrap();
+    std::fs::write(
+        profile.join("codex.ps1"),
+        r#"while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $m = $line | ConvertFrom-Json
+  if ($null -eq $m.id) { continue }
+  $result = '{}'
+  if ($m.method -eq 'thread/queue/list') {
+    $result = '{"data":[{"id":"user","input":[{"type":"text","text":"mine"}]},{"id":"first","input":[{"type":"text","text":"one"}]},{"id":"raced","input":[{"type":"text","text":"no"}]},{"id":"second","input":[{"type":"text","text":"two"}]}]}'
+  }
+  if ($m.method -eq 'thread/queue/delete') {
+    Add-Content -LiteralPath "$PSScriptRoot\deleted" -Value $m.params.queuedSubmissionId
+    $result = if ($m.params.queuedSubmissionId -eq 'raced') { '{"deleted":false}' } else { '{"deleted":true}' }
+  }
+  [Console]::Out.WriteLine('{"id":' + $m.id + ',"result":' + $result + '}')
+}
+"#,
+    )
+    .unwrap();
+    for queued in ["first", "raced", "second", "gone"] {
+        std::fs::write(marks.join(format!("{ID}.{queued}")), "").unwrap();
+    }
+    let local = Local::new(&profile, &Settings { codex: Some(codex.to_string_lossy().into()), ..Settings::default() });
+    assert_eq!(local.steer(&json!({ "session_id": ID })).await, Ok(Some("one\n\ntwo".into())));
+    let deleted = std::fs::read_to_string(profile.join("deleted")).unwrap();
+    assert_eq!(deleted.split_whitespace().collect::<Vec<_>>(), ["first", "raced", "second"]);
+    assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = std::fs::remove_dir_all(profile);
+}
