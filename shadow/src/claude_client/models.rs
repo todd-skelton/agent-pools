@@ -193,7 +193,7 @@ fn owned_file(name: &str) -> bool {
 
 /// Where the catalog is read: `catalogOrigin` when the pool's inference origin is not its
 /// gateway (a pool whose proxy and gateway are served on different ports), else `poolOrigin`.
-fn catalog_origin(config: &Value) -> &str {
+pub(super) fn catalog_origin(config: &Value) -> &str {
     config["catalogOrigin"].as_str().unwrap_or_else(|| config["poolOrigin"].as_str().unwrap_or_default())
 }
 
@@ -299,6 +299,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             return Err(invalid("Disable does not accept a catalog argument"));
         }
         println!("{}", install(profile, &config, None)?);
+        super::skill::remove(&config);
         return Ok(());
     }
     let catalog = match args.get(3) {
@@ -314,6 +315,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     println!("{}", install(profile, &config, Some(catalog))?);
+    super::skill::provide(profile, &config);
     Ok(())
 }
 

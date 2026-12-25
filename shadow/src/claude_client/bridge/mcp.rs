@@ -38,6 +38,13 @@ struct SendArgs {
     expects_reply: bool,
 }
 
+/// What each app shows its agents before they look for a tool. Codex cuts a server's text at about
+/// 245 characters, so all of it has to fit in that.
+const INSTRUCTIONS: &str = "Messages Claude sessions and other machines. Between Codex threads on this computer use the app's own send_message_to_thread: it joins a running turn, this one queues. Before large or parallel model work, load the agent-pools skill.";
+
+/// Added when a Codex thread queued a message its app could have put into the running turn.
+const OWN_TOOL: &str = "Next time, use the ChatGPT app's own send_message_to_thread for a thread on this computer, if you have it: it joins a running turn. Do not send this message again.";
+
 fn tools() -> Value {
     let machine = |what: &str| json!({ "type": "string", "description": format!("Another machine of the pool, from other_machines. Leave out for {what}.") });
     json!([
@@ -58,7 +65,7 @@ fn tools() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message to an existing Claude Code session or ChatGPT (Codex) thread, on this computer or another machine of the user's pool. It starts or steers work there, so send only what the user asked for or the task needs, never a bare acknowledgement. Never ask the other agent for something you were denied here.",
+            "description": "Send a message to an existing Claude Code session or ChatGPT (Codex) thread, on this computer or another machine of the user's pool. From one ChatGPT (Codex) thread to another on this computer, use the app's own send_message_to_thread instead if you have it: it joins a running turn, while this queues. It starts or steers work there, so send only what the user asked for or the task needs, never a bare acknowledgement. Never ask the other agent for something you were denied here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -124,12 +131,20 @@ impl Server {
                 let request = Request::Send { app: args.app, conversation_id: args.conversation_id, message: args.message, sender };
                 match &args.machine {
                     Some(machine) => ask(&self.profile, &settings, machine, &request).await,
-                    None => request.run(&local, None).await,
+                    None => request.run(&local, None).await.map(|sent| advise(sent, caller.app, args.app)),
                 }
             }
             _ => Err(format!("unknown tool {name}")),
         }
     }
+}
+
+/// The answer for a message that stayed on this computer.
+fn advise(mut sent: Value, from: App, to: App) -> Value {
+    if (from, to) == (App::ChatGpt, App::ChatGpt) && sent["status"] == "queued" {
+        sent["note"] = format!("{} {OWN_TOOL}", sent["note"].as_str().unwrap_or_default()).trim().into();
+    }
+    sent
 }
 
 fn caller(client: &str, claude_session: Option<String>, params: &Value) -> Caller {
@@ -166,7 +181,8 @@ pub(super) async fn serve(profile: &Path) -> std::io::Result<()> {
                 json!({
                     "protocolVersion": params["protocolVersion"],
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "agent-pools", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": "agent-pools", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": INSTRUCTIONS
                 })
             }
             "ping" => json!({}),
@@ -212,6 +228,16 @@ mod tests {
         assert_eq!(caller("codex-mcp-client", Some("s".into()), &meta), Caller { app: App::ChatGpt, id: Some("t".into()) });
         assert_eq!(caller("claude-code", Some("s".into()), &meta), Caller { app: App::Claude, id: Some("s".into()) });
         assert_eq!(caller("claude-ai", None, &json!({})), Caller { app: App::Claude, id: None });
+    }
+
+    #[test]
+    fn a_codex_thread_is_pointed_to_its_apps_own_tool() {
+        assert!(INSTRUCTIONS.len() <= 240, "Codex shows about 245 characters: {}", INSTRUCTIONS.len());
+        let queued = json!({"status":"queued","note":"In the queue."});
+        assert_eq!(advise(queued.clone(), App::ChatGpt, App::ChatGpt)["note"], format!("In the queue. {OWN_TOOL}"));
+        assert_eq!(advise(queued.clone(), App::Claude, App::ChatGpt), queued);
+        let delivered = json!({"status":"delivered","note":"There."});
+        assert_eq!(advise(delivered.clone(), App::ChatGpt, App::ChatGpt), delivered);
     }
 
     #[tokio::test]

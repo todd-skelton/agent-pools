@@ -139,6 +139,8 @@ several times, which would quickly reach the gateway's lockout.
 ChatGPT sign-in goes in `Authorization`), and sets the top-level
 `model_provider = "agent_pools"` (`-KeepDefaultProvider` / `--keep-default-provider` leaves the
 default alone so the provider can be picked per profile or with `-c model_provider=agent_pools`).
+It also installs the `agent-pools` skill in `~/.codex/skills`, the agents' own guide to the pool;
+one of that name you wrote yourself is left alone.
 Restart the Codex desktop app afterwards; new chats then use the pool.
 
 Notes:
@@ -206,7 +208,8 @@ more run of the bootstrap above.
 
 Optional: agents in the Claude and Codex apps can message each other's conversations, on this machine
 and between machines. See `Messages between conversations` in the
-[README](../README.md#messages-between-conversations). Name another machine in `acceptFrom` only when the
+[README](../README.md#messages-between-conversations). The Codex hook described there runs only after
+the user trusts it (**Settings > Hooks**, or `/hooks`). Name another machine in `acceptFrom` only when the
 owner of this machine asks for it: it lets that machine's agents start work here.
 
 ## 5. Report
@@ -221,7 +224,7 @@ The agent's final report contains: machine name, the first 12 characters of the 
 |---|---|
 | New key for this machine | `Init -Rotate` / `init --rotate`, then the owner runs `add <name> <sha256> --replace` |
 | Revoke a machine (owner) | `ssh <pool-host> 'bash -s' -- remove <name> < ops/remote-client.sh` (`list` shows all; `disable`/`enable` suspend one) |
-| Undo the Codex change | `-Action Uninstall` / `uninstall` (restores `model_provider`; add `-RemoveKey` / `--remove-key` to delete the key) |
+| Undo the Codex change | `-Action Uninstall` / `uninstall` (restores `model_provider`, removes the skill; add `-RemoveKey` / `--remove-key` to delete the key) |
 | Undo Claude Code | `.\remote-client\Connect-AgentPools.ps1 -SignedInCode -Uninstall` |
 
 ## Troubleshooting

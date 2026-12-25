@@ -432,6 +432,47 @@ atomic(meta, json.dumps(machine, indent=2, ensure_ascii=False) + "\n")
 print("Codex config installed." if action == "codex" else "Codex config restored.")
 PY
 }
+# The agents' guide to the pool, as the client's skill.rs installs it: a skill of this name
+# without the marker is the user's own. The pool works without it, so a failure is only reported.
+skill() {
+  python3 - "$1" "$(dirname -- "$cfg")/skills/agent-pools" "$(dirname -- "$0")/skill/agent-pools" "$url" <<'PY' ||
+import os
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+action, target, source = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+marker = "<!-- Installed by Agent Pools; an update replaces changes made here. -->"
+names = ("SKILL.md", "capacity.md")
+main = target / names[0]
+if main.exists():
+    foreign = marker not in main.read_text(encoding="utf-8")
+else:
+    foreign = target.is_dir() and any(target.iterdir())
+if foreign:
+    if action == "install":
+        print("Skill agent-pools left alone: %s is not the pool's." % target)
+elif action == "install":
+    host = urlsplit(sys.argv[4]).hostname
+    dashboard = "https://%s:8443" % host if host.endswith(".ts.net") else "<the pool's dashboard: ask the user for its address>"
+    texts = [(source / n).read_text(encoding="utf-8").replace("{{dashboard}}", dashboard).rstrip() + "\n\n" + marker + "\n"
+             for n in names]
+    target.mkdir(parents=True, exist_ok=True)
+    for name, text in zip(names, texts):
+        with tempfile.NamedTemporaryFile(dir=str(target), delete=False) as f:
+            f.write(text.encode("utf-8"))
+        os.replace(f.name, str(target / name))
+    print("Skill agent-pools installed.")
+elif main.exists():
+    for name in names:
+        if (target / name).exists():
+            (target / name).unlink()
+    if not any(target.iterdir()):
+        target.rmdir()
+PY
+    printf 'Skill agent-pools not changed.\n' >&2
+}
 smoke() {
   local model=${1:-} rc=0
   command -v codex >/dev/null || die 'codex is not on PATH.'
@@ -448,6 +489,7 @@ smoke() {
 }
 uninstall() {
   edit_config uninstall ''
+  skill remove
   if [[ ${1:-} == --remove-key ]]; then
     case $store in
       file) rm -f "$base/machine-key" ;;
@@ -466,7 +508,7 @@ case $cmd in
   init) init "$@" ;;
   check) (($# == 0)) || usage; load_meta; check ;;
   codex) [[ $# == 0 || ( $# == 1 && $1 == --keep-default-provider ) ]] || usage
-    load_meta; edit_config codex "${1:-}" ;;
+    load_meta; edit_config codex "${1:-}"; skill install ;;
   smoke) [[ $# == 0 || ( $# == 2 && $1 == --model && -n $2 ) ]] || usage
     # An unregistered key makes Codex retry every 401 and trips the gateway's lockout.
     load_meta; check >/dev/null || die 'Smoke not run: check must pass first.'; smoke "${2:-}" ;;

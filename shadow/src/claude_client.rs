@@ -6,6 +6,7 @@ pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
 mod private;
+mod skill;
 pub mod projects;
 pub mod models;
 pub mod update;
@@ -264,6 +265,13 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         && let Err(error) = update::write_launchers(profile)
     {
         log(profile, json!({"route":"client-update-launcher","error":error.to_string()}));
+    }
+    // A new build brings its own text of the agents' guide.
+    if cfg!(windows)
+        && update::standalone()
+        && let Some(directory) = models::managed_directory(profile)
+    {
+        skill::provide(profile, &directory);
     }
     let renew = async {
         loop {

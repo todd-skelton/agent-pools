@@ -7,10 +7,10 @@ name: Client release
 
 on:
   pull_request:
-    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
+    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'remote-client/skill/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
   push:
     branches: [main]
-    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
+    paths: ['pool-core/**', 'shadow/**', 'gateway/**', 'remote-client/skill/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/client-release.yml']
   workflow_dispatch:
 
 permissions:
