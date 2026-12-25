@@ -925,7 +925,7 @@ index 0000000000000000000000000000000000000000..e2b9c289e1463581e6e1ce29ead3b0f2
 +	}
 +}
 diff --git a/internal/client/codex/models/models.go b/internal/client/codex/models/models.go
-index 147846c4eaad71e6c49e9549c74981567b00b317..89b1748435557592be81cb5daef1e1b31dd26d16 100644
+index 147846c4eaad71e6c49e9549c74981567b00b317..1c4e03d3342ebf3b7aca000ce7f5d13ebdf8a37b 100644
 --- a/internal/client/codex/models/models.go
 +++ b/internal/client/codex/models/models.go
 @@ -47,6 +47,14 @@ var codexClientLegacyAllowedReasoningLevels = map[string]struct{}{
@@ -943,7 +943,40 @@ index 147846c4eaad71e6c49e9549c74981567b00b317..89b1748435557592be81cb5daef1e1b3
  // BuildResponse builds a Codex client model response from available models.
  func BuildResponse(availableModels []map[string]any, providersForModel ProvidersForModelFunc, optimizeMultiAgentV2 bool) map[string]any {
  	return BuildResponseForClient(availableModels, providersForModel, optimizeMultiAgentV2, "")
-@@ -702,6 +710,12 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
+@@ -407,6 +415,12 @@ func applyCodexClientMaxTokens(entry map[string]any, model map[string]any) {
+ func applyCodexClientProviderCapabilities(entry map[string]any, id string, isTemplate bool, providersForModel ProvidersForModelFunc) {
+ 	if !isTemplate {
+ 		applyCodexClientSearchToolSupport(entry, id, false, providersForModel)
++		// Codex then loads MCP and app tools on demand instead of sending every
++		// definition with every request; the Responses-to-Claude translator turns
++		// its searches into tool_reference results.
++		if providersForModel != nil && isPureProvider(id, "claude", providersForModel) {
++			entry["supports_search_tool"] = true
++		}
+ 		return
+ 	}
+ 	if providersForModel != nil && !isPureCodexProvider(id, providersForModel) {
+@@ -425,6 +439,10 @@ func isPureCodexProvider(id string, providersForModel ProvidersForModelFunc) boo
+ 	if providersForModel == nil {
+ 		return true
+ 	}
++	return isPureProvider(id, "codex", providersForModel)
++}
++
++func isPureProvider(id, want string, providersForModel ProvidersForModelFunc) bool {
+ 	providers := providersForModel(id)
+ 	if len(providers) == 0 && strings.Contains(id, "/") {
+ 		idx := strings.Index(id, "/")
+@@ -435,7 +453,7 @@ func isPureCodexProvider(id string, providersForModel ProvidersForModelFunc) boo
+ 		return false
+ 	}
+ 	for _, provider := range providers {
+-		if !strings.EqualFold(strings.TrimSpace(provider), "codex") {
++		if !strings.EqualFold(strings.TrimSpace(provider), want) {
+ 			return false
+ 		}
+ 	}
+@@ -702,6 +720,12 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
  		}
  		return level
  	}
@@ -956,7 +989,7 @@ index 147846c4eaad71e6c49e9549c74981567b00b317..89b1748435557592be81cb5daef1e1b3
  	if _, ok := codexClientAllowedReasoningLevels[level]; !ok {
  		return ""
  	}
-@@ -723,6 +737,22 @@ func supportsExtendedReasoningLevels(clientVersion string) bool {
+@@ -723,6 +747,22 @@ func supportsExtendedReasoningLevels(clientVersion string) bool {
  	return cmp >= 0
  }
  
@@ -980,7 +1013,7 @@ index 147846c4eaad71e6c49e9549c74981567b00b317..89b1748435557592be81cb5daef1e1b3
  	version = strings.TrimSpace(version)
  	if strings.HasPrefix(version, "v") || strings.HasPrefix(version, "V") {
 diff --git a/internal/client/codex/models/models_test.go b/internal/client/codex/models/models_test.go
-index 723cf8111e5f299a08508b94780e0e2a234edda5..a5081ed07b365fa39d2e0670896718cf81bee70c 100644
+index 723cf8111e5f299a08508b94780e0e2a234edda5..45f95e12fd6297ca916dce5982dc5febd6ee4b63 100644
 --- a/internal/client/codex/models/models_test.go
 +++ b/internal/client/codex/models/models_test.go
 @@ -2,6 +2,7 @@ package models
@@ -1065,6 +1098,22 @@ index 723cf8111e5f299a08508b94780e0e2a234edda5..a5081ed07b365fa39d2e0670896718cf
  func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
  	codexClientModelTemplatesMu.Lock()
  	previousLoaded := codexClientModelTemplatesLoaded
+@@ -1391,3 +1459,15 @@ func TestCodexClientModelsResponse_OAuthAliasesInheritCompleteReasoningLevelsWit
+ 		}
+ 	}
+ }
++
++// Codex loads tools on demand only when the catalog says the model can.
++func TestClaudeModelsSupportToolSearch(t *testing.T) {
++	providers := map[string][]string{"claude-opus-5-6": {"claude"}, "claude-mixed": {"claude", "openai-compatibility"}, "claude-unknown": nil}
++	for id, want := range map[string]bool{"claude-opus-5-6": true, "claude-mixed": false, "claude-unknown": false} {
++		entry := map[string]any{"supports_search_tool": true}
++		applyCodexClientProviderCapabilities(entry, id, false, func(model string) []string { return providers[model] })
++		if got, _ := entry["supports_search_tool"].(bool); got != want {
++			t.Errorf("%s supports_search_tool = %v, want %v", id, got, want)
++		}
++	}
++}
 diff --git a/internal/client/codex/optimize-multi-agent-v2/delegation_content.go b/internal/client/codex/optimize-multi-agent-v2/delegation_content.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..fb0d2210ae8dc268a2f449607693332008c25d87
@@ -10763,7 +10812,7 @@ index 0000000000000000000000000000000000000000..6779dfac3814720029472ef6e23705f2
 +	}
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_request.go b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
-index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2e0fb190c 100644
+index 83cb854478556bf8f75d4dc0dd81dca489817de9..69e475b8d498e9cd51e462b036ff9079547f7ba5 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_request.go
 +++ b/internal/translator/claude/openai/responses/claude_openai-responses_request.go
 @@ -132,51 +132,38 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
@@ -10897,9 +10946,11 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  	lastToolResult := map[string]gjson.Result{}
  	for _, item := range inputItems {
  		switch item.Get("type").String() {
-@@ -289,10 +285,15 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -288,11 +284,17 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 			}
  		}
  	}
++	winners := responsesToolWinners(root)
  	emittedToolResults := map[string]struct{}{}
 +	emittedToolUses := map[string]struct{}{}
 +	unmappedItemTypes := map[string]int{}
@@ -10915,7 +10966,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  			continue
  		}
  		typ := item.Get("type").String()
-@@ -309,7 +310,10 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -309,7 +311,10 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					ptype := part.Get("type").String()
  					switch ptype {
  					case "input_text", "output_text":
@@ -10927,7 +10978,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  							txt := t.String()
  							contentPart := []byte(`{"type":"text","text":""}`)
  							contentPart, _ = sjson.SetBytes(contentPart, "text", txt)
-@@ -350,9 +354,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -350,9 +355,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  									data = mediaAndData[1]
  								}
  								if data != "" {
@@ -10938,7 +10989,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  								}
  							} else {
  								contentPart = []byte(`{"type":"image","source":{"type":"url","url":""}}`)
-@@ -393,7 +395,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -393,7 +396,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					}
  					return true
  				})
@@ -10947,7 +10998,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  				contentPart := []byte(`{"type":"text","text":""}`)
  				contentPart, _ = sjson.SetBytes(contentPart, "text", parts.String())
  				partsJSON = append(partsJSON, contentPart)
-@@ -446,6 +448,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -446,6 +449,7 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  			toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
  			toolUse, _ = sjson.SetBytes(toolUse, "id", callID)
  			toolUse, _ = sjson.SetBytes(toolUse, "name", name)
@@ -10955,7 +11006,37 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  			if isCustomToolCall {
  				toolUse, _ = sjson.SetBytes(toolUse, "input.input", item.Get("input").String())
  			} else {
-@@ -463,7 +466,6 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -460,10 +464,36 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 
+ 			appendToolUse(toolUse)
+ 
++		case "tool_search_call":
++			// A search OpenAI ran itself has no call_id and no result to pair with.
++			if rawID := common.ExtractResponsesCallID(item); rawID != "" {
++				callID := util.SanitizeClaudeToolID(rawID)
++				emittedToolUses[callID] = struct{}{}
++				appendToolUse(convertResponsesToolSearchCallToClaude(item, callID))
++			}
++
++		case "tool_search_output":
++			rawID := common.ExtractResponsesCallID(item)
++			found := responsesToolSearchFound(item, winners)
++			callID := ""
++			if rawID != "" {
++				if _, exists := emittedToolResults[rawID]; exists {
++					continue
++				}
++				emittedToolResults[rawID] = struct{}{}
++				callID = util.SanitizeClaudeToolID(rawID)
++			}
++			if _, paired := emittedToolUses[callID]; callID == "" || !paired {
++				if part := responsesToolSearchFoundText(found); part != nil {
++					appendParts("user", part)
++				}
++				continue
++			}
++			appendParts("user", convertResponsesToolSearchOutputToClaude(callID, found))
++
  		case "function_call_output", "custom_tool_call_output":
  			// Map to user tool_result
  			rawID := common.ExtractResponsesCallID(item)
@@ -10963,7 +11044,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  			if rawID != "" {
  				if _, exists := emittedToolResults[rawID]; exists {
  					continue
-@@ -476,6 +478,18 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -476,6 +506,18 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  					output = lastItem.Get("output")
  				}
  			}
@@ -10982,7 +11063,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  			toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
  			toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", callID)
  			toolResult = applyResponsesToolResultContent(toolResult, output)
-@@ -488,16 +502,28 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -488,16 +530,28 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  			// whose Claude counterpart still has to be decided, so make the gap
  			// visible instead of dropping the turn content in silence.
  			if typ := item.Get("type").String(); typ != "" {
@@ -11012,7 +11093,31 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  	// Preserve a minimal conversational turn for system-only inputs or when messages became empty
  	// so downstream validation still sees a Claude-shaped request.
  	if len(messageBlocks) == 0 && (len(systemBlocks) > 0 || hadMessages) {
-@@ -587,15 +613,21 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+@@ -515,7 +569,6 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 	// one winner for each final name, while keeping the original order for the
+ 	// tools that survive conversion.
+ 	var toolItems [][]byte
+-	winners := responsesToolWinners(root)
+ 	for _, descriptor := range responsesToolDescriptors(root) {
+ 		winner, ok := winners[descriptor.name]
+ 		if !ok || winner.order != descriptor.order {
+@@ -529,8 +582,15 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
+ 		if toolName != "" {
+ 			includedToolNames[toolName] = struct{}{}
+ 		}
++		if descriptor.deferred {
++			tJSON = deferClaudeTool(tJSON)
++		}
+ 		toolItems = append(toolItems, tJSON)
+ 	}
++	keepOneClaudeToolLoaded(toolItems)
++	if winners[responsesToolSearchName].toolType == "tool_search" {
++		toolItems = append(toolItems, []byte(claudeDeferredPlaceholder))
++	}
+ 	toolNameMap = responsesToolNameMap(root, includedToolNames)
+ 	if len(toolItems) > 0 {
+ 		out, _ = sjson.SetRawBytes(out, "tools", common.JoinRawArray(toolItems))
+@@ -587,15 +647,21 @@ func convertOpenAIResponsesRequestToClaude(modelName string, inputRawJSON []byte
  	return out
  }
  
@@ -11040,7 +11145,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  }
  
  // isResponsesSystemLevelRole reports whether an input item carries system-level
-@@ -707,6 +739,59 @@ func responsesSystemUnsupportedBlock(part gjson.Result) []byte {
+@@ -707,6 +773,59 @@ func responsesSystemUnsupportedBlock(part gjson.Result) []byte {
  	return block
  }
  
@@ -11100,7 +11205,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  // convertResponsesReasoningToClaudeThinking rebuilds one Claude thinking block
  // from a Responses reasoning item so a replayed conversation keeps its chain of
  // thought. Anthropic requires a signature on every thinking block and rejects an
-@@ -819,11 +904,301 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
+@@ -819,11 +938,307 @@ func applyResponsesToolResultContent(toolResult []byte, output gjson.Result) []b
  	return toolResult
  }
  
@@ -11336,6 +11441,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
 +	if content.IsArray() {
 +		headerPart, _ := sjson.SetBytes([]byte(`{"type":"text","text":""}`), "text", header)
 +		parts = append(parts, headerPart)
++		var found []string
 +		content.ForEach(func(_, part gjson.Result) bool {
 +			switch part.Get("type").String() {
 +			case "text":
@@ -11344,9 +11450,14 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
 +				}
 +			case "image", "document", "search_result":
 +				parts = append(parts, []byte(part.Raw))
++			case "tool_reference":
++				found = append(found, part.Get("tool_name").String())
 +			}
 +			return true
 +		})
++		if part := responsesToolSearchFoundText(found); part != nil {
++			parts = append(parts, part)
++		}
 +	} else {
 +		text := header
 +		if output := content.String(); !isBlankClaudeText(output) {
@@ -11403,7 +11514,7 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  			contentPart := []byte(`{"type":"text","text":""}`)
  			contentPart, _ = sjson.SetBytes(contentPart, "text", t.String())
  			return contentPart
-@@ -850,10 +1225,7 @@ func convertResponsesContentPartToClaude(part gjson.Result) []byte {
+@@ -850,10 +1265,7 @@ func convertResponsesContentPartToClaude(part gjson.Result) []byte {
  			if data == "" {
  				return nil
  			}
@@ -11415,6 +11526,93 @@ index 83cb854478556bf8f75d4dc0dd81dca489817de9..0f3725290af5d04b547c5d57d43d86c2
  		}
  		contentPart := []byte(`{"type":"image","source":{"type":"url","url":""}}`)
  		contentPart, _ = sjson.SetBytes(contentPart, "source.url", url)
+@@ -895,6 +1307,8 @@ func convertResponsesToolDescriptorToClaude(descriptor responsesToolDescriptor)
+ 	switch descriptor.toolType {
+ 	case "function":
+ 		return convertResponsesFunctionToolToClaude(descriptor.tool, overrideName)
++	case "tool_search":
++		return convertResponsesFunctionToolToClaude(descriptor.tool, responsesToolSearchName)
+ 	case "custom":
+ 		return convertResponsesCustomToolToClaude(descriptor.tool, overrideName)
+ 	case "web_search":
+@@ -912,22 +1326,26 @@ func convertResponsesToolDescriptorToClaude(descriptor responsesToolDescriptor)
+ 
+ type responsesToolSource struct {
+ 	tools    gjson.Result
+-	priority int // Top-level tools use 0; all additional_tools sources use 1.
++	priority int  // Top-level tools use 0; additional_tools use 1; tools a search found use 2.
++	deferred bool // Found by a tool search: declared, but loaded only where it is referenced.
+ }
+ 
+ func responsesToolSources(root gjson.Result) []responsesToolSource {
+ 	var sources []responsesToolSource
+ 	appendSource := func(tools gjson.Result, priority int) {
+ 		if tools.Exists() && tools.IsArray() {
+-			sources = append(sources, responsesToolSource{tools: tools, priority: priority})
++			sources = append(sources, responsesToolSource{tools: tools, priority: priority, deferred: priority == 2})
+ 		}
+ 	}
+ 
+ 	appendSource(root.Get("tools"), 0)
+ 	if input := root.Get("input"); input.Exists() && input.IsArray() {
+ 		input.ForEach(func(_, item gjson.Result) bool {
+-			if item.Get("type").String() == "additional_tools" {
++			switch item.Get("type").String() {
++			case "additional_tools":
+ 				appendSource(item.Get("tools"), 1)
++			case "tool_search_output":
++				appendSource(item.Get("tools"), 2)
+ 			}
+ 			return true
+ 		})
+@@ -942,12 +1360,18 @@ type responsesToolDescriptor struct {
+ 	toolType       string
+ 	tool           gjson.Result
+ 	sourcePriority int
++	deferred       bool
+ 	direct         bool
+ 	order          int
+ }
+ 
+ func responsesToolDescriptors(root gjson.Result) []responsesToolDescriptor {
++	return responsesSourceDescriptors(responsesToolSources(root))
++}
++
++func responsesSourceDescriptors(sources []responsesToolSource) []responsesToolDescriptor {
+ 	var descriptors []responsesToolDescriptor
++	deferred := false
+ 	appendDescriptor := func(tool gjson.Result, name, childName, namespaceName, toolType string, sourcePriority int, direct bool) {
+ 		if name == "" {
+ 			return
+@@ -959,6 +1383,7 @@ func responsesToolDescriptors(root gjson.Result) []responsesToolDescriptor {
+ 			toolType:       toolType,
+ 			tool:           tool,
+ 			sourcePriority: sourcePriority,
++			deferred:       deferred,
+ 			direct:         direct,
+ 			order:          len(descriptors),
+ 		})
+@@ -986,7 +1411,8 @@ func responsesToolDescriptors(root gjson.Result) []responsesToolDescriptor {
+ 			return true
+ 		})
+ 	}
+-	for _, source := range responsesToolSources(root) {
++	for _, source := range sources {
++		deferred = source.deferred
+ 		source.tools.ForEach(func(_, tool gjson.Result) bool {
+ 			toolType := strings.TrimSpace(tool.Get("type").String())
+ 			switch toolType {
+@@ -998,6 +1424,10 @@ func responsesToolDescriptors(root gjson.Result) []responsesToolDescriptor {
+ 				}
+ 			case "namespace":
+ 				appendNamespaceChildren(tool, source.priority)
++			case "tool_search":
++				if isResponsesClientToolSearch(tool) {
++					appendDescriptor(tool, responsesToolSearchName, "", "", "tool_search", source.priority, true)
++				}
+ 			case "web_search":
+ 				if externalWebAccess := tool.Get("external_web_access"); externalWebAccess.Exists() && !externalWebAccess.Bool() {
+ 					return true
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go
 index 24b77674d329db57fc26b6100a2c9b94ae7acf04..40ffd2e24c4abfc2021ef4a415269a41d1056e0d 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_request_test.go
@@ -11924,10 +12122,18 @@ index 24b77674d329db57fc26b6100a2c9b94ae7acf04..40ffd2e24c4abfc2021ef4a415269a41
  }
  
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_response.go b/internal/translator/claude/openai/responses/claude_openai-responses_response.go
-index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c247f61bee 100644
+index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..3b20475536ad6dd25b1f80010effbaec116a4714 100644
 --- a/internal/translator/claude/openai/responses/claude_openai-responses_response.go
 +++ b/internal/translator/claude/openai/responses/claude_openai-responses_response.go
-@@ -77,6 +77,14 @@ type claudeResponsesMessageItem struct {
+@@ -34,6 +34,7 @@ type claudeToResponsesState struct {
+ 	FuncNames         map[int]string // Claude block index -> function name
+ 	FuncCallIDs       map[int]string // Claude block index -> call id
+ 	FuncCustom        map[int]bool   // Claude block index -> freeform custom tool
++	FuncSearch        map[int]bool   // Claude block index -> Codex's own tool search
+ 	FuncOutputIndices map[int]int    // Claude block index -> Responses output index
+ 	// message text aggregation
+ 	TextBuf            strings.Builder
+@@ -77,6 +78,14 @@ type claudeResponsesMessageItem struct {
  	Text        string
  	Annotations []any
  	Status      string
@@ -11942,7 +12148,7 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  }
  
  type claudeResponsesReasoningItem struct {
-@@ -92,7 +100,11 @@ type claudeResponsesUsageTokens struct {
+@@ -92,7 +101,11 @@ type claudeResponsesUsageTokens struct {
  	OutputTokens             int64
  	CacheCreationInputTokens int64
  	CacheReadInputTokens     int64
@@ -11955,7 +12161,7 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  }
  
  var dataTag = []byte("data:")
-@@ -141,6 +153,20 @@ func (u *claudeResponsesUsageTokens) Merge(usage gjson.Result) {
+@@ -141,6 +154,20 @@ func (u *claudeResponsesUsageTokens) Merge(usage gjson.Result) {
  	if cacheReadInputTokens := usage.Get("cache_read_input_tokens"); cacheReadInputTokens.Exists() {
  		u.CacheReadInputTokens = cacheReadInputTokens.Int()
  	}
@@ -11976,7 +12182,22 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  }
  
  func (u claudeResponsesUsageTokens) OpenAIResponsesUsage() (inputTokens, outputTokens, totalTokens, cachedTokens int64) {
-@@ -422,6 +448,7 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
+@@ -285,7 +312,13 @@ func (st *claudeToResponsesState) finalizeFuncItem(idx int, requestForToolMetada
+ 	name := st.FuncNames[idx]
+ 
+ 	var out [][]byte
+-	if st.FuncCustom[idx] {
++	if st.FuncSearch[idx] {
++		itemDone := []byte(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{}}`)
++		itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
++		itemDone, _ = sjson.SetBytes(itemDone, "output_index", outputIndex)
++		itemDone, _ = sjson.SetRawBytes(itemDone, "item", claudeToolSearchCallItem(callID, status, args))
++		out = append(out, emitEvent("response.output_item.done", itemDone))
++	} else if st.FuncCustom[idx] {
+ 		input := unwrapCustomToolInput(args)
+ 		if !st.FuncArgsDone[idx] {
+ 			if st.FuncArgsDone == nil {
+@@ -422,6 +455,7 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
  	final, _ = sjson.SetBytes(final, "output_index", outputIndex)
  	final, _ = sjson.SetBytes(final, "item.id", st.CurrentMsgID)
  	final, _ = sjson.SetBytes(final, "item.status", status)
@@ -11984,7 +12205,7 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  	final, _ = sjson.SetBytes(final, "item.content.0.text", fullText)
  	if len(st.MessageAnnotations) > 0 {
  		final, _ = sjson.SetBytes(final, "item.content.0.annotations", st.MessageAnnotations)
-@@ -434,6 +461,7 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
+@@ -434,6 +468,7 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
  		Text:        fullText,
  		Annotations: append([]any(nil), st.MessageAnnotations...),
  		Status:      status,
@@ -11992,7 +12213,7 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  	})
  	st.InTextBlock = false
  	st.MessageOpen = false
-@@ -570,6 +598,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+@@ -570,6 +605,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
  			}
  			if !st.MessageOpen {
  				item := []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"message","status":"in_progress","content":[],"role":"assistant"}}`)
@@ -12000,7 +12221,34 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  				item, _ = sjson.SetBytes(item, "sequence_number", nextSeq())
  				item, _ = sjson.SetBytes(item, "output_index", outputIndex)
  				item, _ = sjson.SetBytes(item, "item.id", st.CurrentMsgID)
-@@ -859,6 +888,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+@@ -593,9 +629,16 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+ 				st.FuncCustom = make(map[int]bool)
+ 			}
+ 			st.FuncCustom[idx] = isCustomTool
++			isToolSearch := name == responsesToolSearchName && responsesUsesClientToolSearch(requestForToolMetadata)
++			if st.FuncSearch == nil {
++				st.FuncSearch = make(map[int]bool)
++			}
++			st.FuncSearch[idx] = isToolSearch
+ 			outputIndex := st.functionOutputIndex(idx)
+ 			var item []byte
+-			if isCustomTool {
++			if isToolSearch {
++				item, _ = sjson.SetRawBytes([]byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{}}`), "item", claudeToolSearchCallItem(st.CurrentFCID, "in_progress", ""))
++			} else if isCustomTool {
+ 				item = []byte(`{"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"","type":"custom_tool_call","status":"in_progress","input":"","call_id":"","name":""}}`)
+ 				item, _ = sjson.SetBytes(item, "item.id", fmt.Sprintf("ctc_%s", st.CurrentFCID))
+ 				item, _ = sjson.SetBytes(item, "item.call_id", st.CurrentFCID)
+@@ -692,7 +735,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+ 					st.FuncArgsBuf[idx] = &strings.Builder{}
+ 				}
+ 				st.FuncArgsBuf[idx].WriteString(pj.String())
+-				if st.FuncCustom[idx] {
++				if st.FuncCustom[idx] || st.FuncSearch[idx] {
+ 					return [][]byte{}
+ 				}
+ 				outputIndex := st.functionOutputIndex(idx)
+@@ -859,6 +902,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
  			item := []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
  			item, _ = sjson.SetBytes(item, "id", message.ID)
  			item, _ = sjson.SetBytes(item, "status", message.Status)
@@ -12008,7 +12256,18 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  			item, _ = sjson.SetBytes(item, "content.0.text", message.Text)
  			if len(message.Annotations) > 0 {
  				item, _ = sjson.SetBytes(item, "content.0.annotations", message.Annotations)
-@@ -934,7 +964,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+@@ -907,7 +951,9 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
+ 				if callID == "" && st.CurrentFCID != "" {
+ 					callID = st.CurrentFCID
+ 				}
+-				if st.FuncCustom[idx] {
++				if st.FuncSearch[idx] {
++					outputsWrapper, _ = sjson.SetRawBytes(outputsWrapper, fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), claudeToolSearchCallItem(callID, status, args))
++				} else if st.FuncCustom[idx] {
+ 					item := []byte(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
+ 					item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("ctc_%s", callID))
+ 					item, _ = sjson.SetBytes(item, "status", status)
+@@ -934,7 +980,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
  		for _, reasoning := range st.ReasoningItems {
  			reasoningLength += len(reasoning.Text)
  		}
@@ -12017,7 +12276,25 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  		usagePresent := st.Usage.HasUsage || reasoningTokens > 0
  		if usagePresent {
  			inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
-@@ -1254,6 +1284,11 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
+@@ -1063,6 +1109,8 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
+ 				itemType := "function_call"
+ 				if _, isCustomTool := customToolNames[cb.Get("name").String()]; isCustomTool {
+ 					itemType = "custom_tool_call"
++				} else if cb.Get("name").String() == responsesToolSearchName && responsesUsesClientToolSearch(reqBytes) {
++					itemType = "tool_search_call"
+ 				}
+ 				item := newOutputItem(itemType, idx)
+ 				item.callID = cb.Get("id").String()
+@@ -1118,7 +1166,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
+ 					}
+ 				}
+ 			case "input_json_delta":
+-				if item != nil && (item.itemType == "function_call" || item.itemType == "custom_tool_call" || item.itemType == "web_search_call") {
++				if item != nil && (item.itemType == "function_call" || item.itemType == "custom_tool_call" || item.itemType == "tool_search_call" || item.itemType == "web_search_call") {
+ 					if pj := d.Get("partial_json"); pj.Exists() {
+ 						item.args.WriteString(pj.String())
+ 					}
+@@ -1254,12 +1302,19 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
  			item, _ = sjson.SetBytes(item, "status", itemStatus)
  		case "message":
  			item = []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
@@ -12029,7 +12306,15 @@ index faf6658f0e6857defc9fcca533bcb4b30c2a17e9..eb502508733cb55733e17eaa2eb7f8c2
  			item, _ = sjson.SetBytes(item, "id", outputItem.id)
  			item, _ = sjson.SetBytes(item, "status", itemStatus)
  			item, _ = sjson.SetBytes(item, "content.0.text", outputItem.text.String())
-@@ -1309,12 +1344,10 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
+ 			if len(outputItem.annotations) > 0 {
+ 				item, _ = sjson.SetBytes(item, "content.0.annotations", outputItem.annotations)
+ 			}
++		case "tool_search_call":
++			item = claudeToolSearchCallItem(outputItem.callID, itemStatus, outputItem.args.String())
+ 		case "function_call", "custom_tool_call":
+ 			if outputItem.itemType == "custom_tool_call" {
+ 				item = []byte(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
+@@ -1309,12 +1364,10 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(_ context.Context, _ string
  			reasoningLength += outputItem.text.Len()
  		}
  	}
@@ -12101,6 +12386,382 @@ index 5e0b36d7fa064f4a0e5128034b6e49b24148bc8c..f6a8d30491eedc88bf52413819e92034
  func TestConvertClaudeResponseToOpenAIResponses_RestoresAdditionalNamespaceCustomToolCall(t *testing.T) {
  	originalRequest := []byte(`{
  		"model":"gpt-test",
+diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_tool_search.go b/internal/translator/claude/openai/responses/claude_openai-responses_tool_search.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..589887035df84d55617189fe27cf3381935c26cd
+--- /dev/null
++++ b/internal/translator/claude/openai/responses/claude_openai-responses_tool_search.go
+@@ -0,0 +1,140 @@
++package responses
++
++import (
++	"strings"
++
++	"github.com/router-for-me/CLIProxyAPI/v7/internal/translator/common"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++// Codex loads tools on demand for models whose catalog entry has
++// supports_search_tool. It declares one tool_search tool that it runs itself
++// (execution "client"), and the definitions a search finds arrive in the
++// conversation as a tool_search_output item. Claude's counterpart is a custom
++// search tool: an ordinary client tool whose tool_result holds tool_reference
++// blocks, with each referenced tool declared in tools under defer_loading.
++// Anthropic keeps deferred definitions out of the cached prefix and expands a
++// reference where it appears, so a search only ever appends to the prompt.
++const responsesToolSearchName = "tool_search"
++
++// isResponsesClientToolSearch reports a tool_search declaration the client runs.
++// A server-run one belongs to OpenAI and has no Claude counterpart.
++func isResponsesClientToolSearch(tool gjson.Result) bool {
++	return strings.TrimSpace(tool.Get("type").String()) == "tool_search" && tool.Get("execution").String() == "client"
++}
++
++// responsesUsesClientToolSearch reports whether a tool_use named tool_search is
++// Codex's search rather than a function that happens to have that name.
++func responsesUsesClientToolSearch(requestRawJSON []byte) bool {
++	winner, ok := responsesToolWinners(gjson.ParseBytes(requestRawJSON))[responsesToolSearchName]
++	return ok && winner.toolType == "tool_search"
++}
++
++func convertResponsesToolSearchCallToClaude(item gjson.Result, callID string) []byte {
++	toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
++	toolUse, _ = sjson.SetBytes(toolUse, "id", callID)
++	toolUse, _ = sjson.SetBytes(toolUse, "name", responsesToolSearchName)
++	toolUse, _ = sjson.SetRawBytes(toolUse, "input", responsesToolSearchArguments(item.Get("arguments")))
++	return toolUse
++}
++
++// responsesToolSearchArguments is the search's arguments as a JSON object;
++// Codex writes an object, and a string holding one is accepted too.
++func responsesToolSearchArguments(arguments gjson.Result) []byte {
++	if arguments.Type == gjson.String && gjson.Valid(arguments.String()) {
++		arguments = gjson.Parse(arguments.String())
++	}
++	if arguments.IsObject() {
++		return []byte(arguments.Raw)
++	}
++	return []byte(`{}`)
++}
++
++// responsesToolSearchFound lists the final Claude names of the tools a search
++// output found, once each, leaving out any the request does not declare:
++// Anthropic rejects a reference to an undeclared tool.
++func responsesToolSearchFound(item gjson.Result, winners map[string]responsesToolDescriptor) []string {
++	var names []string
++	seen := map[string]struct{}{}
++	for _, descriptor := range responsesSourceDescriptors([]responsesToolSource{{tools: item.Get("tools")}}) {
++		winner, ok := winners[descriptor.name]
++		if !ok || (winner.toolType != "function" && winner.toolType != "custom") {
++			continue
++		}
++		if _, dup := seen[descriptor.name]; dup {
++			continue
++		}
++		seen[descriptor.name] = struct{}{}
++		names = append(names, descriptor.name)
++	}
++	return names
++}
++
++func convertResponsesToolSearchOutputToClaude(callID string, found []string) []byte {
++	toolResult := []byte(`{"type":"tool_result","tool_use_id":"","content":""}`)
++	toolResult, _ = sjson.SetBytes(toolResult, "tool_use_id", callID)
++	if len(found) == 0 {
++		toolResult, _ = sjson.SetBytes(toolResult, "content", "No matching tools were found.")
++		return toolResult
++	}
++	references := make([][]byte, 0, len(found))
++	for _, name := range found {
++		reference, _ := sjson.SetBytes([]byte(`{"type":"tool_reference","tool_name":""}`), "tool_name", name)
++		references = append(references, reference)
++	}
++	toolResult, _ = sjson.SetRawBytes(toolResult, "content", common.JoinRawArray(references))
++	return toolResult
++}
++
++// responsesToolSearchFoundText stands in for references that cannot be sent
++// because their search call is not in the message right before them.
++func responsesToolSearchFoundText(found []string) []byte {
++	if len(found) == 0 {
++		return nil
++	}
++	part, _ := sjson.SetBytes([]byte(`{"type":"text","text":""}`), "text",
++		"An earlier tool search found: "+strings.Join(found, ", ")+". Search again to load any of them.")
++	return part
++}
++
++// deferClaudeTool marks a tool a search found. Anthropic rejects cache_control
++// on a deferred tool.
++func deferClaudeTool(tool []byte) []byte {
++	tool, _ = sjson.DeleteBytes(tool, "cache_control")
++	tool, _ = sjson.SetBytes(tool, "defer_loading", true)
++	return tool
++}
++
++// claudeDeferredPlaceholder is declared with Codex's search tool from the first
++// request on. Anthropic adds a short passage to the tools section as soon as any
++// tool is deferred (93 tokens, measured 2026-12-25 on claude-opus-5-6), so
++// without it a thread's first search changed the start of the prompt and the
++// next request read nothing from the cache. Never referenced, it is never shown
++// to the model.
++const claudeDeferredPlaceholder = `{"name":"tool_search_placeholder","description":"Never loaded.","input_schema":{"type":"object","properties":{}},"defer_loading":true}`
++
++// keepOneClaudeToolLoaded undoes deferral when nothing else is declared:
++// Anthropic rejects a request whose tools are all deferred.
++func keepOneClaudeToolLoaded(tools [][]byte) {
++	for _, tool := range tools {
++		if !gjson.GetBytes(tool, "defer_loading").Bool() {
++			return
++		}
++	}
++	for i := range tools {
++		tools[i], _ = sjson.DeleteBytes(tools[i], "defer_loading")
++	}
++}
++
++// claudeToolSearchCallItem is the Responses item for Claude's search call.
++func claudeToolSearchCallItem(callID, status, args string) []byte {
++	item := []byte(`{"id":"","type":"tool_search_call","status":"","execution":"client","call_id":"","arguments":{}}`)
++	item, _ = sjson.SetBytes(item, "id", "tsc_"+callID)
++	item, _ = sjson.SetBytes(item, "status", status)
++	item, _ = sjson.SetBytes(item, "call_id", callID)
++	if gjson.Valid(args) {
++		item, _ = sjson.SetRawBytes(item, "arguments", responsesToolSearchArguments(gjson.Parse(args)))
++	}
++	return item
++}
+diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_tool_search_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_tool_search_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a33ad79648abd6f8300e390e6862c0b58604c7c6
+--- /dev/null
++++ b/internal/translator/claude/openai/responses/claude_openai-responses_tool_search_test.go
+@@ -0,0 +1,224 @@
++package responses
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
++)
++
++const toolSearchDeclarations = `[
++	{"type":"function","name":"shell","description":"Run","parameters":{"type":"object"}},
++	{"type":"tool_search","execution":"client","description":"# Tool discovery","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}
++]`
++
++const toolSearchHistory = `[
++	{"type":"message","role":"user","content":[{"type":"input_text","text":"List the items"}]},
++	{"type":"tool_search_call","call_id":"toolu_s1","status":"completed","execution":"client","arguments":{"query":"catalog items","limit":2}},
++	{"type":"tool_search_output","call_id":"toolu_s1","status":"completed","execution":"client","tools":[
++		{"type":"namespace","name":"mcp__shop","description":"Shop","tools":[
++			{"type":"function","name":"get_item","description":"Get one item","defer_loading":true,"parameters":{"type":"object","properties":{"id":{"type":"string"}}}},
++			{"type":"function","name":"list_items","description":"List items","defer_loading":true,"parameters":{"type":"object"}}]}]},
++	{"type":"function_call","call_id":"toolu_c1","namespace":"mcp__shop","name":"list_items","arguments":"{}"},
++	{"type":"function_call_output","call_id":"toolu_c1","output":"two items"}
++]`
++
++func toolSearchRequest(t *testing.T, tools, input string) []byte {
++	t.Helper()
++	body, err := sjson.SetRawBytes([]byte(`{"model":"claude-opus-5-6"}`), "tools", []byte(tools))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if body, err = sjson.SetRawBytes(body, "input", []byte(input)); err != nil {
++		t.Fatal(err)
++	}
++	return body
++}
++
++func claudeToolNames(out []byte, deferred bool) string {
++	var names []string
++	for _, tool := range gjson.GetBytes(out, "tools").Array() {
++		if tool.Get("name").String() != "tool_search_placeholder" && tool.Get("defer_loading").Bool() == deferred {
++			names = append(names, tool.Get("name").String())
++		}
++	}
++	return strings.Join(names, ",")
++}
++
++func TestToolSearch_DeclarationBecomesClientTool(t *testing.T) {
++	out := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, toolSearchDeclarations, `[{"type":"message","role":"user","content":"hi"}]`), true)
++	if got := claudeToolNames(out, false); got != "shell,tool_search" {
++		t.Fatalf("loaded tools = %s", got)
++	}
++	search := gjson.GetBytes(out, "tools.1")
++	if search.Get("input_schema.required.0").String() != "query" || search.Get("type").Exists() || search.Get("execution").Exists() {
++		t.Fatalf("search tool = %s", search.Raw)
++	}
++	server := strings.ReplaceAll(toolSearchDeclarations, `"execution":"client"`, `"execution":"server"`)
++	out = ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, server, `[{"type":"message","role":"user","content":"hi"}]`), true)
++	if got := claudeToolNames(out, false); got != "shell" {
++		t.Fatalf("a server-run search must not be declared: %s", got)
++	}
++}
++
++func TestToolSearch_ResultBecomesReferencesToDeferredTools(t *testing.T) {
++	out := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, toolSearchDeclarations, toolSearchHistory), true)
++	if loaded, deferred := claudeToolNames(out, false), claudeToolNames(out, true); loaded != "shell,tool_search" || deferred != "mcp__shop__get_item,mcp__shop__list_items" {
++		t.Fatalf("loaded %s, deferred %s", loaded, deferred)
++	}
++	messages := gjson.GetBytes(out, "messages")
++	call := messages.Get("1.content.0")
++	if call.Get("type").String() != "tool_use" || call.Get("name").String() != "tool_search" || call.Get("input.query").String() != "catalog items" {
++		t.Fatalf("search call = %s", call.Raw)
++	}
++	want := `[{"type":"tool_reference","tool_name":"mcp__shop__get_item"},{"type":"tool_reference","tool_name":"mcp__shop__list_items"}]`
++	if got := messages.Get("2.content.0"); got.Get("tool_use_id").String() != "toolu_s1" || got.Get("content").Raw != want {
++		t.Fatalf("search result = %s", got.Raw)
++	}
++	if got := messages.Get("3.content.0.name").String(); got != "mcp__shop__list_items" {
++		t.Fatalf("found tool call = %s", got)
++	}
++}
++
++// A second search must leave everything already sent as it was: definitions keep
++// their first bytes and order, so the cached prefix and earlier thinking stay valid.
++func TestToolSearch_LaterSearchOnlyAppends(t *testing.T) {
++	before := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, toolSearchDeclarations, toolSearchHistory), true)
++	input, _ := sjson.SetRaw(toolSearchHistory, "-1", `{"type":"tool_search_call","call_id":"toolu_s2","execution":"client","arguments":{"query":"refund"}}`)
++	input, _ = sjson.SetRaw(input, "-1", `{"type":"tool_search_output","call_id":"toolu_s2","status":"completed","execution":"client","tools":[
++		{"type":"namespace","name":"mcp__shop","tools":[
++			{"type":"function","name":"list_items","description":"Changed since","parameters":{"type":"object"}},
++			{"type":"function","name":"refund","description":"Refund","parameters":{"type":"object"}}]}]}`)
++	after := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, toolSearchDeclarations, input), true)
++	old, now := gjson.GetBytes(before, "tools").Array(), gjson.GetBytes(after, "tools").Array()
++	if len(now) != len(old)+1 {
++		t.Fatalf("tools %d -> %d", len(old), len(now))
++	}
++	// The placeholder stays last; it is there before the first search too.
++	first := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, toolSearchDeclarations, `[{"type":"message","role":"user","content":"hi"}]`), true)
++	for _, tools := range [][]gjson.Result{gjson.GetBytes(first, "tools").Array(), old, now} {
++		if last := tools[len(tools)-1]; last.Raw != claudeDeferredPlaceholder {
++			t.Errorf("last tool = %s", last.Raw)
++		}
++	}
++	old = old[:len(old)-1]
++	for i := range old {
++		if old[i].Raw != now[i].Raw {
++			t.Errorf("tool %d changed: %s -> %s", i, old[i].Raw, now[i].Raw)
++		}
++	}
++	if got := gjson.GetBytes(after, "messages.6.content.0.content.#.tool_name").Raw; got != `["mcp__shop__list_items","mcp__shop__refund"]` {
++		t.Fatalf("second search references = %s", got)
++	}
++}
++
++func TestToolSearch_EdgeCases(t *testing.T) {
++	convert := func(tools, input string) gjson.Result {
++		return gjson.ParseBytes(ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", toolSearchRequest(t, tools, input), true))
++	}
++	empty := convert(toolSearchDeclarations, `[{"type":"message","role":"user","content":"hi"},
++		{"type":"tool_search_call","call_id":"toolu_s1","execution":"client","arguments":{"query":"x"}},
++		{"type":"tool_search_output","call_id":"toolu_s1","status":"completed","execution":"client","tools":[]}]`)
++	if got := empty.Get("messages.2.content.0.content").String(); got != "No matching tools were found." {
++		t.Errorf("empty search = %s", got)
++	}
++	// Nothing but found tools declared: all deferred would be a 400.
++	alone := convert(`[]`, toolSearchHistory)
++	if got := claudeToolNames([]byte(alone.Raw), true); got != "" || len(alone.Get("tools").Array()) != 2 {
++		t.Errorf("deferred without a loaded tool: %s", alone.Get("tools").Raw)
++	}
++	// A result without its call cannot carry references.
++	orphan := convert(toolSearchDeclarations, `[{"type":"message","role":"user","content":"hi"},
++		{"type":"tool_search_output","call_id":"toolu_gone","status":"completed","execution":"client","tools":[{"type":"function","name":"lone","parameters":{"type":"object"}}]}]`)
++	if raw := orphan.Get("messages").Raw; strings.Contains(raw, "tool_reference") || !strings.Contains(raw, "An earlier tool search found: lone.") {
++		t.Errorf("orphan output = %s", raw)
++	}
++	// Nor can one the conversation moved past; the call still needs an answer.
++	late := convert(toolSearchDeclarations, `[{"type":"message","role":"user","content":"hi"},
++		{"type":"tool_search_call","call_id":"toolu_s1","execution":"client","arguments":{"query":"x"}},
++		{"type":"message","role":"user","content":"wait"},
++		{"type":"message","role":"assistant","content":"ok"},
++		{"type":"tool_search_output","call_id":"toolu_s1","status":"completed","execution":"client","tools":[{"type":"function","name":"lone","parameters":{"type":"object"}}]}]`)
++	if raw := late.Get("messages").Raw; strings.Contains(raw, "tool_reference") || !strings.Contains(raw, "Search again to load any of them.") {
++		t.Errorf("late output = %s", raw)
++	}
++	if problems := claudeMessageInvariantProblems(rawMessages(late)); len(problems) > 0 {
++		t.Errorf("late output leaves %v", problems)
++	}
++}
++
++func rawMessages(out gjson.Result) [][]byte {
++	var messages [][]byte
++	for _, message := range out.Get("messages").Array() {
++		messages = append(messages, []byte(message.Raw))
++	}
++	return messages
++}
++
++func TestToolSearch_ClaudeCallBecomesToolSearchCall(t *testing.T) {
++	request := toolSearchRequest(t, toolSearchDeclarations, toolSearchHistory)
++	events := []string{
++		`{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}}`,
++		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_s9","name":"tool_search","input":{}}}`,
++		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"refund\","}}`,
++		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"limit\":3}"}}`,
++		`{"type":"content_block_stop","index":0}`,
++		`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_c9","name":"mcp__shop__get_item","input":{}}}`,
++		`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"id\":\"7\"}"}}`,
++		`{"type":"content_block_stop","index":1}`,
++		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`,
++		`{"type":"message_stop"}`,
++	}
++	check := func(where string, search, call gjson.Result) {
++		t.Helper()
++		if search.Get("type").String() != "tool_search_call" || search.Get("id").String() != "tsc_toolu_s9" || search.Get("call_id").String() != "toolu_s9" ||
++			search.Get("execution").String() != "client" || search.Get("status").String() != "completed" ||
++			search.Get("arguments.query").String() != "refund" || search.Get("arguments.limit").Int() != 3 {
++			t.Errorf("%s search item = %s", where, search.Raw)
++		}
++		if call.Get("type").String() != "function_call" || call.Get("namespace").String() != "mcp__shop" || call.Get("name").String() != "get_item" {
++			t.Errorf("%s call to a found tool = %s", where, call.Raw)
++		}
++	}
++	var param any
++	var stream strings.Builder
++	done := map[int64]gjson.Result{}
++	var completed gjson.Result
++	for _, event := range events {
++		line := []byte("data: " + event)
++		stream.Write(line)
++		stream.WriteString("\n\n")
++		for _, chunk := range ConvertClaudeResponseToOpenAIResponses(context.Background(), "claude-opus-5-6", request, nil, line, &param) {
++			_, data, _ := strings.Cut(string(chunk), "data: ")
++			payload := gjson.Parse(data)
++			switch payload.Get("type").String() {
++			case "response.output_item.added":
++				if item := payload.Get("item"); item.Get("call_id").String() == "toolu_s9" && !item.Get("arguments").IsObject() {
++					t.Errorf("Codex needs arguments on the added item: %s", item.Raw)
++				}
++			case "response.output_item.done":
++				done[payload.Get("output_index").Int()] = payload.Get("item")
++			case "response.function_call_arguments.delta":
++				if payload.Get("item_id").String() == "fc_toolu_s9" {
++					t.Errorf("search arguments streamed as a function call: %s", payload.Raw)
++				}
++			case "response.completed":
++				completed = payload.Get("response.output")
++			}
++		}
++	}
++	check("streamed", done[0], done[1])
++	check("completed", completed.Get("0"), completed.Get("1"))
++	whole := gjson.ParseBytes(ConvertClaudeResponseToOpenAIResponsesNonStream(context.Background(), "", request, nil, []byte(stream.String()), nil))
++	check("non-streamed", whole.Get("output.0"), whole.Get("output.1"))
++}
++
++// Without Codex's declaration the name is an ordinary function.
++func TestToolSearch_FunctionOfThatNameIsUntouched(t *testing.T) {
++	request := toolSearchRequest(t, `[{"type":"function","name":"tool_search","parameters":{"type":"object"}}]`, `[{"type":"message","role":"user","content":"hi"}]`)
++	if responsesUsesClientToolSearch(request) {
++		t.Fatal("a plain function was taken for Codex's search")
++	}
++}
 diff --git a/internal/translator/codex/claude/codex_claude_request.go b/internal/translator/codex/claude/codex_claude_request.go
 index 68977fa0b14886a2e47a7251883e8a1e5e2fb187..b82e962d35986954916439dfcd1aa5ef9e039174 100644
 --- a/internal/translator/codex/claude/codex_claude_request.go
@@ -15208,10 +15869,10 @@ index 0000000000000000000000000000000000000000..dd0c133364c78131950078c787143656
 +}
 diff --git a/sdk/api/handlers/quota_fallback.go b/sdk/api/handlers/quota_fallback.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c22c1383d5
+index 0000000000000000000000000000000000000000..8ab6cd9a404047e1cbdc69c286868f8250084fb2
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback.go
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,506 @@
 +package handlers
 +
 +import (
@@ -15457,6 +16118,7 @@ index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c2
 +		return "remote thread"
 +	}
 +	problem := "unsupported block"
++	var toolsOK func(gjson.Result) bool
 +	var safe func(gjson.Result) bool
 +	safe = func(x gjson.Result) bool {
 +		if x.IsArray() {
@@ -15478,6 +16140,13 @@ index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c2
 +			"custom_tool_call", "custom_tool_call_output", "compaction_trigger", "ephemeral":
 +		case "compaction", "compaction_summary":
 +			return x.Get("encrypted_content").Type == gjson.String && v.Get("input").IsArray() // resolved by the Responses checkpoint executor
++		case "tool_search_call", "tool_search_output":
++			// A search Codex ran itself reads the same to GPT and, translated, to Claude.
++			if nativeResponses && x.Get("execution").String() == "client" && !x.Get("encrypted_content").Exists() && toolsOK(x.Get("tools")) {
++				return true
++			}
++			problem = "tool search"
++			return false
 +		default:
 +			switch x.Get("type").Str {
 +			case "image", "document", "base64", "url", "tool_reference", "tool_search_tool_result", "server_tool_use", "advisor_tool_result", "thinking", "redacted_thinking", "advisor_redacted_result", "container_upload", "search_result", "citation", "tool_addition", "tool_removal", "tool_result_content", "tool_use_summary", "text_delta", "cache_reference", "tool_result_reference", "object", "array", "string", "tool_definition", "code_execution_tool_result", "web_search_tool_result", "tool_result_cleared", "tool_use_id", "tool_result_delta", "context_redaction", "text_editor_code_execution_tool_result", "data_flow", "tool_uses", "input_tokens":
@@ -15501,11 +16170,14 @@ index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c2
 +		})
 +		return ok
 +	}
-+	var toolsOK func(gjson.Result) bool
 +	toolsOK = func(ts gjson.Result) bool {
 +		for _, t := range ts.Array() {
 +			switch t.Get("type").String() {
 +			case "", "function", "custom":
++			case "tool_search":
++				if !nativeResponses || !v.Get("input").IsArray() || t.Get("execution").String() != "client" {
++					return false
++				}
 +			case "web_search":
 +				// This is a native Responses declaration, not a prior search or resource.
 +				// Forward the desktop's exact external-access setting; never translate it.
@@ -15709,10 +16381,10 @@ index 0000000000000000000000000000000000000000..915bf8aa3f99277a5fbd4fdbb87142c2
 +}
 diff --git a/sdk/api/handlers/quota_fallback_test.go b/sdk/api/handlers/quota_fallback_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac5d66a2b515d1599bd6f30bac0e95d987dda7e6
+index 0000000000000000000000000000000000000000..0317939958104d6ddaa16aaa5444ca64d19eacbe
 --- /dev/null
 +++ b/sdk/api/handlers/quota_fallback_test.go
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,296 @@
 +package handlers
 +
 +import (
@@ -15972,6 +16644,10 @@ index 0000000000000000000000000000000000000000..ac5d66a2b515d1599bd6f30bac0e95d9
 +		{`{"input":[],"tools":[{"type":"web_search","resource_id":"old"}]}`, false},
 +		{`{"input":[],"tools":[{"type":"web_search","external_web_access":"false"}]}`, false},
 +		{`{"messages":[],"tools":[{"type":"web_search"}]}`, false},
++		{`{"input":[{"type":"tool_search_call","call_id":"s1","execution":"client","arguments":{"query":"x"}},{"type":"tool_search_output","call_id":"s1","status":"completed","execution":"client","tools":[{"type":"namespace","name":"mcp__a","tools":[{"type":"function","name":"b"}]}]}],"tools":[{"type":"tool_search","execution":"client"}]}`, true},
++		{`{"input":[{"type":"tool_search_call","execution":"server","arguments":{}}],"tools":[]}`, false},
++		{`{"input":[{"type":"tool_search_output","call_id":"s1","execution":"client","tools":[{"type":"file_search"}]}],"tools":[]}`, false},
++		{`{"input":[],"tools":[{"type":"tool_search","execution":"server"}]}`, false},
 +		{`{"input":[{"type":"web_search_call","id":"old"}],"tools":[{"type":"web_search"}]}`, false},
 +		{`{"input":[],"tools":[{"type":"computer_use"}]}`, false},
 +	} {
