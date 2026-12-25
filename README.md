@@ -35,7 +35,9 @@ Plan:
    capacity publisher, the routing ladders and a manual refresh on a copied state directory
    (below). The public gateway is ported (`gateway/`, below) on Corten's `Relay`.
    Agent Pools' inference relay and desktop (backend) relay were ported too, and removed on
-   2026-12-25: Codex reaches the pool through the local splitter or the public gateway. The model registry's
+   2026-12-25: Codex reaches the pool through the local splitter or the public gateway.
+   Remove an installed `agent-pools-inference` unit (or "- inference relay" task) before
+   updating past that: a version without `serve-inference` starts the read-only shadow instead. The model registry's
    build (`pool-core::registry`, model-registry.mjs: versions, lineage, efforts, the probe plan,
    the admission judges and the routing view) matches every call Agent Pools' own registry tests
    make (50), and `pools-shadow check-registry` rebuilds the live `state/model-registry.json`
