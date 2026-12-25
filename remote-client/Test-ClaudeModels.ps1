@@ -59,9 +59,11 @@ try {
   }
   $actual = Get-Content (Join-Path $config 'settings.json') -Raw | ConvertFrom-Json
   if ($actual.modelPicker.options[0].model -ne 'pool--gpt-fixture--high' -or $actual.permissions.deny[0] -ne 'Read(.env)' -or $actual.env.HTTPS_PROXY -ne 'fixture-only' -or $actual.model -ne 'unchanged' -or $actual.effortLevel -ne 'medium') { throw 'Provisioning changed unrelated settings or installed the wrong selection.' }
+  $skill = Join-Path $config 'skills\agent-pools\SKILL.md'
+  if (-not (Test-Path $skill) -or (Get-Content $skill -Raw).Contains('{{')) { throw 'The agent-pools skill was not installed.' }
   $null = & $helper @common -Action disable
   $actual = Get-Content (Join-Path $config 'settings.json') -Raw | ConvertFrom-Json -AsHashtable
-  if ($actual.ContainsKey('modelPicker') -or (Test-Path (Join-Path $config 'agents\pool-gpt-fixture-high.md'))) { throw 'Disable did not remove owned settings/agents.' }
+  if ($actual.ContainsKey('modelPicker') -or (Test-Path (Join-Path $config 'agents\pool-gpt-fixture-high.md')) -or (Test-Path $skill)) { throw 'Disable did not remove owned settings/agents/skill.' }
   'PASS: preview, native console/windowless provisioning, paths with spaces, idempotent configure, explicit model/effort choice, unchanged permissions/defaults/proxy and disable.'
 } finally {
   if ($server) { Stop-Job $server; Remove-Job $server -Force }

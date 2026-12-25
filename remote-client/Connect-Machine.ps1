@@ -5,7 +5,8 @@ Connect this Windows user to the Agent Pools machine gateway over Tailscale.
 .DESCRIPTION
 Init generates a DPAPI CurrentUser key locally. Give the owner only the printed
 registration command. Check verifies registration; Codex installs a provider that keeps Codex's
-ChatGPT sign-in and reads the protected key on demand for X-Api-Key. Do not run the helper by hand.
+ChatGPT sign-in and reads the protected key on demand for X-Api-Key, and the agent-pools skill, the
+agents' guide to the pool. Do not run the helper by hand.
 Smoke tests the provider even with -KeepDefaultProvider. Status is read-only.
 Uninstall restores the previous default and leaves the key unless given -RemoveKey.
 .EXAMPLE
@@ -76,6 +77,37 @@ function Get-KeyHash([byte[]]$Bytes) {
 function Show-Registration {
   $replace = if ($machine.rotated) { ' --replace' } else { '' }
   "ssh <pool-host> 'bash -s' -- add $($machine.name) $($machine.keySha256)$replace < ops/remote-client.sh"
+}
+# The agents' guide to the pool, as the client's skill.rs installs it: a skill of this name
+# without the marker is the user's own. The pool works without it, so a failure is only reported.
+function Update-Skill([switch]$Remove) {
+  $marker = '<!-- Installed by Agent Pools; an update replaces changes made here. -->'
+  $target = Join-Path $CodexHome 'skills\agent-pools'
+  $main = Join-Path $target 'SKILL.md'
+  $names = 'SKILL.md','capacity.md'
+  try {
+    $foreign = if ([IO.File]::Exists($main)) { -not [IO.File]::ReadAllText($main).Contains($marker) }
+      else { [IO.Directory]::Exists($target) -and [IO.Directory]::GetFileSystemEntries($target).Count -gt 0 }
+    if ($foreign) {
+      if (-not $Remove) { "Skill agent-pools left alone: $target is not the pool's." }
+      return
+    }
+    if ($Remove) {
+      if (-not [IO.File]::Exists($main)) { return }
+      foreach ($file in $names) { [IO.File]::Delete((Join-Path $target $file)) }
+      if (-not [IO.Directory]::GetFileSystemEntries($target).Count) { [IO.Directory]::Delete($target) }
+      return
+    }
+    $uri = [uri]$machine.url
+    $dashboard = if ($uri.Host -like '*.ts.net') { "https://$($uri.Host):8443" } else { "<the pool's dashboard: ask the user for its address>" }
+    $texts = @(foreach ($file in $names) {
+      $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "skill\agent-pools\$file")).Replace("`r`n", "`n")
+      $source.Replace('{{dashboard}}', $dashboard).TrimEnd() + "`n`n$marker`n"
+    })
+    [IO.Directory]::CreateDirectory($target) | Out-Null
+    for ($i = 0; $i -lt $names.Count; $i++) { Write-Bytes (Join-Path $target $names[$i]) $utf8.GetBytes($texts[$i]) }
+    'Skill agent-pools installed.'
+  } catch { "Skill agent-pools not changed: $($_.Exception.Message)" }
 }
 $machine = if ([IO.File]::Exists($record)) {
   Get-Content -LiteralPath $record -Raw | ConvertFrom-Json -AsHashtable
@@ -334,7 +366,9 @@ if ($updated -cne $contents) {
 if ($Action -eq 'Codex') {
   $machine.codex = $state; Save-Machine
   'Agent Pools Codex provider configured.'
+  Update-Skill
 } else {
+  Update-Skill -Remove
   $machine.Remove('codex')
   if ($RemoveKey) {
     foreach ($file in @($helper,$keyFile,$record)) { [IO.File]::Delete($file) }

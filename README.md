@@ -1634,6 +1634,23 @@ after its first answer, keeps its place in `alerts.json` in the client directory
 absence shows the newest 10. Alerts name accounts, so any other machine gets a 404 and asks again an
 hour later, which is also how long a newly named machine can take to start.
 
+### The agents' guide
+
+Agents learn how to use the pool from three places, so that no user has to write it down:
+
+| What | Who sees it | Where it comes from |
+|---|---|---|
+| The message tool's own lines: which tool to use for which conversation, and when to load the skill | Claude always; Codex with the tool's name, cut at about 245 characters | `INSTRUCTIONS` in `shadow/src/claude_client/bridge/mcp.rs` |
+| The `agent-pools` skill: models and quota, large work, messages, failures, what to leave to the user | an agent that loads it | [remote-client/skill/agent-pools](remote-client/skill/agent-pools/SKILL.md) |
+| Its `capacity.md`: declaring work, forecasts, resets | a dispatcher, or an agent writing a report | the same directory |
+
+The Windows client carries the skill and writes it to the Claude profile it manages and to the user's
+Codex (`skills/agent-pools`), when it is configured and at each start, so an update brings the new text.
+`Connect-Machine` writes the same files for Codex on a machine without that client. Both put in the
+dashboard's address, and leave a skill of that name alone when it lacks their marker line.
+
+Current models, quotas and prices do not belong in it: it says where to read them.
+
 ### Messages between conversations
 
 An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app and send one a
@@ -1656,14 +1673,17 @@ codex mcp add agent-pools -- cmd /d /c $bridge
 
 A message to a ChatGPT thread that is busy waits for its turn to end, which can take hours. To have
 the running turn read it after its current tool call instead, add this hook to `~/.codex/hooks.json`
-on the machine that has the thread, with the client directory's full path, and trust it when Codex
-asks (**Settings > Hooks** in the app, `/hooks` in the CLI):
+on the machine that has the thread, with the client directory's full path. Codex does not run it until
+you trust it (**Settings > Hooks** in the app, `/hooks` in the CLI), and again after each change to it:
 
 ```json
 { "hooks": { "PostToolUse": [ { "hooks": [
   { "type": "command", "command": "C:\\Users\\me\\.agent-pools\\claude-split\\bridge-hook.cmd", "timeout": 30, "additionalContextLimit": 0 }
 ] } ] } }
 ```
+
+Between two Codex threads on one computer, the ChatGPT app's own `send_message_to_thread` is better:
+it joins the running turn at once, without a hook. The tool's text says so.
 
 That is enough on one machine. For messages between machines, each needs its own registered key
 ([CONNECT.md](remote-client/CONNECT.md)), and a machine receives only from those its `splitter.json`

@@ -199,7 +199,7 @@ impl Local {
         let (status, note) = if taken {
             ("delivered", "The thread has the message: in the turn it was running, or as a new one.")
         } else {
-            ("queued", "In the thread's queue, not read yet. A running turn reads it after its current tool call if that machine has the bridge's Codex hook, else when the turn ends. A closed thread reads it when it is next opened in ChatGPT.")
+            ("queued", "In the thread's queue, not read yet. A running turn reads it after its current tool call if that machine's user trusted the bridge's Codex hook, else when the turn ends. A closed thread reads it when it is next opened in ChatGPT.")
         };
         Ok(json!({ "status": status, "title": thread, "note": note }))
     }
