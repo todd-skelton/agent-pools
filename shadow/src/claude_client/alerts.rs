@@ -21,7 +21,7 @@ const REFUSED: Duration = Duration::from_secs(3600);
 pub(super) async fn show(profile: std::path::PathBuf) {
     let mut last = None;
     loop {
-        let (state, pause) = match check(&profile, crate::live::notify::toast).await {
+        let (state, pause) = match check(&profile, |title, body| async move { crate::live::notify::toast(&title, &body).await }).await {
             Ok(200) => ("showing".to_string(), EVERY),
             Ok(status @ (401 | 403 | 404 | 429)) => (format!("the pool answered HTTP {status}"), REFUSED),
             Ok(status) => (format!("the pool answered HTTP {status}"), EVERY),
@@ -38,7 +38,7 @@ pub(super) async fn show(profile: std::path::PathBuf) {
 
 /// One pass: shows each alert since the last one shown. An alert that did not show is asked for
 /// again on the next pass.
-async fn check<F: Future<Output = Result<(), String>>>(profile: &Path, toast: impl Fn(&str, &str) -> F) -> std::io::Result<u16> {
+async fn check<F: Future<Output = Result<(), String>>>(profile: &Path, toast: impl Fn(String, String) -> F) -> std::io::Result<u16> {
     let settings = Settings::read(profile)?;
     let seen = std::fs::read(profile.join(SEEN)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["latest"].as_str().map(str::to_string));
     let path = match &seen {
@@ -52,9 +52,9 @@ async fn check<F: Future<Output = Result<(), String>>>(profile: &Path, toast: im
     let answer: Value = serde_json::from_slice(&bytes)?;
     let save = |at: &str| super::private::write(&profile.join(SEEN), json!({ "latest": at }).to_string().as_bytes());
     for alert in answer["alerts"].as_array().into_iter().flatten() {
-        let text = |k: &str| alert[k].as_str().unwrap_or_default();
+        let text = |k: &str| alert[k].as_str().unwrap_or_default().to_string();
         toast(text("title"), text("body")).await.map_err(std::io::Error::other)?;
-        save(text("at"))?;
+        save(&text("at"))?;
     }
     if seen.is_none() {
         save(answer["latest"].as_str().unwrap_or_default())?;
@@ -93,8 +93,8 @@ mod tests {
         std::fs::write(root.join("pool-key.dpapi"), crate::live::ops::dpapi::protect(b"desktop-key").unwrap()).unwrap();
 
         let shown: Arc<Mutex<Vec<String>>> = Arc::default();
-        let toast = |title: &str, _: &str| {
-            shown.lock().unwrap().push(title.to_string());
+        let toast = |title: String, _: String| {
+            shown.lock().unwrap().push(title);
             std::future::ready(Ok(()))
         };
         raise("2026-01-01T00:00:00.000Z", "old");
@@ -105,7 +105,7 @@ mod tests {
 
         raise("2026-01-02T00:00:00.000Z", "one");
         raise("2026-01-02T00:00:01.000Z", "two");
-        let failed = check(&root, |title: &str, _: &str| std::future::ready(if title == "two" { Err("no".into()) } else { Ok(()) })).await;
+        let failed = check(&root, |title: String, _: String| std::future::ready(if title == "two" { Err("no".into()) } else { Ok(()) })).await;
         assert!(failed.is_err());
         for _ in 0..2 {
             assert_eq!(check(&root, toast).await.unwrap(), 200);
