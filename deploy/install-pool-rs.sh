@@ -10,7 +10,7 @@
 #    SHA-256 and the commit). A version is never replaced: the same version again must be the same
 #    file.
 # 2. Writes pool-rs.json ("current", "previous"; "tailnet" is kept) and the `current` link.
-# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,inference,gateway,tunnel,backup}
+# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,gateway,tunnel,backup}
 #    .service and agent-pools-backup.timer, running as the invoking user. A unit written for the
 #    first time is left disabled, as a new task is on Windows (`systemctl enable --now <unit>`).
 #    Each unit starts <root>/pool-rs/current/pools-rs, so a new version needs only a restart
@@ -135,11 +135,6 @@ TimeoutStopSec=40
 
 [Install]
 WantedBy=multi-user.target" 'Agent Pools on Corten: the guardian, the service and the proxy.'
-write_unit inference serve-inference yes "Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target" 'Agent Pools on Corten: the inference relay.'
 write_unit gateway serve-gateway yes "Restart=always
 RestartSec=10
 Nice=5

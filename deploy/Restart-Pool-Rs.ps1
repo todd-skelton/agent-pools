@@ -7,10 +7,10 @@ Starts the port's commands again on pool-rs.json's current version (after Instal
              leaves the proxy running; the task starts a new guardian, whose service adopts the same
              proxy (state\process-proxy.json). About 10-30 s without the dashboard and the API.
              A service with no guardian is asked to stop itself (POST /api/shutdown).
-  inference  The task and its process are stopped and the task started: Codex turns in flight
-  gateway    through that relay or the gateway are cut, so pick an idle moment.
+  gateway    The task and its process are stopped and the task started: turns in flight through
+             the gateway are cut, so pick an idle moment.
   tunnel     The same for cloudflared; the public hostname is unreachable for a few seconds.
-  all        inference, gateway, tunnel, then service.
+  all        gateway, tunnel, then service.
 
 Only tasks that are enabled are restarted. The live install is refused without -Live.
 -ProxyCutover verifies the proxy selected by install.json instead of requiring the old PID.
@@ -18,7 +18,7 @@ Only tasks that are enabled are restarted. The live install is refused without -
 [CmdletBinding(SupportsShouldProcess)]
 param(
   [Parameter(Mandatory)][string]$Root,
-  [Parameter(Mandatory)][ValidateSet('service', 'inference', 'gateway', 'tunnel', 'all')][string]$Step,
+  [Parameter(Mandatory)][ValidateSet('service', 'gateway', 'tunnel', 'all')][string]$Step,
   [string]$TaskPrefix = 'Agent Pools (rs)',
   [switch]$ProxyCutover,
   [switch]$Live
@@ -37,7 +37,6 @@ function Version-Of($p) { if ($p.ExecutablePath -match '\\pool-rs\\([^\\]+)\\[^\
 function Port-For([string]$key) {
   switch ($key) {
     'service' { if ($install.supervisorPort) { [int]$install.supervisorPort } else { 8318 } }
-    'inference' { if ($install.inferenceRelayPort) { [int]$install.inferenceRelayPort } else { 8319 } }
     'gateway' { if ($install.publicGateway.port) { [int]$install.publicGateway.port } else { 8330 } }
   }
 }
@@ -99,5 +98,5 @@ function Restart-One($t) {
   Say "$($t.Key): now $(@($now | ForEach-Object { "$($_.ProcessId) $($_.Name) ($(Version-Of $_))" }) -join ', ')"
 }
 
-$order = if ($Step -eq 'all') { 'inference', 'gateway', 'tunnel', 'service' } else { @($Step) }
+$order = if ($Step -eq 'all') { 'gateway', 'tunnel', 'service' } else { @($Step) }
 foreach ($k in $order) { Restart-One ($tasks | Where-Object Key -eq $k) }

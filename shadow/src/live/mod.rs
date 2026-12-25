@@ -4,8 +4,7 @@
 //! | Command | Agent Pools | Listens on (install.json, default) |
 //! |---|---|---|
 //! | `guardian <root>` | pool-guardian.mjs: keeps `serve-service` running | none |
-//! | `serve-service <root>` | pool-service.mjs: dashboard, API, refresh, ledger, desktop relay, the proxy child | `supervisorPort` 8318, `desktopRelayPort` 8000 |
-//! | `serve-inference <root>` | inference-service.mjs | `inferenceRelayPort` 8319 (TLS) |
+//! | `serve-service <root>` | pool-service.mjs: dashboard, API, refresh, ledger, the proxy child | `supervisorPort` 8318 |
 //! | `serve-gateway <root>` | public-gateway-service.mjs | `publicGateway.port` 8330 |
 //!
 //! The root is always given; nothing defaults to the live install. It is either the live
@@ -13,10 +12,7 @@
 //! directory `make-rehearsal` built, apart from the live install and marked by
 //! `state/rehearsal.json`, whose secrets are made up and whose proxy is the stand-in
 //! (`fake_proxy`, as its own process at `proxy/0.0.0-standin/cli-proxy-api.exe`). A rehearsal
-//! differs from the live install in three places only: toasts go to `logs/toasts.jsonl`, the
-//! inference relay checks the sign-in in `stand-in/codex-auth.json` instead of the desktop's
-//! `~/.codex/auth.json`, and the desktop relay's upstream is the stand-in's `/backend-api`
-//! instead of chatgpt.com.
+//! differs from the live install in one place only: toasts go to `logs/toasts.jsonl`.
 
 pub mod admission;
 pub mod guardian;
@@ -132,26 +128,6 @@ impl Install {
 
     pub fn proxy_config(&self) -> PathBuf {
         self.root.join("proxy.yaml")
-    }
-
-    pub fn certs(&self) -> PathBuf {
-        self.root.join("state").join("certs")
-    }
-
-    /// The sign-in the inference relay accepts: the desktop's own (`~/.codex/auth.json`), or on
-    /// a rehearsal the made-up one in `stand-in/codex-auth.json`.
-    pub fn codex_auth(&self) -> std::io::Result<PathBuf> {
-        if self.rehearsal {
-            return Ok(self.root.join("stand-in").join("codex-auth.json"));
-        }
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = std::env::var_os(var).ok_or_else(|| std::io::Error::other(format!("{var} is not set")))?;
-        Ok(PathBuf::from(home).join(".codex").join("auth.json"))
-    }
-
-    /// The desktop relay's upstream: chatgpt.com, or on a rehearsal the stand-in's.
-    pub fn backend_upstream(&self) -> String {
-        if self.rehearsal { format!("{}/backend-api", self.proxy_url()) } else { "https://chatgpt.com/backend-api".into() }
     }
 
     /// The arguments that name this install to another of its commands (the guardian's child).

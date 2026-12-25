@@ -975,11 +975,11 @@ async fn a_copy_drains_the_stand_ins_queue_into_its_ledger_and_reports_value_fro
     }
 }
 
-/// The copy's inference relay and public gateway in front of the stand-in: Codex's sign-in over
-/// HTTP and over a WebSocket, a registered machine's key at the gateway, wrong keys refused, and
-/// every answered request in the ledger with the client that sent it.
+/// The copy's public gateway in front of the stand-in: a registered machine's key for Codex and
+/// Claude requests, wrong keys refused, the stand-in's own WebSocket, and every answered request in
+/// the ledger with the client that sent it.
 #[tokio::test]
-async fn the_copys_relay_and_gateway_answer_through_the_stand_in_into_the_ledger() {
+async fn the_copys_gateway_answers_through_the_stand_in_into_the_ledger() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let t = snapshot("copy-edge", false);
@@ -989,30 +989,31 @@ async fn the_copys_relay_and_gateway_answer_through_the_stand_in_into_the_ledger
     let proxy = crate::writer::fake_proxy::start(t.dir.clone(), key.clone(), Some(keys.client_key.clone())).await.unwrap();
     let io = std::sync::Arc::new(crate::writer::io::FileIo::new(t.dir.clone(), proxy.clone(), key));
     let copy = crate::writer::Copy::new(io.clone());
-    let relay = crate::writer::edge::start_inference(io.clone(), &proxy, 0).await.unwrap();
     let gateway = crate::writer::edge::start_gateway(io.clone(), &keys, &proxy, "http://127.0.0.1:9", 0).await.unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let body = r#"{"model":"gpt-6.1-sol","stream":true,"input":[{"role":"user","content":"hi"}]}"#;
 
-    let post = |port: u16, path: &str, auth: (&str, String)| {
-        let mut r = http.post(format!("http://127.0.0.1:{port}{path}")).header("content-type", "application/json").header(auth.0, auth.1);
-        if port == gateway {
-            r = r.header("host", crate::writer::edge::GATEWAY_HOST).header("user-agent", "claude-cli/2.1.300 (external)");
-        }
-        r
+    let post = |path: &str, agent: &str, auth: (&str, String)| {
+        http.post(format!("http://127.0.0.1:{gateway}{path}"))
+            .header("content-type", "application/json")
+            .header("host", crate::writer::edge::GATEWAY_HOST)
+            .header("user-agent", agent)
+            .header(auth.0, auth.1)
     };
-    let res = post(relay, "/v1/responses", ("authorization", format!("Bearer {}", keys.desktop_token))).body(body).send().await.unwrap();
+    let (codex, claude) = ("codex_cli_rs/0.180.0", "claude-cli/2.1.300 (external)");
+    let res = post("/v1/responses", codex, ("authorization", format!("Bearer {}", keys.machine_key))).body(body).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let text = res.text().await.unwrap();
     assert!(text.contains("event: response.completed") && text.contains("stand-in: no model was called"), "{text}");
-    let res = post(relay, "/v1/responses", ("authorization", "Bearer nope".into())).body(body).send().await.unwrap();
+    let res = post("/v1/responses", codex, ("authorization", "Bearer nope".into())).body(body).send().await.unwrap();
     assert_eq!(res.status(), 401);
-    // The stand-in takes only the pool's key, which the relay swapped in.
-    let direct = http.post(format!("{proxy}/v1/responses")).header("authorization", format!("Bearer {}", keys.desktop_token)).body(body).send().await.unwrap();
+    // The stand-in takes only the pool's key, which the gateway swapped in.
+    let direct = http.post(format!("{proxy}/v1/responses")).header("authorization", format!("Bearer {}", keys.machine_key)).body(body).send().await.unwrap();
     assert_eq!(direct.status(), 401);
 
-    let mut req = format!("ws://127.0.0.1:{relay}/v1/responses").into_client_request().unwrap();
-    req.headers_mut().insert("authorization", format!("Bearer {}", keys.desktop_token).parse().unwrap());
+    let mut req = format!("{}/v1/responses", proxy.replacen("http", "ws", 1)).into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {}", keys.client_key).parse().unwrap());
+    req.headers_mut().insert("user-agent", codex.parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     ws.send(Message::text(r#"{"type":"response.create","model":"gpt-6-luna","input":[]}"#)).await.unwrap();
     let mut kinds = Vec::new();
@@ -1024,11 +1025,11 @@ async fn the_copys_relay_and_gateway_answer_through_the_stand_in_into_the_ledger
     drop(ws);
 
     let messages = r#"{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
-    let res = post(gateway, "/v1/messages", ("x-api-key", keys.machine_key.clone())).body(messages).send().await.unwrap();
+    let res = post("/v1/messages", claude, ("x-api-key", keys.machine_key.clone())).body(messages).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let answer: Value = serde_json::from_str(&res.text().await.unwrap()).unwrap();
     assert_eq!((&answer["type"], &answer["model"]), (&Value::from("message"), &Value::from("claude-opus-5-5")));
-    let res = post(gateway, "/v1/messages", ("x-api-key", keys.client_key.clone())).body(messages).send().await.unwrap();
+    let res = post("/v1/messages", claude, ("x-api-key", keys.client_key.clone())).body(messages).send().await.unwrap();
     assert_eq!(res.status(), 401, "the pool's own key is not a machine's");
 
     // Three answers queued, besides the stand-in's own first made-up request.
@@ -1046,53 +1047,11 @@ async fn the_copys_relay_and_gateway_answer_through_the_stand_in_into_the_ledger
     assert_eq!(served, [s("codex_cli_rs", "codex", "gpt-6.1-sol"), s("codex_cli_rs", "codex", "gpt-6-luna"), s("claude-cli", "claude", "claude-opus-5-5")]);
     assert!(rows.iter().filter(|r| r["client"] != "stand-in").all(|r| r["acct"].is_string()), "each on a known account");
 
-    for f in [file, t.dir.join("logs/fake-proxy.jsonl"), t.dir.join("logs/inference-events.jsonl"), t.dir.join("logs/public-gateway-events.jsonl")] {
+    for f in [file, t.dir.join("logs/fake-proxy.jsonl"), t.dir.join("logs/public-gateway-events.jsonl")] {
         let _ = std::fs::remove_file(f);
     }
-    for f in ["codex-auth.json", "pool-keys.json", "keys.json"] {
-        std::fs::remove_file(t.dir.join("stand-in").join(f)).unwrap();
-    }
+    std::fs::remove_file(t.dir.join("stand-in/keys.json")).unwrap();
     std::fs::remove_dir(t.dir.join("stand-in")).unwrap();
-}
-
-/// The desktop relay's port taken by something else (pool-service.mjs `listenDesktopRelay`): said
-/// once (an event and a toast), tried again until it frees up, then served and said so.
-#[tokio::test]
-async fn a_busy_desktop_relay_port_is_said_once_and_retried_until_it_frees() {
-    let t = snapshot("relay-busy", false);
-    let key = "test-key".to_string();
-    let proxy = crate::writer::fake_proxy::start(t.dir.clone(), key.clone(), None).await.unwrap();
-    let io = std::sync::Arc::new(crate::writer::io::FileIo::new(t.dir.clone(), proxy.clone(), key));
-    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = holder.local_addr().unwrap().port();
-    let started = crate::writer::desktop::start(io, &format!("{proxy}/backend-api"), port, Duration::from_millis(100)).await.unwrap();
-    assert_eq!(started, port);
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    let events = || std::fs::read_to_string(t.dir.join("logs/pool-events.jsonl")).unwrap_or_default();
-    let count = |kind: &str, text: &str| text.lines().filter(|l| l.contains(&format!("\"type\":\"{kind}\""))).count();
-    let before = events();
-    assert_eq!(count("desktop-relay-error", &before), 1, "said once while busy: {before}");
-    assert_eq!(count("desktop-relay-listening", &before), 0);
-    let toasts = std::fs::read_to_string(t.dir.join("logs/toasts.jsonl")).unwrap();
-    assert!(toasts.contains("desktop relay port busy"), "{toasts}");
-
-    drop(holder);
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let mut answered = None;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(r) = http.get(format!("http://127.0.0.1:{port}/backend-api/wham/usage")).send().await {
-            answered = Some(r.status());
-            break;
-        }
-    }
-    assert_eq!(answered, Some(StatusCode::OK), "the relay serves once the port is free");
-    let after = events();
-    assert_eq!((count("desktop-relay-error", &after), count("desktop-relay-listening", &after)), (1, 1), "{after}");
-
-    for f in ["logs/pool-events.jsonl", "logs/toasts.jsonl", "logs/fake-proxy.jsonl"] {
-        let _ = std::fs::remove_file(t.dir.join(f));
-    }
 }
 
 /// The claim path on a copy (refresh.mjs's processReset through the stand-in): with every Codex

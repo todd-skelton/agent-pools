@@ -105,12 +105,11 @@ fn a_rehearsal_holds_made_up_secrets_its_own_ports_and_the_stand_in() {
     assert_ne!(secrets["managementKey"], json!("live-key"));
     let settings = install.settings();
     assert_eq!(settings["capacityForecast"], json!({ "enabled": true }), "the copy's settings are kept");
-    let [proxy, service, inference, desktop, gateway] = rehearsal::PORTS;
+    let [proxy, service, gateway] = rehearsal::PORTS;
     assert_eq!((install.proxy_port(), install.supervisor_port()), (proxy, service));
-    assert_eq!((install.port("inferenceRelayPort", 0), install.port("desktopRelayPort", 0)), (inference, desktop));
     assert_eq!(settings["publicGateway"]["port"], json!(gateway));
     for p in rehearsal::PORTS {
-        assert!(![8000, 8317, 8318, 8319, 8327, 8330].contains(&p) && !(8320..=8324).contains(&p), "{p} is the live install's or the copy's");
+        assert!(![8317, 8318, 8327, 8330].contains(&p) && !(8320..=8324).contains(&p), "{p} is the live install's or the copy's");
     }
 
     // The stand-in is where an owned proxy is, running the rehearsal's config.
@@ -125,15 +124,11 @@ fn a_rehearsal_holds_made_up_secrets_its_own_ports_and_the_stand_in() {
     assert!(pool_core::supervise::owned_proxy(Some(&actual), &install.root.to_string_lossy(), &install.proxy_config().to_string_lossy()));
     assert!(std::fs::read_to_string(install.proxy_config()).unwrap().contains(&format!("port: {proxy}")));
 
-    // The relays' pair loads as theirs does; the desktop sign-in and the machine are made up.
-    assert!(super::tls::load(&install.certs()).unwrap().is_some());
-    let auth = super::read_json(&install.codex_auth().unwrap()).unwrap();
-    assert_eq!(auth["auth_mode"], json!("chatgpt"));
+    // The machine is made up.
     let keys = super::read_json(&dest.join("stand-in/keys.json")).unwrap();
     let machines = services::clients(Some(&super::read_json(&dest.join("state/remote-clients.json")).unwrap()));
     assert_eq!(machines.len(), 1);
     assert_eq!(machines[0].key_sha256, pools_gateway::sha256(keys["machineKey"].as_str().unwrap()));
-    assert_eq!(install.backend_upstream(), format!("http://127.0.0.1:{proxy}/backend-api"));
 
     // It is not made over, and nothing of the live install changed.
     assert!(rehearsal::make(&crate::sources::Install::new(&live), &dest, &exe).is_err());

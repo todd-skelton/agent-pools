@@ -10,9 +10,7 @@
 //! | `state/install.json` | the copy's settings, ports clear of the live install's and the copy's ([`PORTS`]), `proxyBinary` the stand-in, `publicGateway` an `.invalid` host |
 //! | `proxy.yaml` | the stand-in's port |
 //! | `proxy/0.0.0-standin/cli-proxy-api.exe` | this program, which runs as the stand-in proxy when started as the proxy is (`-config <root>\proxy.yaml`) |
-//! | `state/certs/desktop-relay.{crt,key}` | a self-signed pair for `localhost` and `127.0.0.1`, in no certificate store |
 //! | `state/remote-clients.json` | one machine, `rehearsal`, by its key's hash |
-//! | `stand-in/codex-auth.json` | the desktop sign-in the inference relay checks |
 //! | `stand-in/keys.json` | the plain keys, for a smoke test to present |
 //!
 //! Nothing is read from the live install but what make-copy reads; no secret of it is read.
@@ -23,9 +21,9 @@ use serde_json::json;
 
 use super::MARKER;
 
-/// The rehearsal's ports: proxy, service, inference relay, desktop relay, gateway. The live
-/// install's are 8317, 8318, 8319, 8000 and 8330 (the tailnet proxy 8327); the copy's 8320-8324.
-pub const PORTS: [u16; 5] = [8340, 8341, 8342, 8343, 8344];
+/// The rehearsal's ports: proxy, service, gateway. The live install's are 8317, 8318 and 8330
+/// (the tailnet proxy 8327); the copy's 8320-8324.
+pub const PORTS: [u16; 3] = [8340, 8341, 8344];
 /// The stand-in's place, as `<root>\proxy\<version>\cli-proxy-api.exe` (`ownedProxy`), without
 /// the `.exe` on Unix.
 pub const STAND_IN: &str = if cfg!(windows) { "proxy/0.0.0-standin/cli-proxy-api.exe" } else { "proxy/0.0.0-standin/cli-proxy-api" };
@@ -33,13 +31,6 @@ pub const GATEWAY_HOST: &str = "pool.rehearsal.invalid";
 
 fn made_up(kind: &str) -> String {
     format!("rehearsal-{kind}-{}", uuid::Uuid::new_v4().simple())
-}
-
-/// A self-signed pair for the relays (PEM certificate, PEM key).
-pub fn pair() -> std::io::Result<(String, String)> {
-    let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    let cert = rcgen::generate_simple_self_signed(names).map_err(|e| std::io::Error::other(format!("rehearsal certificate: {e}")))?;
-    Ok((cert.cert.pem(), cert.key_pair.serialize_pem()))
 }
 
 /// Makes the rehearsal at `dest` from `live` (read as make-copy reads it), with the stand-in
@@ -58,20 +49,18 @@ pub fn make(live: &crate::sources::Install, dest: &Path, exe: &Path) -> std::io:
         written.push(p);
         Ok(())
     };
-    let [proxy, service, inference, desktop, gateway] = PORTS;
+    let [proxy, service, gateway] = PORTS;
     let mut install = live.settings();
     for (k, v) in [
         ("proxyPort", json!(proxy)),
         ("supervisorPort", json!(service)),
-        ("inferenceRelayPort", json!(inference)),
-        ("desktopRelayPort", json!(desktop)),
         ("proxyBinary", json!(STAND_IN)),
         ("publicGateway", json!({ "hostname": GATEWAY_HOST, "port": gateway, "tunnel": null })),
     ] {
         install[k] = v;
     }
     put("state/install.json", serde_json::to_string_pretty(&install).unwrap_or_default().as_bytes())?;
-    let (client, management, session, machine, desktop_token) = (made_up("client"), made_up("management"), made_up("session"), made_up("machine"), made_up("desktop"));
+    let (client, management, session, machine) = (made_up("client"), made_up("management"), made_up("session"), made_up("machine"));
     put(
         "state/secrets.json",
         serde_json::to_string_pretty(&json!({
@@ -84,7 +73,6 @@ pub fn make(live: &crate::sources::Install, dest: &Path, exe: &Path) -> std::io:
         .as_bytes(),
     )?;
     put("state/remote-clients.json", json!({ "clients": [{ "name": "rehearsal", "keySha256": pools_gateway::sha256(&machine) }] }).to_string().as_bytes())?;
-    put("stand-in/codex-auth.json", json!({ "auth_mode": "chatgpt", "tokens": { "access_token": desktop_token } }).to_string().as_bytes())?;
     put(
         "stand-in/keys.json",
         serde_json::to_string_pretty(&json!({
@@ -93,16 +81,12 @@ pub fn make(live: &crate::sources::Install, dest: &Path, exe: &Path) -> std::io:
             "clientKey": client,
             "machineName": "rehearsal",
             "machineKey": machine,
-            "desktopToken": desktop_token,
             "gatewayHost": GATEWAY_HOST,
         }))
         .unwrap_or_default()
         .as_bytes(),
     )?;
     put("proxy.yaml", format!("# The stand-in proxy of a rehearsal (pools-shadow).\nhost: 127.0.0.1\nport: {proxy}\n").as_bytes())?;
-    let (cert, key) = pair()?;
-    put("state/certs/desktop-relay.crt", cert.as_bytes())?;
-    put("state/certs/desktop-relay.key", key.as_bytes())?;
     put(STAND_IN, &std::fs::read(exe)?)?;
     // A program on Unix only runs with its execute bits; Windows has none.
     #[cfg(unix)]

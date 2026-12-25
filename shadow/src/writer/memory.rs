@@ -1,7 +1,7 @@
 //! The write side's memory, as pool-service.mjs holds it: the pool state (`state`, as last
 //! saved), the forecast and routing ladders as last published (`capacity.current()`,
 //! `capacity.ladders()`), the usage value report as last written, and the settings read at the
-//! start (`install.expectedAccounts`, `poolUsageMode`) or each refresh (`resetPolicies`). The
+//! start (`install.expectedAccounts`) or each refresh (`resetPolicies`). The
 //! routes answer from it; nothing is read from disk to answer a request. Each change bumps
 //! [`Memory::version`], which open pages watch.
 

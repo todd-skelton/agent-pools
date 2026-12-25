@@ -33,8 +33,11 @@ Plan:
    sample, toast, save, hook call and final state (`golden/outputs/refresh/traces.json`,
    `cargo test -p pool-core --test refresh`). `pools-shadow run-copy` runs that cycle, the
    capacity publisher, the routing ladders and a manual refresh on a copied state directory
-   (below). The public gateway, the inference relay and the backend relay with its usage
-   overlay are ported (`gateway/`, below) on Corten's `Relay` and `Upgrade`. The model registry's
+   (below). The public gateway is ported (`gateway/`, below) on Corten's `Relay`.
+   Agent Pools' inference relay and desktop (backend) relay were ported too, and removed on
+   2026-12-25: Codex reaches the pool through the local splitter or the public gateway.
+   Remove an installed `agent-pools-inference` unit (or "- inference relay" task) before
+   updating past that: a version without `serve-inference` starts the read-only shadow instead. The model registry's
    build (`pool-core::registry`, model-registry.mjs: versions, lineage, efforts, the probe plan,
    the admission judges and the routing view) matches every call Agent Pools' own registry tests
    make (50), and `pools-shadow check-registry` rebuilds the live `state/model-registry.json`
@@ -46,7 +49,7 @@ Plan:
    (`cargo test -p pool-core --test supervise`, 12, from platform.test.mjs and
    proxy-takeover.test.mjs).
 5. Cutover: only with Todd's go-ahead. Ready to rehearse (2026-10-28): the live commands
-   (`guardian`, `serve-service`, `serve-inference`, `serve-gateway`, below) run each Node
+   (`guardian`, `serve-service`, `serve-gateway`, below) run each Node
    process's job with its ports, files and event logs, and were rehearsed on a made-up install
    with the stand-in as a separate proxy process. The install (`deploy/`, below) and every
    cutover step, forward and back, were rehearsed against Agent Pools' own Node processes on
@@ -555,14 +558,6 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   `/api/login`, `/api/callback` behind pool-service.mjs's same-origin JSON check (8 KiB), the sign-in
   calls answered by the stand-in, which signs nothing in. The read-only shadow serves the
   documents and answers 404 for the rest;
-- the desktop relay on `http://127.0.0.1:8322/backend-api` (`SHADOW_COPY_RELAY_PORT`; Agent
-  Pools' is 8000): `gateway::backend` in front of the stand-in's `/backend-api`, never chatgpt.com,
-  with `/wham/usage` rewritten by `pool_core::pool_usage` over the copy's saved accounts
-  (`poolUsageMode` from the copy's install.json, else `capped`; make-copy does not copy that key).
-  Plain HTTP, since the live install's `state/certs` is not copied (logged as
-  `desktop-relay-tls-missing`, as Agent Pools does). A port that is taken is said once (event and
-  toast) and tried again every 30 s until it frees, as `listenDesktopRelay` does. Overlay errors go
-  to the copy's `logs/pool-events.jsonl`;
 - the usage ledger (usage-ledger.mjs's drain, `writer::ledger`): the stand-in's `usage-queue`
   popped in batches of 1,000 every `drainIntervalSeconds` (10) while the proxy answers, rows
   (`pool_core::ledger`) appended to `logs/usage-ledger/raw-YYYY-MM-DD.jsonl` by UTC day, rows
@@ -620,16 +615,15 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   shutdown (`corten::shutdown`, [corten#178 corten::shutdown](https://github.com/todd-skelton/corten/pull/178) for [corten#174 An app cannot begin its own graceful shutdown](https://github.com/todd-skelton/corten/issues/174)):
   writes get 503 `Service stopping`, the tasks are told (a cycle in progress finishes, the
   ledger drains a last time), and every listener closes. A signal stops the copy the same way.
-  Measured on 2026-10-27: after the 202, the dashboard, desktop relay, inference relay and
-  gateway refused connections within 117, 148, 168 and 192 ms, and the process exited;
-- the inference relay on `http://127.0.0.1:8323/v1` (`SHADOW_COPY_INFERENCE_PORT`; Agent Pools'
-  8319) and the public gateway on `127.0.0.1:8324` for `Host: pool-copy.localhost`
-  (`SHADOW_COPY_GATEWAY_PORT`; Agent Pools' 8330 behind the tunnel), both `writer::edge` in front
+  Measured on 2026-10-27: after the 202, the dashboard and gateway refused connections
+  within 117 and 192 ms, and the process exited;
+- the public gateway on `127.0.0.1:8324` for `Host: pool-copy.localhost`
+  (`SHADOW_COPY_GATEWAY_PORT`; Agent Pools' 8330 behind the tunnel), `writer::edge` in front
   of the stand-in, which answers inference with a canned reply in each provider's shape (streamed
   when asked; the WebSocket for `/v1/responses` too) and queues each answer for the ledger. Every
-  key is made up for the run and written to the copy's `stand-in/` (`keys.json` has the sign-in
-  the relay accepts and the registered machine `copy-test`'s key). The desktop's
-  `~/.codex/auth.json`, `state/secrets.json` and `state/remote-clients.json` are never read.
+  key is made up for the run; the copy's `stand-in/keys.json` has the registered machine
+  `copy-test`'s key. The live install's `state/secrets.json` and `state/remote-clients.json` are
+  never read.
 
 #### Answering from memory
 
@@ -637,8 +631,7 @@ A copy answers as pool-service.mjs does, from what it holds (`writer::memory`): 
 the refresh cycle last saved it, the forecast and routing ladders as last published, the value
 report as last written, and install.json as read at the start (reset policies as the last cycle
 loaded them). No request reads a file. Each change tells open dashboard pages to redraw
-(`notice-memory`), so a copy no longer looks at file times. The desktop relay's usage overlay reads
-the same accounts.
+(`notice-memory`), so a copy no longer looks at file times.
 
 `/api/status` and `/api/summary` depend on the moment only through each account's three readings
 (usage, routing, credits: fresh for five minutes), so they are built once per change and kept
@@ -672,9 +665,9 @@ pool-service.mjs compresses nothing. Measured on 2026-10-28:
    (Corten holds a 480 KiB zstd context per stream). Server CPU was 578 ms per 120 s idle and
    1,859 ms per 120 s with the streams; a refresh cycle can fall in either window.
 
-Cargo features are unified per build, so the gateway and relays in the same binary compress
+Cargo features are unified per build, so the gateway in the same binary compresses
 too. A relayed `/v1/responses` stream asked for with `Accept-Encoding: zstd` comes back
-`content-encoding: zstd` (314 bytes against 726), where Agent Pools' relays pass the stream as
+`content-encoding: zstd` (314 bytes against 726), where Agent Pools passes the stream as
 it is. That was [corten#205 With compress on, a Relay's answer is re-encoded per connection, so a gateway holds a 480 KiB coder for every relayed model stream and cannot opt out](https://github.com/todd-skelton/corten/issues/205);
 since `1149c5a` ([corten#240 A Relay's answer is passed on as it came with compress on](https://github.com/todd-skelton/corten/pull/240))
 a `Relay`'s answer passes as it came, and `Relay::compressed()` opts back in.
@@ -687,15 +680,13 @@ the command line (nothing defaults to the live one):
 | Command | Agent Pools | Ports (install.json, default) |
 |---|---|---|
 | `guardian <root>` | pool-guardian.mjs | none |
-| `serve-service <root>` | pool-service.mjs, with the desktop relay and the proxy child | `supervisorPort` 8318, `desktopRelayPort` 8000 (TLS) |
-| `serve-inference <root>` | inference-service.mjs | `inferenceRelayPort` 8319 (TLS) |
+| `serve-service <root>` | pool-service.mjs, with the proxy child | `supervisorPort` 8318 |
 | `serve-gateway <root>` | public-gateway-service.mjs | `publicGateway.port` 8330 |
 
 `Install::open` accepts the live install only with `--live`, refuses `--live` on any other
 root, and opens any other root only as a rehearsal (`state/rehearsal.json`) apart from the
 live install. `pools-shadow make-rehearsal <dest>` makes one: make-copy's files plus made-up
-secrets, desktop sign-in, machine key and TLS pair (rcgen, in no certificate store), ports
-8340-8344, and this program at `proxy/0.0.0-standin/cli-proxy-api.exe`, which runs as the
+secrets and machine key, ports 8340, 8341 and 8344, and this program at `proxy/0.0.0-standin/cli-proxy-api.exe`, which runs as the
 stand-in when started as the proxy is (`-config <root>\proxy.yaml`) and refuses any other
 config.
 
@@ -776,9 +767,7 @@ PowerShell child. Nothing the port runs starts PowerShell or wscript.
 Rehearsed on 2026-10-28 (`shadow-state/rehearsal`, scripts `target/rehearse-*.ps1`):
 
 1. The guardian started the service, which spawned the stand-in and wrote its record.
-   `/api/health`, the dashboard and `/api/summary` answered 200, and so did the desktop relay over
-   HTTPS (plain HTTP failed). The inference relay over HTTPS answered `POST /v1/responses` 200
-   with the desktop token and 401 with another. The gateway gave 200 with the machine key and
+   `/api/health`, the dashboard and `/api/summary` answered 200. The gateway gave 200 with the machine key and
    401 with another.
 2. A service started with the proxy running and no record found it by its port, adopted it
    (`process-adopted`) and wrote the record.
@@ -798,7 +787,6 @@ and the port serves the rehearsal with no outside traffic, so CPU is not like fo
 |---|---|---|---|
 | guardian | 20.2 / 73.6 MB | 11.3 / 2.0 MB | 62 / 47 ms |
 | service | 74.8 / 124.6 MB | 35.9 / 26.3 MB | 1,031 / 516 ms |
-| inference relay | 58.3 / 110.9 MB | 10.9 / 2.2 MB | 2,359 / 0 ms |
 | public gateway | 6.2 / 76.1 MB | 9.9 / 2.2 MB | 0 / 0 ms |
 
 ### Install and cutover
@@ -813,16 +801,16 @@ through wscript and `Run-Pool-Rs.vbs`, as Agent Pools' own tasks still do.
    SHA-256s and commit). A version is never replaced. It writes `pool-rs\pool-rs.json`
    (`current`, `previous`, `tailnet`) and points every registered task of the port's at
    `pool-rs\<v>\pools-rs.exe`. With `-RegisterTasks` it registers "Agent Pools (rs) -
-   subscriptions", "- inference relay", "- public gateway", "- cloudflare tunnel" (logon plus a
+   subscriptions", "- public gateway", "- cloudflare tunnel" (logon plus a
    5-minute keepalive, IgnoreNew; all but the guardian restart on failure; the gateway and
    tunnel at priority 4) and "- backup" (03:30 daily and at logon). New tasks start disabled.
    `-Use <v>` points `current` and the tasks back at an installed version of 0.2 or later.
    Agent Pools' own files are not changed. The keepalive does not end a running task when its
    day ends (`StopAtDurationEnd`, which `New-ScheduledTaskTrigger` sets): until 0.2.28 it did,
-   so each night the relays, the gateway and the tunnel were cut and the guardian was ended
+   so each night the gateway and the tunnel were cut and the guardian was ended
    while its service ran on unwatched. A task registered that way is corrected by the next
    install.
-2. `Restart-Pool-Rs.ps1 -Root <install> -Step service|inference|gateway|tunnel|all` starts a
+2. `Restart-Pool-Rs.ps1 -Root <install> -Step service|gateway|tunnel|all` starts a
    command again on the current version: the service through `state\guardian-stop.request`
    (the proxy is adopted, not restarted), or through `POST /api/shutdown` when its guardian is
    gone, the others by stopping and starting their task.
@@ -850,9 +838,7 @@ gateway") on the rehearsal's ports, against the stand-in proxy. The port's tasks
 
 1. Node's service adopted the proxy the port had started (PID 142292) from its record.
 2. Gateway: Node to the port with an outage of 17 s (stopped 14:07:30Z, the port listening and
-   answering at 14:07:47Z). Back to Node took 16 s, and forward again was a no-op. There is no
-   Node inference relay on a rehearsal (it reads the desktop's sign-in), so that step was the
-   port's side only: listening and `/health` 200 in 41 s, most of it waiting on lookups.
+   answering at 14:07:47Z). Back to Node took 16 s, and forward again was a no-op.
 3. Service, three times (forward, back, forward): Node's guardian stopped on the stop file in
    4-5 s, and the next service adopted proxy 142292 each time ("adopted, not restarted"). The
    port's `/api/health` was down for 27-40 s per handover, Node's for 36 s.
@@ -895,26 +881,22 @@ never run at once, since both would refresh the same tokens.
    becomes the Linux root in `proxy.yaml` (`auth-dir`, the live-model cache, the quota-fallback
    inputs, the compaction key file) and the tunnel's `config.yml`, and a Windows path left in
    either fails the switch. Then the Linux units start, and "<prefix> - forward" holds `ssh -L` for the proxy,
-   service, desktop relay and gateway ports, so this machine's clients keep their addresses. With
+   service and gateway ports, so this machine's clients keep their addresses. With
    `-ClaudeProfile`, "<prefix> - claude split" runs the splitter here, where its DPAPI-sealed key
-   opens. The Linux units are enabled once the health API, `/v1/models`, the relay, the gateway,
+   opens. The Linux units are enabled once the health API, `/v1/models`, the gateway,
    the splitter's own check and Linux's listeners all answer through the forward within
    `-HealthSeconds`. On any failure after the stop, it rolls back: Linux stops, every file
    Linux wrote comes back (a refreshed token above all) and is compared, and this machine's
    tasks start again. If the rollback itself fails, the tasks stay disabled and `last.json` says
    so.
-3. `-Phase Back` is that return, for an install that moved. The inference relay stays on
-   Windows, since it checks this machine's Codex sign-in.
+3. `-Phase Back` is that return, for an install that moved.
 
 After a move, this machine's clients can reach the Linux host directly instead of through the
 forward. The Linux host serves its proxy on the owner's tailnet over HTTPS
 (`tailscale serve --bg --https=8317 http://127.0.0.1:8317`; its dashboard and `/api/work` are
 already on `https://<host>.<tailnet>.ts.net:8443`). The Claude splitter's `splitter.json`
-`poolOrigin` becomes `https://<host>.<tailnet>.ts.net:8317`. The inference relay, which stays
-here, takes `"inferenceUpstream": "https://<host>.<tailnet>.ts.net:8317"` in this machine's
-`state/install.json`. It accepts only loopback HTTP or HTTPS to a `*.ts.net` name, with the
-certificate verified, so the pool key never leaves this machine in plain text. Remove the
-setting before `-Phase Back`.
+`poolOrigin` becomes `https://<host>.<tailnet>.ts.net:8317`. It accepts only HTTPS
+or loopback HTTP, so the pool key never leaves this machine in plain text.
 
 `-Detach` runs the phase as a one-time task, so nothing that reaches the pool through this
 machine has to carry it through the outage. Logs and `last.json` are in
@@ -950,15 +932,10 @@ presync moves them outside the outage, at whatever the link allows.
 | `Remote-Client.ps1 -Add <name> \| -Remove <name> \| -List` | machines allowed through the public gateway (`state/remote-clients.json`, key hashes only; the new key goes to the clipboard) |
 | `remote-client.sh add <name> <sha256> [--replace] \| remove \| disable \| enable <name> \| list` | the same registry on a Linux pool host (bash and `jq`; `AGENT_POOLS_ROOT` or `--root`), from the hash a machine's `Connect-Machine` printed: its key never leaves it. Runs piped: `ssh <pool-host> 'bash -s' -- list < ops/remote-client.sh`; see [remote-client/CONNECT.md](remote-client/CONNECT.md) |
 | `Protect-Pool-Files.ps1 [-Report]` | `auth`, `profiles`, `state`, `logs` and `proxy.yaml` readable by this account, SYSTEM and Administrators only |
-| `Set-Desktop-Relay.ps1 -Enable \| -Disable` | the Codex desktop's `chatgpt_base_url` and `CODEX_API_BASE_URL` at the service's backend relay, with its certificate in `state/certs` |
-| `Set-Inference-Relay.ps1 -Enable \| -Disable` | `openai_base_url` in `~/.codex/config.toml` at the inference relay, after its task answers `/health`; the replaced value is kept in `state/inference-config.json` for `-Disable` |
 | `Set-Public-Gateway.ps1 [-Hostname <h>] [-Remove]` | the Cloudflare tunnel, its DNS route and `state/cloudflared/config.yml`, `install.json`'s `publicGateway`, and the gateway and tunnel tasks |
 | `Invoke-PooledLane.ps1 ...` | one chase-sets lane (`.orchestrator/dispatch-lane.ps1`) with the pool's key and the install's `profiles` |
 | `Start-Claude-Browser.ps1` | `claude --chrome` signed in as itself, with the pool's variables unset |
 
-`Set-Inference-Relay.ps1`'s config edit is `ops/InferenceConfig.ps1` (inference-config.mjs's, without a
-TOML parser: only a plain one-line root key is set or removed, anything else is refused, every
-other byte is kept); `pwsh -File ops/tests/InferenceConfig.Tests.ps1` checks it on scratch files.
 `remote-client/Connect-AgentPools.ps1 -Url https://<public hostname>` runs on a remote machine: it
 points Claude Desktop there at the gateway with the key `Remote-Client.ps1 -Add` issued.
 
@@ -1136,10 +1113,6 @@ Measured on 2026-10-27: a POST at 13:11:12.40Z started a cycle at 13:11:12.58Z; 
 copy's pool state and forecast, and appended usage samples only for windows whose use changed.
 The ladders the copy published at 14:01:41.935Z were byte for byte what Agent Pools' own
 `buildLadders` made from the copy's files at that moment.
-At 16:07Z the copy's desktop relay answered `/backend-api/wham/usage` for no account id and for
-each of the copy's 4 Codex account ids (200, 1,559 to 1,563 bytes, rewritten), each byte for byte
-what Agent Pools' own `poolUsage` makes from the same stand-in body and saved accounts at a moment
-within the request.
 
 Ledger rows are held to Agent Pools' own functions over 230 queue records, 18 configs and 7 user
 agents (`golden/outputs/ledger/cases.json`, `cargo test -p pool-core --test ledger_rows`); the drain
@@ -1337,10 +1310,8 @@ Use the actual proxy key's caller scope (lowercase hex SHA-256 of
 mapping. An ingress relay that replaces clients' keys with one shared key opts in **all**
 clients of that relay: do not enable that scope for callers with different data-sharing
 requirements. Keep WebSocket authentication enabled. Do not change a client's sign-in.
-The local inference relay can use a dedicated upstream key: set `desktopInferenceKey` in its
-secret store and register it with the proxy. The local Claude splitter can use a dedicated
-key in its DPAPI store. Opt in those ingress keys instead of the general API or public gateway
-key. To retain earlier portable checkpoints, alias the new caller scope to the old effective
+The local Claude splitter can use a dedicated key in its DPAPI store. Opt in that ingress key
+instead of the general API or public gateway key. To retain earlier portable checkpoints, alias the new caller scope to the old effective
 checkpoint scope; tier opt-in itself uses the unaliased ingress scope.
 Remove the scope to disable tier fallback. The older one-way exact-ID mappings under
 `scopes.<caller-scope>` remain supported for callers not using tier fallback. An enabled
@@ -1783,46 +1754,6 @@ trust-scoped discovery, disabled overrides, routing conflicts, streamed consent 
 normal permissions, backoff, crash recovery, handover to the next supervisor, refusal to
 adopt a reconfigured or reused process, project removal and owned descendant cleanup.
 Phone login and creating a real mobile session remain interactive acceptance checks.
-
-### The inference relay
-
-`gateway::inference` is inference-relay.mjs (with inference-auth.mjs's `fileCredentials`): Codex
-on this machine sends `/v1/responses` over HTTP or a WebSocket (Corten's `Upgrade`, frames by
-tokio-tungstenite) with its own sign-in. The relay checks the sign-in and sends the request on
-with the pool's key. Every WebSocket frame is admitted again, so signing out ends an open socket.
-A refused connect is retried while the pool restarts. `cargo test -p pools-gateway --test
-inference` runs Agent Pools' 22 relay tests over real sockets, plus the head timeout, (its 5 tests of Codex's config
-file are not the relay's). Disabling the per-frame admission check fails the sign-out test.
-
-Differences: Corten's 404, 405 and 421 where Agent Pools answers 404 or 403 (`src/inference.rs`
-lists them). A `GET /v1/responses` that does not ask to switch gets the relay's own 404, as Agent
-Pools answers it ([corten#176 Option<Upgrade> and SwitchOr](https://github.com/todd-skelton/corten/pull/176)). The server's limits are Corten's
-([corten#173 App::header_timeout and App::max_connections](https://github.com/todd-skelton/corten/pull/173), for
-[corten#170 A client that never finishes its request head holds a connection open forever](https://github.com/todd-skelton/corten/issues/170)):
-a request head that takes over 30 s closes the connection without an answer (Node answers 408),
-and past 128 connections the rest wait in the system's queue (Node closes them). A port test
-holds a half-sent head to the timeout; turning the timeout off fails it. On Windows a
-refused loopback connect takes about 2 s (measured 2,076 ms), so the restart test brings the pool
-up after 3 s rather than Agent Pools' 0.6 s.
-
-### The backend relay and the usage overlay
-
-`gateway::backend` is backend-relay.mjs, the desktop relay: everything under `/backend-api/` goes
-to the upstream (chatgpt.com in service) with the caller's own credentials and streams back, and a
-WebSocket handshake is relayed with `Upgrade::switch` and then tunneled byte for byte. Only
-`GET /backend-api/wham/usage` is rewritten, by `pool_core::pool_usage` (pool-usage.mjs), so the
-desktop's banner and usage panel show the pool. `cargo test -p pools-gateway --test backend` runs
-Agent Pools' 6 relay tests over real sockets plus one for the host and cross-site checks; a tunnel
-that stops passing bytes fails the echo case. `cargo test -p pool-core --test pool_usage` replays
-all 38 `poolUsage` calls Agent Pools' 16 pool-usage tests make (recorded in
-`golden/outputs/pool-usage/cases.json`), byte for byte;
-moving the grace boundary or the "available" verdict's floor fails 3 of them.
-
-Differences (`src/backend.rs` lists them): a switch the relay cannot carry is answered (Corten's
-404, a 502, the host check's 403) where Agent Pools drops the connection; the host check covers
-switches too; a browser's cross-site write or switch is Corten's 403 unless
-`Config::allow_origins` names its origin. TLS for the listener is the program's (`serve_on`), with
-`load_relay_tls` reading `state/certs` as Agent Pools does.
 
 ## Golden outputs
 
