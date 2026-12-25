@@ -386,7 +386,9 @@ if action == "codex":
     pad = nl if body and not body.endswith("\n") else ""
     state["pad"] = pad
     block = [begin, "[model_providers.agent_pools]", 'name = "Agent Pools"',
-             "base_url = " + json.dumps(machine["url"] + "/v1"), 'wire_api = "responses"',
+             "base_url = " + json.dumps(machine["url"] + "/v1"),
+             # Codex drops a list it finds by itself when it is over 1 MiB, as the pool's is; one named here has no limit.
+             "model_catalog_url = " + json.dumps(machine["url"] + "/v1/models"), 'wire_api = "responses"',
              "requires_openai_auth = true", "request_max_retries = 5", "stream_max_retries = 6",
              # Codex compacts locally, without tools, unless told otherwise; that misses Claude's whole prompt cache.
              'capabilities = { remote_compaction = "v2" }', "",
