@@ -151,9 +151,17 @@ Notes:
 2. Tasks started from the ChatGPT mobile app run under the built-in `openai` provider. With
    another default provider, the desktop thread list on this machine does not show them.
    `-KeepDefaultProvider` avoids that, at the cost of choosing the pool per chat.
-3. Codex's model picker uses its bundled catalog. Pool models outside it (for example Claude models
-   through the Responses API) can still be selected by exact id with `-m`.
-4. When Codex reads the pool's model list, each model compacts on the pool's per-provider policy
+3. The block sets `model_catalog_url`, so Codex's model picker shows the pool's models, Claude ones
+   included, with their efforts. Without it Codex looks for the list itself, but drops one over
+   1 MiB without an error, as the pool's is, and uses its bundled catalog. A machine connected
+   before this was added needs `Codex` rerun once, then Codex restarted. A hidden model can still
+   be selected by exact id with `-m`. If the pool cannot be reached before the first list is cached,
+   the picker is empty.
+   Persistent mode needs a model that offers it (no Claude model does). In the desktop app, signed
+   in to ChatGPT, it also needs Persistent mode turned on in Settings > General, a choice kept per
+   ChatGPT account. The app shows that setting only when OpenAI's feature flag for it is on for the
+   signed-in account; the provider's name does not matter.
+4. With the pool's model list, each model compacts on the pool's per-provider policy
    (OpenAI models at 272K, Claude models at 400K by default); see `Auto-compact windows` in the
    [README](../README.md#auto-compact-windows). A `model_catalog_json` file or a
    `model_auto_compact_token_limit` in `config.toml` replaces it.
