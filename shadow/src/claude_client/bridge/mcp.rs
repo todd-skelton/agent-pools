@@ -121,7 +121,7 @@ impl Server {
                     return Err("this conversation has no address to reply to; send without expects_reply".into());
                 }
                 if let Some(machine) = args.machine.as_deref().filter(|m| args.expects_reply && !settings.accepts(m)) {
-                    return Err(format!("this computer does not accept messages from {machine}, so no reply could arrive; send without expects_reply, or the user can add it to bridge.acceptFrom in splitter.json"));
+                    return Err(format!("this computer does not accept messages from {machine}, so no reply could arrive; send without expects_reply, or the user can change bridge.acceptFrom in splitter.json"));
                 }
                 let title = match &caller.id {
                     Some(id) => local.title_of(caller.app, id).await,

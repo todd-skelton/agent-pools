@@ -7,13 +7,15 @@
 //! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
 //! | [`local`] | either | lists and messages the conversations on this machine |
 //! | [`hook`] | Codex, after each tool call (`bridge hook`) | gives a running turn the messages queued for it |
+//! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
 //!
-//! Receiving is off until `splitter.json` names who may send: a message starts work in an agent
-//! with this user's access. The gateway vouches for the sending machine's name, and this machine
-//! checks it again.
+//! Every machine registered with the pool may send, unless `splitter.json` says otherwise: the
+//! owner registers only machines they trust. A message starts work in an agent with this user's
+//! access. The gateway vouches for the sending machine's name, and this machine checks it again.
 
 mod local;
 mod mcp;
+pub(super) mod tools;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,17 +38,28 @@ fn invalid(message: impl Into<String>) -> std::io::Error {
 }
 
 /// `splitter.json`'s `bridge`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Settings {
-    /// The registered machines that may list and message this machine's conversations.
-    #[serde(default)]
+    /// The registered machines that may list and message this machine's conversations: `*` (the
+    /// default) for all of them, none for nobody.
+    #[serde(default = "every_machine")]
     accept_from: Vec<String>,
     /// This machine's registered key (DPAPI), when `pool-key.dpapi` is the pool proxy's own.
     key_file: Option<PathBuf>,
     /// The programs, when they are not `claude` and `codex` on PATH.
     claude: Option<String>,
     codex: Option<String>,
+}
+
+fn every_machine() -> Vec<String> {
+    vec![pools_gateway::bridge::ANY.into()]
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { accept_from: every_machine(), key_file: None, claude: None, codex: None }
+    }
 }
 
 impl Settings {
@@ -65,7 +78,13 @@ impl Settings {
     }
 
     fn accepts(&self, machine: &str) -> bool {
-        self.accept_from.iter().any(|a| a.eq_ignore_ascii_case(machine))
+        pools_gateway::bridge::accepts(&self.accept_from, machine)
+    }
+
+    /// The command for `app`, `claude` or `codex`.
+    fn program(&self, app: &'static str) -> &str {
+        let set = if app == "claude" { &self.claude } else { &self.codex };
+        set.as_deref().unwrap_or(app)
     }
 
     pub(super) fn key(&self, profile: &Path) -> PathBuf {
@@ -212,7 +231,7 @@ async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value)
     }
 }
 
-/// Takes requests from the machines `acceptFrom` names for as long as the splitter runs. The
+/// Takes requests from the machines `acceptFrom` allows for as long as the splitter runs. The
 /// settings are read on every pass, so a change needs no restart, which would cut sessions.
 pub(super) async fn receive(profile: PathBuf) {
     let mut last = None;

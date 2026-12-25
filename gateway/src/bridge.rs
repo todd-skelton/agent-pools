@@ -24,6 +24,14 @@ const GAP: Duration = Duration::from_secs(10);
 /// Requests one machine may have unanswered.
 const MAX_PENDING: usize = 16;
 
+/// Accepts every registered machine. No machine can have it as its name.
+pub const ANY: &str = "*";
+
+/// Whether a machine that takes requests from `accepted` takes them from `name`.
+pub fn accepts(accepted: &[String], name: &str) -> bool {
+    accepted.iter().any(|a| a == ANY || a.eq_ignore_ascii_case(name))
+}
+
 /// A request as the machine it is for receives it.
 #[derive(Clone, Debug)]
 pub struct Received {
@@ -71,7 +79,7 @@ struct Inbox {
 
 impl Inbox {
     fn takes_from(&self, name: &str) -> bool {
-        (self.open > 0 || self.left.is_some_and(|t| t.elapsed() < GAP)) && self.accepts.iter().any(|a| a.eq_ignore_ascii_case(name))
+        (self.open > 0 || self.left.is_some_and(|t| t.elapsed() < GAP)) && accepts(&self.accepts, name)
     }
 }
 
@@ -95,9 +103,11 @@ impl Bridge {
         self.inboxes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The machines that would take a request from `name` now.
+    /// The other machines that would take a request from `name` now.
     pub fn online_for(&self, name: &str) -> Vec<String> {
-        let mut names: Vec<String> = self.lock().values().filter(|(_, i)| i.takes_from(name)).map(|(n, _)| n.clone()).collect();
+        let own = key(name);
+        let mut names: Vec<String> =
+            self.lock().iter().filter(|(k, (_, i))| **k != own && i.takes_from(name)).map(|(_, (n, _))| n.clone()).collect();
         names.sort();
         names
     }

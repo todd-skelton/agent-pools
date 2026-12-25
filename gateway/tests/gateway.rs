@@ -1042,6 +1042,21 @@ async fn a_machine_is_reached_only_while_it_listens_and_only_by_those_it_accepts
 }
 
 #[tokio::test]
+async fn a_machine_can_accept_every_registered_machine() {
+    let f = two_machines().await;
+    let inbox = f.listen(LAPTOP_KEY, "*", MACHINE_KEY).await;
+    // Not itself: an agent there would take it for another machine.
+    assert_eq!(f.bridge(LAPTOP_KEY, "GET", "", None).await, (200, json!({ "machine": "Laptop", "online": [] })));
+    let asking = { let f = f.clone(); tokio::spawn(async move { f.bridge(MACHINE_KEY, "POST", "/requests", Some(json!({ "to": "Laptop", "request": {} }))).await }) };
+    let (_, received) = inbox.await.unwrap();
+    assert_eq!(received["from"], "work-pc");
+    assert_eq!(f.bridge(LAPTOP_KEY, "POST", &format!("/inbox/{}", received["id"].as_str().unwrap()), Some(json!({ "ok": 1 }))).await.0, 204);
+    assert_eq!(asking.await.unwrap().0, 200);
+    // The pool still has to know the machine.
+    assert_eq!(f.bridge("ap-unknown-key", "GET", "", None).await.0, 401);
+}
+
+#[tokio::test]
 async fn a_request_nobody_took_is_withdrawn_when_its_caller_gives_up() {
     let f = two_machines().await;
     assert_eq!(f.bridge(LAPTOP_KEY, "GET", "/inbox?accept=work-pc&wait=0", None).await.0, 204);

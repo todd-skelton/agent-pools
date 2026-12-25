@@ -300,6 +300,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         }
         println!("{}", install(profile, &config, None)?);
         super::skill::remove(&config);
+        super::bridge::tools::remove(profile).await;
         return Ok(());
     }
     let catalog = match args.get(3) {
