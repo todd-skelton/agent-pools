@@ -387,7 +387,9 @@ if action == "codex":
     state["pad"] = pad
     block = [begin, "[model_providers.agent_pools]", 'name = "Agent Pools"',
              "base_url = " + json.dumps(machine["url"] + "/v1"), 'wire_api = "responses"',
-             "requires_openai_auth = true", "request_max_retries = 5", "stream_max_retries = 6", "",
+             "requires_openai_auth = true", "request_max_retries = 5", "stream_max_retries = 6",
+             # Codex compacts locally, without tools, unless told otherwise; that misses Claude's whole prompt cache.
+             'capabilities = { remote_compaction = "v2" }', "",
              "[model_providers.agent_pools.gateway_oauth]",
              'delivery = { kind = "header", name = "X-Api-Key", scheme = "Bearer" }', "",
              "[model_providers.agent_pools.gateway_oauth.credential_export]",
