@@ -1,12 +1,10 @@
 //! The pool's write side on Corten, run only against a copy of the install: the refresh loop
 //! (refresh-loop.mjs) driving `pool_core::refresh` with file and proxy I/O ([`io`]), the
-//! capacity publisher ([`publisher`]), the desktop relay ([`desktop`]), and a stand-in proxy
-//! ([`fake_proxy`]) so no request reaches a provider. [`copy::guard`] refuses the live install.
+//! capacity publisher ([`publisher`]), and a stand-in proxy ([`fake_proxy`]) so no request reaches a provider. [`copy::guard`] refuses the live install.
 
 pub mod attempts;
 pub mod benchmarks;
 pub mod copy;
-pub mod desktop;
 pub mod edge;
 pub mod fake_proxy;
 pub mod health;
@@ -104,8 +102,8 @@ impl Copy {
 
     /// pool-service.mjs `stop(reason)`: once only, `closing` set, `supervisor-stopping` logged,
     /// then the app's graceful shutdown: the tasks are told (the refresh loop finishes a cycle in
-    /// progress, the ledger drains a last time), the listeners close (the dashboard, the desktop
-    /// relay, the inference relay and the gateway), and requests in progress finish.
+    /// progress, the ledger drains a last time), the listeners close (the dashboard and
+    /// the gateway), and requests in progress finish.
     pub fn stop(&self, reason: &str) {
         if self.closing.swap(true, Ordering::SeqCst) {
             return;

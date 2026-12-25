@@ -19,7 +19,7 @@ left over fails the switch before anything starts there.
   Switch   The outage. Disables and stops this machine's moving tasks (-Move) and the proxy;
            sends what changed since the presync and every credential, compares their SHA-256 and
            every file's size; applies -Overlay and the Linux auth-dir; starts the Linux units; starts
-           "<TaskPrefix> - forward" (ssh -L for the proxy, service, desktop relay and gateway ports,
+           "<TaskPrefix> - forward" (ssh -L for the proxy, service and gateway ports,
            so this machine's clients keep their addresses) and, with -ClaudeProfile,
            "<TaskPrefix> - claude split" (the splitter runs here: its key is DPAPI-sealed). Healthy
            within -HealthSeconds, the Linux units are enabled. Otherwise, or on any failure after
@@ -28,7 +28,7 @@ left over fails the switch before anything starts there.
   Back     The same return as a rollback, for an install that moved.
   Status   The last result, this machine's tasks and the Linux units.
 
-The inference relay stays here: it checks this machine's Codex sign-in. With -Detach the phase
+With -Detach the phase
 runs as the one-time task "<TaskPrefix> - move host" (sessions on this pool survive the outage
 only if the switch does not depend on them), logging to %LOCALAPPDATA%\agent-pools-move\<name>.
 -RehearseFailure (rehearsals only) fails a switch on purpose to prove the rollback.
@@ -93,7 +93,6 @@ $install = Read-Json (Join-Path $Root 'state\install.json')
 $ports = [ordered]@{
   proxy   = if ($install.proxyPort) { [int]$install.proxyPort } else { 8317 }
   service = if ($install.supervisorPort) { [int]$install.supervisorPort } else { 8318 }
-  desktop = if ($install.desktopRelayPort) { [int]$install.desktopRelayPort } else { 8000 }
 }
 if ('gateway' -in $Move) { $ports.gateway = if ($install.publicGateway.port) { [int]$install.publicGateway.port } else { 8330 } }
 $splitPort = $null
@@ -112,8 +111,6 @@ $poolsExe = Join-Path $Root "pool-rs\$current\pools-rs.exe"
 $skipDirs = 'build', 'pool-rs', 'proxy', 'node_modules'
 # Never in a presync: credentials and secrets go over only while neither pool runs.
 $secret = '^(auth/|state/secrets\.json$|state/compaction-keys|state/certs/|state/cloudflared/|state/remote-clients\.json$|proxy\.yaml$)|\.dpapi$'
-# Still written here after the switch (the inference relay stays): carried, not compared.
-$staysHere = '^logs/inference-events\.jsonl'
 $never = '^state/(guardian-stop\.request|process-proxy\.json)$'
 # Rewritten there by prepare (the overlay): sent at every switch, whatever the presync holds.
 $rewritten = '^state/install\.json$'
@@ -415,9 +412,9 @@ switch ($Phase) {
       Send-Files (Write-List 'switch-list.txt' $send)
       $sendBytes = ($send | ForEach-Object { $set[$_].Len } | Measure-Object -Sum).Sum
       Say "sent $($send.Count) changed files and credentials ($([math]::Round($sendBytes / 1MB, 1)) MB), removed $($gone.Count)"
-      $bad = @(Compare-Hashes @($send | Where-Object { $_ -notmatch $staysHere }) 'switch')
+      $bad = @(Compare-Hashes @($send) 'switch')
       if ($bad.Count) { throw "files differ after the copy: $($bad -join ', ')" }
-      $all = @($set.Keys | Where-Object { $_ -notmatch $staysHere })
+      $all = @($set.Keys)
       $sizes = @{}
       foreach ($l in (Remote 'sizes' -InputText ($all -join "`n"))) { if ($l -match '^(\d+) (.+)$') { $sizes[$Matches[2]] = [long]$Matches[1] } }
       $off = @($all | Where-Object { $sizes[$_] -ne $set[$_].Len })
@@ -449,7 +446,6 @@ switch ($Phase) {
       while ((Get-Date) -lt $until) {
         $why = ''
         try { Invoke-RestMethod "http://127.0.0.1:$($ports.proxy)/v1/models" -Headers @{ Authorization = "Bearer $key" } -TimeoutSec 10 -NoProxy | Out-Null } catch { $why += "proxy: $($_.Exception.Message); " }
-        if (-not (Listening $ports.desktop)) { $why += 'desktop relay not listening; ' }
         if ($ports.gateway -and -not (Listening $ports.gateway)) { $why += 'gateway not listening; ' }
         if ($ClaudeProfile) { $null = & $poolsExe check-claude-split $ClaudeProfile 2>&1; if ($LASTEXITCODE) { $why += 'claude splitter check failed; ' } }
         $status = Remote 'status' @($ports.Values)
@@ -457,7 +453,7 @@ switch ($Phase) {
         if ($theirs.Count -ne $ports.Count) { $why += "Linux listens on $($theirs.Count) of $($ports.Count) ports; " }
         if (-not $why) {
           $healthy = $true
-          Say "healthy: /api/health and /v1/models through the forward, the desktop relay$(if ($ports.gateway) { ', the gateway' })$(if ($ClaudeProfile) { ', the Claude splitter check' }), Linux on all $($ports.Count) ports"
+          Say "healthy: /api/health and /v1/models through the forward$(if ($ports.gateway) { ', the gateway' })$(if ($ClaudeProfile) { ', the Claude splitter check' }), Linux on all $($ports.Count) ports"
           break
         }
         Start-Sleep 3

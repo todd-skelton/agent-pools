@@ -4,16 +4,12 @@
 //! `ineligible`), so the reset lifecycle runs end to end and nothing is ever spent. No request
 //! leaves the machine; each one is logged to `logs/fake-proxy.jsonl` in the copy.
 //!
-//! It also stands in for chatgpt.com's `/backend-api` as the copy's desktop relay sees it:
-//! `GET /backend-api/wham/usage` answers the signed-in account's usage (the account named by
-//! `chatgpt-account-id`, else the first Codex account), and anything else there is a 404.
-//!
 //! Its usage queue (`usage-queue?count=`, which the ledger drains) makes up requests on the
 //! copy's accounts, `SHADOW_STANDIN_REQUESTS_PER_HOUR` of them (30; 0 for none), with the
 //! shape of the proxy's records and quota headers from the drifting windows. As in the proxy, a
 //! record not read within 60 s is gone. Each made-up request names its client `stand-in`.
 //!
-//! It answers inference too, for the copy's gateway and inference relay, with the pool's client
+//! It answers inference too, for the copy's gateway, with the pool's client
 //! key (not the management key): `/v1/messages` (and `count_tokens`), `/v1/responses` (and
 //! `compact`, and its WebSocket), `/v1/chat/completions` and `/v1/models`, each a short canned
 //! answer in the provider's shape (streamed when asked). Each answered request is queued as a
@@ -135,8 +131,6 @@ fn app(root: PathBuf, key: String, client_key: Option<String>) -> Router {
         .route("/v1/chat/completions", post(inference))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(models))
-        .route("/backend-api/wham/usage", get(desktop_usage))
-        .route("/backend-api/{*rest}", axum::routing::any(desktop_other))
         .with_state(fake)
 }
 
@@ -546,27 +540,6 @@ async fn other_post(State(f): State<Shared>, headers: HeaderMap, Path(endpoint):
     Err(StatusCode::NOT_FOUND)
 }
 
-/// The desktop's own usage poll, as chatgpt.com answers it for the signed-in account. The
-/// credential is the desktop's and is not checked or logged.
-async fn desktop_usage(State(f): State<Shared>, headers: HeaderMap) -> Result<AxumJson<Value>, StatusCode> {
-    let named = headers.get("chatgpt-account-id").and_then(|v| v.to_str().ok());
-    f.log("backend-api/wham/usage", &json!({ "chatgpt-account-id": named }));
-    let codex = |a: &&Value| a.get("provider").and_then(Value::as_str) == Some("codex") && !js::truthy(a.get("disabled"));
-    let account = named
-        .and_then(|id| f.accounts.iter().filter(codex).find(|a| a.get("accountId").and_then(Value::as_str) == Some(id)))
-        .or_else(|| f.accounts.iter().find(codex));
-    let Some(a) = account else { return Err(StatusCode::NOT_FOUND) };
-    let mut body = f.codex_usage(a);
-    body["account_id"] = a.get("accountId").cloned().unwrap_or(Value::Null);
-    body["plan_type"] = json!(f.plan(a).unwrap_or_else(|| "pro".into()));
-    Ok(AxumJson(body))
-}
-
-async fn desktop_other(State(f): State<Shared>, Path(rest): Path<String>) -> (StatusCode, AxumJson<Value>) {
-    f.log("backend-api", &json!({ "path": rest }));
-    (StatusCode::NOT_FOUND, AxumJson(json!({ "detail": "not served by the stand-in" })))
-}
-
 /// The proxy's index for an account: the one the copy saved (the live proxy's), else `{id}-idx`.
 fn index_of(a: &Value) -> String {
     match a.get("auth_index").and_then(Value::as_str) {
@@ -600,7 +573,7 @@ async fn outage_holds(State(f): State<Shared>, headers: HeaderMap) -> Result<Axu
     Ok(AxumJson(json!({ "enabled": true, "active": 0, "turns": 0 })))
 }
 
-// ---------------------------------------------------------------- Inference (the copy's gateway and relay)
+// ---------------------------------------------------------------- Inference (the copy's gateway)
 
 const ANSWER: &str = "stand-in: no model was called";
 /// What model-admission.mjs asks every model it probes.

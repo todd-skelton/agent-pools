@@ -21,7 +21,7 @@ path = "src/bin/pools-rs.rs"
 
 [dependencies]
 pool-core = { path = "../pool-core" }
-# The desktop relay on a copy (backend-relay.mjs), on the same Corten revision.
+# The public gateway and the Claude Code splitter, on the same Corten revision.
 pools-gateway = { path = "../gateway" }
 # main with Upgrade and Relay (corten#162), ClientIp (corten#145), serve_on (corten#137) and per-area deadlines (corten#135).
 # `compress`: pages, JSON and the dashboard's live stream compressed per connection (zstd, brotli).
@@ -29,10 +29,9 @@ corten = { git = "https://github.com/todd-skelton/corten", rev = "3b19711", feat
 # The dashboard's live stream (corten::live takes a Stream).
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process", "signal", "io-std"] }
-# Live mode (src/live): the desktop and inference relays over TLS from state/certs, as Agent Pools
-# serves them (rustls with ring, already in the tree through reqwest).
+# The Claude Code splitter's TLS acceptors (rustls with ring, already in the tree through reqwest).
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-# make-rehearsal's self-signed pair for the relays (no certificate store touched).
+# The Claude Code splitter's own certificates.
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
 # The client releases' Ed25519 signature (already in the tree through rustls).
 ring = "0.17"

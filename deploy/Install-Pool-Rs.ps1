@@ -9,10 +9,10 @@ Installs a build of the port into <Root>\pool-rs\<Version>\ and points the wrapp
    version again must be the same file.
 2. Writes pool-rs.json ("current", "previous", "tailnet"). The install's other files are not changed.
 3. Points each of the port's tasks that is registered at the new version's pools-rs.exe (the
-   action only). With -RegisterTasks, registers "<TaskPrefix> - subscriptions", "- inference
-   relay", "- public gateway", "- cloudflare tunnel" and "- backup"; a task registered here for
-   the first time is left Disabled (Enable-ScheduledTask, or ops\Set-Inference-Relay.ps1 and
-   ops\Set-Public-Gateway.ps1 for theirs, enables it). An existing task keeps its triggers,
+   action only). With -RegisterTasks, registers "<TaskPrefix> - subscriptions",
+   "- public gateway", "- cloudflare tunnel" and "- backup"; a task registered here for
+   the first time is left Disabled (Enable-ScheduledTask, or ops\Set-Public-Gateway.ps1
+   for the gateway's and the tunnel's, enables it). An existing task keeps its triggers,
    settings and state; only its action changes, and a keepalive registered before 0.2.28 that
    ended its running task every day (StopAtDurationEnd) is corrected.
 

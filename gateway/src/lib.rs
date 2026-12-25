@@ -53,10 +53,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub mod backend;
 pub mod bridge;
 pub mod client_release;
-pub mod inference;
 pub mod claude_split;
 pub mod desktop_picker;
 pub mod model_catalog;
@@ -243,7 +241,7 @@ pub struct Headers {
 
 impl Headers {
     /// On a machine host, the catalog and the client releases for a key the pool's proxy itself
-    /// accepts (a workstation's relay or splitter key, which already reaches inference there):
+    /// accepts (a workstation's splitter key, which already reaches inference there):
     /// the proxy is asked with `GET /v1/models`. Anything else, a locked-out address included,
     /// goes on to the registered machine check, which answers and counts the failure.
     async fn proxy_key_read(&self, req: Request) -> Result<Response, Request> {

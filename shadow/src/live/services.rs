@@ -1,4 +1,4 @@
-//! The three services the scheduled tasks start, each as Agent Pools' own script starts it.
+//! The two services the scheduled tasks start, each as Agent Pools' own script starts it.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use super::{Install, ModelJobs, tls};
+use super::{Install, ModelJobs};
 use crate::writer;
 
 /// `127.0.0.1:<port>`, and `[::1]:<port>` when the system has IPv6 loopback, so `localhost`
@@ -30,8 +30,7 @@ fn in_use(port: u16, e: std::io::Error) -> std::io::Error {
 
 /// `pools-shadow serve-service <root> [--live]`: pool-service.mjs. The dashboard and API on
 /// `supervisorPort` (the same pages and routes as a copy), the refresh loop, the proxy watch with
-/// its restarts, the usage ledger, the value report, the desktop relay on `desktopRelayPort` (TLS
-/// from `state/certs` when the pair is there), and the proxy child. With `--models` (or
+/// its restarts, the usage ledger, the value report and the proxy child. With `--models` (or
 /// `pool-rs.json`'s `models: true`) also model-refresh.mjs's two scheduled tasks: the refresh
 /// hourly at :15 (admission probes with the real tools, the benchmark snapshots) and the recheck
 /// every five minutes ([`writer::models::run`]). With `models: "publish-only"` only the source
@@ -43,8 +42,6 @@ pub async fn serve_service(install: Install) -> std::io::Result<()> {
     let listeners = loopback(install.supervisor_port()).await?;
     let io = writer::io::FileIo::new(root.clone(), install.proxy_url(), key.clone());
     let io = Arc::new(if install.rehearsal { io } else { io.with_desktop_toasts() });
-    let relay_tls = tls::load(&install.certs())?;
-    let relay = writer::desktop::start_with(io.clone(), &install.backend_upstream(), install.port("desktopRelayPort", 8000), writer::desktop::RETRY, relay_tls).await?;
     let shadow = crate::watch::Shadow::new(crate::sources::Install::new(root.clone()), "(the service: not compared)".into(), root.join("logs/parity.jsonl"));
     let _ = shadow.service.set(());
     // The environment's (as the shadow takes it), else the install's pool-rs.json.
@@ -59,7 +56,7 @@ pub async fn serve_service(install: Install) -> std::io::Result<()> {
     let supervisor = super::proxy::Supervisor::new(install.clone(), copy.closing.clone());
     let copy = Arc::new(copy.with_supervisor(supervisor.clone()));
     println!(
-        "service: {} on http://127.0.0.1:{} (desktop relay {relay}, proxy {}){}",
+        "service: {} on http://127.0.0.1:{} (proxy {}){}",
         root.display(),
         install.supervisor_port(),
         install.proxy_url(),
@@ -126,34 +123,6 @@ pub(crate) fn claude_profile(root: &std::path::Path, settings: &Value) -> Option
     if config.get("enabled") != Some(&Value::Bool(true)) { return None; }
     let path = PathBuf::from(config.get("clientRoot").and_then(Value::as_str).unwrap_or("state/claude-split"));
     Some(if path.is_absolute() { path } else { root.join(path) })
-}
-
-/// `pools-shadow serve-inference <root> [--live]`: inference-service.mjs. The relay over TLS on
-/// `inferenceRelayPort`, refusing to start without the pair (Codex sends its own sign-in here),
-/// checking the desktop's sign-in and sending the pool's `clientKey`.
-pub async fn serve_inference(install: Install) -> std::io::Result<()> {
-    super::normal_priority();
-    let acceptor = tls::load(&install.certs())?
-        .ok_or_else(|| std::io::Error::other("Existing trusted localhost relay certificate required; refusing plaintext login credentials"))?;
-    let port = install.port("inferenceRelayPort", 8319);
-    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| in_use(port, e))?;
-    let authorize = pools_gateway::inference::file_credentials(install.codex_auth()?, install.root.join("state").join("secrets.json"));
-    // `inferenceUpstream`: the pool's HTTPS tailnet origin when it runs on another machine and
-    // this relay stays with Codex's sign-in; otherwise this install's own proxy.
-    let pool = match install.settings().get("inferenceUpstream") {
-        None | Some(Value::Null) => install.proxy_url(),
-        Some(Value::String(origin)) => origin.trim_end_matches('/').to_string(),
-        Some(_) => return Err(std::io::Error::other("install.json inferenceUpstream must be an origin string")),
-    };
-    let mut config = pools_gateway::inference::Config::new(&format!("{pool}/v1"), authorize);
-    config.tls = true;
-    let log = install.clone();
-    config.observe = Arc::new(move |kind: &str, details: Value| log.event("inference-events.jsonl", kind, details));
-    let (app, _) = pools_gateway::inference::app(config, port).map_err(std::io::Error::other)?;
-    let base = format!("https://localhost:{port}/v1");
-    install.event("inference-events.jsonl", "inference-listening", json!({ "pid": std::process::id(), "baseUrl": base }));
-    println!("inference relay: {base}");
-    corten::serve_on(vec![tls::listener(tcp, acceptor)?], app).await
 }
 
 /// A JSON file read again only when it changes (public-gateway-service.mjs `cachedJSON`): a

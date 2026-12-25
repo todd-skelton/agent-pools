@@ -103,13 +103,12 @@ pub fn run() -> std::io::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             return runtime.block_on(live::models_once(install, command));
         }
-        Some(command @ ("guardian" | "serve-service" | "serve-inference" | "serve-gateway")) => {
+        Some(command @ ("guardian" | "serve-service" | "serve-gateway")) => {
             let install = live::open_from_args(command)?;
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             return match command {
                 "guardian" => runtime.block_on(live::guardian::run(install)),
                 "serve-service" => runtime.block_on(live::services::serve_service(install)),
-                "serve-inference" => runtime.block_on(live::services::serve_inference(install)),
                 _ => runtime.block_on(live::services::serve_gateway(install)),
             };
         }
@@ -222,10 +221,8 @@ fn make_rehearsal() -> std::io::Result<()> {
 
 /// `pools-shadow run-copy <root>`: the dashboard and the write side on a copy made by
 /// `make-copy`, with a stand-in proxy on loopback. Refuses the live install. Settings:
-/// `SHADOW_COPY_REFRESH_SECS` (120) and `SHADOW_COPY_DEGRADED_SECS` (30), `PORT` (8321),
-/// `SHADOW_COPY_RELAY_PORT` (8322, the desktop relay; Agent Pools' is 8000),
-/// `SHADOW_COPY_INFERENCE_PORT` (8323; Agent Pools' 8319) and `SHADOW_COPY_GATEWAY_PORT` (8324;
-/// Agent Pools' 8330).
+/// `SHADOW_COPY_REFRESH_SECS` (120) and `SHADOW_COPY_DEGRADED_SECS` (30), `PORT` (8321) and
+/// `SHADOW_COPY_GATEWAY_PORT` (8324; Agent Pools' 8330).
 async fn run_copy() -> std::io::Result<()> {
     let root = std::env::args().nth(2).ok_or_else(|| std::io::Error::other("usage: pools-shadow run-copy <root>"))?;
     let live = env_or("AGENT_POOLS_ROOT", LIVE_ROOT);
@@ -238,10 +235,6 @@ async fn run_copy() -> std::io::Result<()> {
     let proxy = writer::fake_proxy::start(root.clone(), key.clone(), Some(keys.client_key.clone())).await?;
     println!("copy: writing {} only; stand-in proxy at {proxy}", root.display());
     let io = std::sync::Arc::new(writer::io::FileIo::new(root.clone(), proxy.clone(), key));
-    let relay = writer::desktop::start(io.clone(), &format!("{proxy}/backend-api"), port_env("SHADOW_COPY_RELAY_PORT", 8322)?, writer::desktop::RETRY).await?;
-    println!("copy: desktop relay at http://127.0.0.1:{relay}/backend-api (in front of the stand-in)");
-    let inference = writer::edge::start_inference(io.clone(), &proxy, port_env("SHADOW_COPY_INFERENCE_PORT", 8323)?).await?;
-    println!("copy: inference relay at http://127.0.0.1:{inference}/v1 (in front of the stand-in)");
     let service = format!("http://127.0.0.1:{}", port_env("PORT", 8321)?);
     let gateway = writer::edge::start_gateway(io.clone(), &keys, &proxy, &service, port_env("SHADOW_COPY_GATEWAY_PORT", 8324)?).await?;
     println!("copy: public gateway at http://127.0.0.1:{gateway} for Host {} (keys in stand-in/keys.json)", writer::edge::GATEWAY_HOST);

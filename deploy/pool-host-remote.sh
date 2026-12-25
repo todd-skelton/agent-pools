@@ -50,7 +50,7 @@ paths() {
 
 unit_of() {
   case $1 in
-    service|inference|gateway|tunnel) echo "agent-pools-$1.service" ;;
+    service|gateway|tunnel) echo "agent-pools-$1.service" ;;
     backup) echo "agent-pools-backup.timer" ;;
     *) echo "unknown unit key $1" >&2; exit 2 ;;
   esac
@@ -203,7 +203,7 @@ case $cmd in
     paths | tar -cf - -C "$root" --null -T -
     ;;
   status)
-    for k in service inference gateway tunnel; do
+    for k in service gateway tunnel; do
       u=agent-pools-$k.service
       printf '%s %s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
     done

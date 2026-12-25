@@ -5,7 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Agent Pools' public gateway (public-gateway.mjs), inference relay (inference-relay.mjs) and backend relay (backend-relay.mjs) on Corten."
+description = "Agent Pools' public gateway (public-gateway.mjs) and Claude Code splitter on Corten."
 
 [dependencies]
 pool-core = { path = "../pool-core" }
@@ -14,8 +14,8 @@ pool-core = { path = "../pool-core" }
 corten = { git = "https://github.com/todd-skelton/corten", rev = "3b19711", features = ["json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 futures-util = { version = "0.3", default-features = false }
-# The pool and the service, over plain HTTP on loopback, bodies streamed both ways; the backend
-# relay's upstream (chatgpt.com) over TLS, and its WebSocket handshake switched (Response::upgrade).
+# The pool and the service, over plain HTTP on loopback, bodies streamed both ways; the splitter's
+# pool and Anthropic over TLS.
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,12 +23,6 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 form_urlencoded = "1"
-# The inference relay: WebSocket frames both ways (Corten hands over the connection), and zstd
-# request bodies as Codex sends them.
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
-# A pool on another machine of the tailnet: its HTTPS name, verified against the web roots.
-webpki-roots = "1"
-zstd = "0.13"
 # Claude's authenticated CONNECT proxy: Corten runs both HTTP surfaces; hyper hands the
 # CONNECT connection to rustls, then back to the decrypted Corten router.
 hyper = { version = "1", features = ["server", "http1"] }
@@ -41,4 +35,6 @@ flate2 = "1"
 brotli = "9"
 
 [dev-dependencies]
+# The splitter's WebSocket passthrough.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto"] }

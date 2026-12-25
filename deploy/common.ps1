@@ -33,7 +33,6 @@ function Write-Json([string]$Path, $Value) {
 function Get-PoolRsTasks([string]$Prefix) {
   @(
     [pscustomobject]@{ Key = 'service';   Name = "$Prefix - subscriptions";    Command = 'guardian';        Live = $true;  Keepalive = $true;  Restart = $false; Priority = $null; Description = 'Agent Pools on Corten: the guardian, the service and the proxy.' }
-    [pscustomobject]@{ Key = 'inference'; Name = "$Prefix - inference relay";  Command = 'serve-inference'; Live = $true;  Keepalive = $true;  Restart = $true;  Priority = $null; Description = 'Agent Pools on Corten: the inference relay.' }
     [pscustomobject]@{ Key = 'gateway';   Name = "$Prefix - public gateway";   Command = 'serve-gateway';   Live = $true;  Keepalive = $true;  Restart = $true;  Priority = 4;     Description = 'Agent Pools on Corten: the public gateway.' }
     [pscustomobject]@{ Key = 'tunnel';    Name = "$Prefix - cloudflare tunnel"; Command = 'tunnel';          Live = $false; Keepalive = $true;  Restart = $true;  Priority = 4;     Description = 'Agent Pools on Corten: cloudflared for the public gateway hostname.' }
     [pscustomobject]@{ Key = 'backup';    Name = "$Prefix - backup";            Command = 'backup';          Live = $false; Keepalive = $false; Restart = $false; Priority = 7;     Description = 'Agent Pools on Corten: the DPAPI-protected backup of the credentials and state.' }
@@ -72,7 +71,7 @@ function Set-PoolRsTask([string]$Root, [string]$Version, $Task, [bool]$Live, [sw
     $keepalive = New-ScheduledTaskTrigger -Daily -At '00:00'
     $keepalive.Repetition = (New-ScheduledTaskTrigger -Once -At '00:00' -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
     # New-ScheduledTaskTrigger sets this, and Task Scheduler then ends the running task when the
-    # day's repetition ends: the relays were cut every night, and the guardian was ended while its
+    # day's repetition ends: the gateway and the tunnel were cut every night, and the guardian was ended while its
     # service ran on, which every later guardian stepped aside for (guardian-duplicate).
     $keepalive.Repetition.StopAtDurationEnd = $false
     $triggers += $keepalive

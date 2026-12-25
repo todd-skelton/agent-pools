@@ -124,13 +124,13 @@ impl FileIo {
         serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
     }
 
-    /// One line in the copy's `logs/pool-events.jsonl`, for parts outside the refresh cycle (the
-    /// desktop relay); a failed write is dropped, as `event(...).catch(() => {})` does.
+    /// One line in the copy's `logs/pool-events.jsonl`, for parts outside the refresh cycle; a
+    /// failed write is dropped, as `event(...).catch(() => {})` does.
     pub fn log_event(&self, kind: &str, details: Value) {
         let _ = self.append("logs/pool-events.jsonl", kind, details);
     }
 
-    /// One line in another of the copy's event logs (`logs/inference-events.jsonl`, ...).
+    /// One line in another of the copy's event logs (`logs/public-gateway-events.jsonl`, ...).
     pub fn log_to(&self, rel: &str, kind: &str, details: Value) {
         let _ = self.append(rel, kind, details);
     }

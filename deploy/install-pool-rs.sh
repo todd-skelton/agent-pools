@@ -135,11 +135,6 @@ TimeoutStopSec=40
 
 [Install]
 WantedBy=multi-user.target" 'Agent Pools on Corten: the guardian, the service and the proxy.'
-write_unit inference serve-inference yes "Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target" 'Agent Pools on Corten: the inference relay.'
 write_unit gateway serve-gateway yes "Restart=always
 RestartSec=10
 Nice=5
