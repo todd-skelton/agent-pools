@@ -86,7 +86,9 @@ if ($PoolKey) {
   try { [IO.File]::WriteAllBytes((Join-Path $ClientRoot 'pool-key.dpapi'), [Security.Cryptography.ProtectedData]::Protect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)) }
   finally { [Array]::Clear($bytes); $credential = $null }
 }
-@{ schema = 'claude-splitter/v1'; poolOrigin = $Url; port = $Port } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ClientRoot 'splitter.json') -Encoding utf8
+# An existing client keeps its optional sections (bridge, desktopPicker, catalogOrigin and the others).
+$config = if ($oldConfig) { $oldConfig } else { [pscustomobject]@{ schema = 'claude-splitter/v1'; poolOrigin = $Url; port = $Port } }
+$config | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $ClientRoot 'splitter.json') -Encoding utf8
 $hash = (Get-FileHash -LiteralPath $Exe).Hash.ToLowerInvariant()
 $bin = Join-Path $ClientRoot "bin\$hash"
 [IO.Directory]::CreateDirectory($bin) | Out-Null
