@@ -53,6 +53,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub mod alerts;
 pub mod bridge;
 pub mod client_release;
 pub mod claude_split;
@@ -96,6 +97,8 @@ pub struct Config {
     pub visibility: Hook<model_catalog::Visibility>,
     /// The signed client builds machines update from.
     pub client_releases: Hook<client_release::Releases>,
+    /// The pool's alerts and the machines that show them (`install.json` `alertMachines`).
+    pub alerts: Hook<alerts::Alerts>,
     /// How long a machine may take to answer another machine's bridge request.
     pub bridge_timeout: std::time::Duration,
     /// The session cookie's signing secret.
@@ -123,6 +126,7 @@ impl Config {
             auto_compact: Arc::new(model_catalog::AutoCompact::default),
             visibility: Arc::new(model_catalog::Visibility::default),
             client_releases: Arc::new(client_release::Releases::default),
+            alerts: Arc::new(alerts::Alerts::default),
             bridge_timeout: std::time::Duration::from_secs(60),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
@@ -455,6 +459,9 @@ pub mod v1 {
         pub file: &'a str,
     }
 
+    #[route("/v1/agent-pools/alerts", get = alerts_after)]
+    pub struct AlertsAfter;
+
     #[route("/v1/agent-pools/bridge", get = bridge_peers)]
     pub struct BridgePeers;
 
@@ -514,6 +521,17 @@ async fn client_answer(gw: &Gw, path: &str) -> Out {
 
 fn json_answer(value: &Value) -> Out {
     Out::Own(Response::builder().header(header::CONTENT_TYPE, "application/json").body(Body::from(value.to_string())).unwrap())
+}
+
+/// The pool's alerts after `after`, for a machine that shows them ([`alerts::Alerts::answer`]).
+async fn alerts_after(State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, req: Request) -> Out {
+    let alerts = (gw.0.config.alerts)();
+    let after = req.uri().query().and_then(|q| form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "after").map(|(_, v)| v.into_owned()));
+    match tokio::task::spawn_blocking(move || alerts.answer(&client.name, after.as_deref())).await {
+        Ok(Some(Ok(answer))) => json_answer(&answer),
+        Ok(None) => error(StatusCode::NOT_FOUND, "This machine does not show the pool's alerts", "not_found_error"),
+        Ok(Some(Err(_))) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "The alerts did not read", "api_error"),
+    }
 }
 
 async fn bridge_body(body: Body) -> Option<Value> {

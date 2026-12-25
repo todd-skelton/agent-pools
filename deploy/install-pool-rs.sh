@@ -103,6 +103,16 @@ set_current "$version"
 
 # Get-PoolRsTasks: key, command, whether it takes --live, restart, nice, description.
 user=$(id -un)
+# A build or another service that fills the host's memory must not take the pool with it: the
+# slice keeps memory for the pool's units, and the kernel ends other processes first.
+sudo tee /etc/systemd/system/agentpools.slice > /dev/null <<'EOF'
+[Unit]
+Description=Agent Pools on Corten: memory and CPU for the pool's units.
+
+[Slice]
+MemoryMin=1G
+CPUWeight=300
+EOF
 live_arg=; ((live)) && live_arg=" --live"
 write_unit() {
   local key=$1 command=$2 takes_live=$3 extra=$4 description=$5
@@ -121,6 +131,9 @@ User=$user
 WorkingDirectory=$root
 Environment=AGENT_POOLS_ROOT=$live_root
 ExecStart=$home_dir/current/pools-rs $args
+Slice=agentpools.slice
+OOMScoreAdjust=-900
+OOMPolicy=continue
 $extra
 EOF
   if ((new)); then echo "unit agent-pools-$key: written, disabled ($command)"; else echo "unit agent-pools-$key: rewritten ($command)"; fi

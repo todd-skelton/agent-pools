@@ -921,6 +921,22 @@ Windows `tar` writes file attributes GNU tar warns about once per file (`--no-ff
 On a real install the bulk is about 155,000 files (4.4 GB), mostly Node-era archives; the first
 presync moves them outside the outage, at whatever the link allows.
 
+### Memory on a shared Linux host
+
+The units run in `agentpools.slice`, which keeps 1 GiB for the pool when the host runs short, and
+ask the kernel to end almost any other process first (`OOMScoreAdjust=-900`). If one process of the
+service is ended anyway, the others keep running (`OOMPolicy=continue`) and the guardian starts it
+again.
+
+A running unit keeps its old slice, and the proxy outlives a restart of `agent-pools-service`, so
+units written before these settings take them up only after a full stop:
+
+```bash
+sudo systemctl stop agent-pools-service
+sudo systemctl kill --kill-whom=all agent-pools-service   # the proxy it left running
+sudo systemctl start agent-pools-service
+```
+
 ### Operating the install
 
 `ops/` holds the scripts that change the install or this machine's clients, each with `-Root`
@@ -1600,6 +1616,23 @@ approved build, writes `client-update.json` and logs `client-update-available`.
 
 Windows clients only. The manifest lists builds by platform (`windows-x64`), so others can be added.
 This does not update the pool host's own services, which still install with `deploy/`.
+
+### Alerts
+
+The service raises an alert when an account needs a new sign-in, every account of a provider is at its
+limit, a provider is down, or a reset is about to lapse. It writes each one to `logs/toasts.jsonl`,
+and on a Windows pool host also shows it there. To see them on another machine, name it, as
+registered in `state/remote-clients.json`, in the pool's `state/install.json`:
+
+```json
+"alertMachines": ["my-desktop"]
+```
+
+The splitter on that machine (Windows) asks `GET /v1/agent-pools/alerts?after=<time>` once a minute
+with the machine's key and shows each new alert as a notification. It starts with the alerts raised
+after its first answer, keeps its place in `alerts.json` in the client directory, and after a long
+absence shows the newest 10. Alerts name accounts, so any other machine gets a 404 and asks again an
+hour later, which is also how long a newly named machine can take to start.
 
 ### Messages between conversations
 

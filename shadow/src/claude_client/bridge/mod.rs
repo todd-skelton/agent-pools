@@ -60,7 +60,7 @@ impl Settings {
         Ok(settings)
     }
 
-    fn read(profile: &Path) -> std::io::Result<Settings> {
+    pub(super) fn read(profile: &Path) -> std::io::Result<Settings> {
         Settings::of(&super::config(profile)?)
     }
 
@@ -68,7 +68,7 @@ impl Settings {
         self.accept_from.iter().any(|a| a.eq_ignore_ascii_case(machine))
     }
 
-    fn key(&self, profile: &Path) -> PathBuf {
+    pub(super) fn key(&self, profile: &Path) -> PathBuf {
         self.key_file.clone().unwrap_or_else(|| profile.join("pool-key.dpapi"))
     }
 }
