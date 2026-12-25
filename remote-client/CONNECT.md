@@ -148,9 +148,10 @@ Notes:
    hosted tools only with a ChatGPT sign-in. The gateway authenticates the machine key alone and
    drops the sign-in, so it never reaches the pool's accounts. After updating this repository,
    rerun `Codex` to replace an older block.
-2. Tasks started from the ChatGPT mobile app run under the built-in `openai` provider. With
-   another default provider, the desktop thread list on this machine does not show them.
-   `-KeepDefaultProvider` avoids that, at the cost of choosing the pool per chat.
+2. The desktop app lists the threads of every provider (checked in 26.1215), so making `agent_pools`
+   the default no longer hides any. A thread keeps the provider it was started with: Codex refuses to
+   change it on resume. One on the built-in `openai` provider, whether from before this step or a task
+   started from the ChatGPT mobile app that asked for it, therefore does not use the pool.
 3. The block sets `model_catalog_url`, so Codex's model picker shows the pool's models, Claude ones
    included, with their efforts. Without it Codex looks for the list itself, but drops one over
    1 MiB without an error, as the pool's is, and uses its bundled catalog. A machine connected
