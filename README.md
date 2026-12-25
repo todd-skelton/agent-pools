@@ -893,9 +893,8 @@ After a move, this machine's clients can reach the Linux host directly instead o
 forward. The Linux host serves its proxy on the owner's tailnet over HTTPS
 (`tailscale serve --bg --https=8317 http://127.0.0.1:8317`; its dashboard and `/api/work` are
 already on `https://<host>.<tailnet>.ts.net:8443`). The Claude splitter's `splitter.json`
-`poolOrigin` becomes `https://<host>.<tailnet>.ts.net:8317`. It accepts only loopback HTTP or
-HTTPS to a `*.ts.net` name, with the certificate verified, so the pool key never leaves this
-machine in plain text.
+`poolOrigin` becomes `https://<host>.<tailnet>.ts.net:8317`. It accepts only HTTPS
+or loopback HTTP, so the pool key never leaves this machine in plain text.
 
 `-Detach` runs the phase as a one-time task, so nothing that reaches the pool through this
 machine has to carry it through the outage. Logs and `last.json` are in

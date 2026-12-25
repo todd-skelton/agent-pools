@@ -594,7 +594,6 @@ pub enum Out {
     Relay(Relay),
     Page(corten::HtmlResponse),
     Own(Response),
-    Switch(corten::upgrade::Switch),
 }
 
 impl IntoResponse for Out {
@@ -603,7 +602,6 @@ impl IntoResponse for Out {
             Out::Relay(r) => r.into_response(),
             Out::Page(p) => p.into_response(),
             Out::Own(r) => r,
-            Out::Switch(s) => s.into_response(),
         }
     }
 }
