@@ -1,6 +1,7 @@
 //! Native client-side lifecycle for the Claude splitter. It uses its own protected client
 //! directory on a pool host or a remote workstation, not the pool host's shared auth/state.
 //! The PowerShell installer is provisioning only; no PowerShell or Node runs in service.
+mod alerts;
 pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
@@ -231,6 +232,17 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             _ = signal.aborted() => {}
         }
     });
+    let app = if cfg!(windows) {
+        let alerts_profile = profile.to_path_buf();
+        app.task("alerts", move |signal| async move {
+            tokio::select! {
+                _ = alerts::show(alerts_profile) => {}
+                _ = signal.aborted() => {}
+            }
+        })
+    } else {
+        app
+    };
     let app = match picker {
         Some((listener, picker, _)) => {
             let picker_profile = profile.to_path_buf();

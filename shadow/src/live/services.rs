@@ -214,6 +214,12 @@ pub async fn serve_gateway(install: Install) -> std::io::Result<()> {
     // `clientRelease`, the approved client build, read again on each request.
     let releases = install.clone();
     config.client_releases = Arc::new(move || crate::client_release::offered(&releases.root, &releases.settings()));
+    // `alertMachines` (`["my-desktop", ...]`), read again on each request.
+    let alerts = install.clone();
+    config.alerts = Arc::new(move || pools_gateway::alerts::Alerts {
+        file: Some(alerts.root.join("logs/toasts.jsonl")),
+        machines: alerts.settings().get("alertMachines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+    });
     config.session_secret = Arc::new(move || match secrets.get().get("publicGatewaySessionSecret").and_then(Value::as_str) {
         Some(s) if s.chars().count() >= 32 => Ok(s.to_string()),
         _ => Err("publicGatewaySessionSecret missing".into()),

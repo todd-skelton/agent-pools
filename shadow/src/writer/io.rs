@@ -36,7 +36,8 @@ pub struct FileIo {
     versions: Mutex<(f64, HashMap<String, String>)>,
     policies: Mutex<(Option<Vec<ResetPolicy>>, String)>,
     plan_weights: Mutex<Option<Value>>,
-    /// Toasts are shown on the desktop (the service itself), not written to `logs/toasts.jsonl`.
+    /// Toasts are shown on the desktop (the service itself, on Windows), not only written to
+    /// `logs/toasts.jsonl`.
     desktop_toasts: bool,
 }
 
@@ -251,10 +252,12 @@ impl Io for FileIo {
     }
 
     async fn toast(&self, title: &str, body: &str) -> Result<(), Failure> {
-        if self.desktop_toasts {
+        // Written first: the gateway hands these to the machines `alertMachines` names.
+        self.append("logs/toasts.jsonl", "toast", json!({ "title": title, "body": body }))?;
+        if self.desktop_toasts && cfg!(windows) {
             return crate::live::notify::toast(title, body).await.map_err(Failure::new);
         }
-        self.append("logs/toasts.jsonl", "toast", json!({ "title": title, "body": body }))
+        Ok(())
     }
 
     /// `loadResetPolicies()`: re-read each cycle; an unreadable file keeps the last good policy,

@@ -1065,3 +1065,39 @@ async fn requests_that_arrive_together_are_each_answered() {
         assert_eq!(a.await.unwrap(), (200, json!({ "answer": n })));
     }
 }
+
+#[tokio::test]
+async fn alerts_go_only_to_the_machines_that_show_them_and_only_the_new_ones() {
+    const ALERTS: &str = "/v1/agent-pools/alerts";
+    let file = std::env::temp_dir().join(format!("gateway-alerts-{}.jsonl", uuid::Uuid::new_v4().simple()));
+    let log = file.clone();
+    let f = fixture_with(sse_pool(), json_service(), |c| {
+        c.alerts = Arc::new(move || pools_gateway::alerts::Alerts { file: Some(log.clone()), machines: vec!["Work-PC".into()] });
+    })
+    .await;
+    f.clients.lock().unwrap().push(Client { name: "Laptop".into(), key_sha256: sha256(LAPTOP_KEY) });
+    let get = |key: &'static str, query: &'static str| {
+        let f = &f;
+        async move {
+            let r = f.call("GET", &format!("{ALERTS}{query}"), &[("x-api-key", key)], None).await;
+            (r.status, serde_json::from_str::<Value>(&r.body).unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(get(MACHINE_KEY, "").await, (200, json!({ "latest": "", "alerts": [] })), "no alert was ever raised");
+
+    let at = |n: usize| format!("2026-01-01T00:00:{n:02}.000Z");
+    // A line a write was cut off in, then more alerts than one answer has.
+    let lines: String = (0..12).map(|n| format!("{}\n", json!({ "at": at(n), "type": "toast", "title": format!("t{n}"), "body": "a@example.test" }))).collect();
+    std::fs::write(&file, format!("{{\"at\":\"2026\n{lines}")).unwrap();
+    assert_eq!(get(MACHINE_KEY, "").await, (200, json!({ "latest": at(11), "alerts": [] })), "a machine starts with the alerts to come");
+    let (_, after) = get(MACHINE_KEY, "?after=2026-01-01T00:00:10.000Z").await;
+    assert_eq!(after, json!({ "latest": at(11), "alerts": [{ "at": at(11), "title": "t11", "body": "a@example.test" }] }));
+    let (_, all) = get(MACHINE_KEY, "?after=").await;
+    assert_eq!((all["alerts"].as_array().unwrap().len(), &all["alerts"][0]["title"]), (pools_gateway::alerts::MOST, &json!("t2")), "the newest ones");
+
+    let (status, body) = get(LAPTOP_KEY, "?after=").await;
+    assert_eq!(status, 404);
+    assert!(!body.to_string().contains("example.test"));
+    assert_eq!(f.call("GET", ALERTS, &[], None).await.status, 401);
+    std::fs::remove_file(file).unwrap();
+}
