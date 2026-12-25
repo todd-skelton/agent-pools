@@ -229,7 +229,14 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let bridge_profile = profile.to_path_buf();
     let app = app.task("bridge", move |signal| async move {
         tokio::select! {
-            _ = bridge::receive(bridge_profile) => {}
+            _ = async {
+                let tools = async {
+                    if cfg!(windows) && update::standalone() {
+                        bridge::tools::provide(&bridge_profile).await;
+                    }
+                };
+                tokio::join!(tools, bridge::receive(bridge_profile.clone()))
+            } => {}
             _ = signal.aborted() => {}
         }
     });

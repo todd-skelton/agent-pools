@@ -59,12 +59,21 @@ fn ours(directory: &Path) -> std::io::Result<bool> {
     }
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// Whether `claude` is the profile this user's Claude uses by default.
+pub(super) fn users_own(claude: &Path) -> bool {
+    home().is_some_and(|home| matches!((std::fs::canonicalize(home.join(".claude")), std::fs::canonicalize(claude)), (Ok(a), Ok(b)) if a == b))
+}
+
 /// The apps to install it in: the Claude profile, and Codex when that profile is this user's own.
 /// Another profile (a second one, a test's) says nothing about which Codex goes with it.
-fn apps(claude: &Path) -> Vec<PathBuf> {
+pub(super) fn apps(claude: &Path) -> Vec<PathBuf> {
     let mut apps = vec![claude.to_path_buf()];
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-        && matches!((std::fs::canonicalize(home.join(".claude")), std::fs::canonicalize(claude)), (Ok(a), Ok(b)) if a == b)
+    if let Some(home) = home()
+        && users_own(claude)
     {
         let codex = std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from);
         apps.extend(Some(codex).filter(|c| c.is_dir()));

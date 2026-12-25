@@ -206,11 +206,13 @@ It checks the build's signature, keeps the machine's key and settings, and retur
 build if the new one does not answer. A client installed before `update.cmd` existed needs one
 more run of the bootstrap above.
 
-Optional: agents in the Claude and Codex apps can message each other's conversations, on this machine
-and between machines. See `Messages between conversations` in the
-[README](../README.md#messages-between-conversations). The Codex hook described there runs only after
-the user trusts it (**Settings > Hooks**, or `/hooks`). Name another machine in `acceptFrom` only when the
-owner of this machine asks for it: it lets that machine's agents start work here.
+With the splitter, agents in the Claude and Codex apps can message each other's conversations, on this
+machine and between all the pool's machines. The splitter sets this up; restart both apps once. Tell
+the user that agents on the pool's other machines can then start work here and see its conversation
+titles, and that `"bridge": { "acceptFrom": [] }` in `splitter.json` turns that off. See
+`Messages between conversations` in the [README](../README.md#messages-between-conversations). The
+Codex hook described there is optional, and runs only after the user trusts it (**Settings > Hooks**, or
+`/hooks`).
 
 ## 5. Report
 

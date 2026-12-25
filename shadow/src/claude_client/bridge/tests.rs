@@ -31,10 +31,14 @@ fn a_request_is_checked_before_it_reaches_a_command_line() {
 }
 
 #[test]
-fn settings_are_off_by_default_and_reject_typos() {
+fn every_registered_machine_is_accepted_unless_the_settings_say_otherwise() {
     let of = |bridge: Value| Settings::of(&json!({ "bridge": bridge }));
-    assert!(!Settings::of(&json!({})).unwrap().accepts("laptop"));
-    assert!(of(json!({"acceptFrom":["Laptop"]})).unwrap().accepts("laptop"));
+    for open in [Settings::of(&json!({})), of(json!({})), of(json!({"codex":"codex"})), of(json!({"acceptFrom":["desktop","*"]}))] {
+        assert!(open.unwrap().accepts("laptop"));
+    }
+    assert!(!of(json!({"acceptFrom":[]})).unwrap().accepts("laptop"));
+    let named = of(json!({"acceptFrom":["Laptop"]})).unwrap();
+    assert!(named.accepts("laptop") && !named.accepts("desktop"));
     assert!(of(json!({"acceptfrom":["laptop"]})).is_err());
     assert!(of(json!({"keyFile":"relative.dpapi"})).is_err());
     assert_eq!(accept_query(&["a b".into(), "c&d".into()]), "accept=a+b&accept=c%26d");
@@ -82,7 +86,7 @@ async fn one_machine_asks_another_through_the_gateway() {
         (profile, settings)
     };
     let key_file = root.join("laptop").join("machine.dpapi");
-    let (laptop, _) = machine("laptop", json!({"acceptFrom":["desktop"],"keyFile":key_file,"claude":"no-such-claude","codex":"no-such-codex"}));
+    let (laptop, _) = machine("laptop", json!({"keyFile":key_file,"claude":"no-such-claude","codex":"no-such-codex"}));
     let (desktop, asking) = machine("desktop", json!({}));
 
     let list = Request::List { app: None, search: None, limit: 5 };

@@ -1662,8 +1662,13 @@ message, on its own machine or on another machine of the pool. Both apps run the
 | `shadow/src/claude_client/bridge/` | each Windows client | the MCP server, and the splitter's receiver for requests from other machines |
 | `gateway/src/bridge.rs` | the pool's gateway | passes a request to the machine it names and its answer back |
 
-**Set up** (Windows, with the splitter installed). The splitter writes `bridge.cmd` in the client
-directory at startup; it keeps its name as builds change. Restart both apps afterwards.
+**Set up.** Nothing to do on a Windows machine with the splitter installed and its own registered key
+([CONNECT.md](remote-client/CONNECT.md)): it accepts messages from every machine registered with the
+pool, and at startup the splitter adds the MCP server to Claude and Codex. Restart both apps once to
+load it. It does this once for each app, keeps an entry that was already there, and records it in
+`bridge-tools.json`, so an entry you remove stays removed; `claude-models disable` takes out what it
+added. A Claude profile other than `~/.claude` needs the commands by hand, as does an app that was not
+on `PATH` (the splitter tries again at its next start):
 
 ```powershell
 $bridge = "$HOME\.agent-pools\claude-split\bridge.cmd"
@@ -1685,9 +1690,8 @@ you trust it (**Settings > Hooks** in the app, `/hooks` in the CLI), and again a
 Between two Codex threads on one computer, the ChatGPT app's own `send_message_to_thread` is better:
 it joins the running turn at once, without a hook. The tool's text says so.
 
-That is enough on one machine. For messages between machines, each needs its own registered key
-([CONNECT.md](remote-client/CONNECT.md)), and a machine receives only from those its `splitter.json`
-names, by the name they are registered under:
+To receive from some machines only, name them in `splitter.json` as they are registered; `[]` turns
+receiving off, and `["*"]`, the default, is every registered machine:
 
 ```json
 "bridge": { "acceptFrom": ["work-laptop"] }
@@ -1698,9 +1702,10 @@ registered key, sealed with DPAPI, when `pool-key.dpapi` is the proxy's own key,
 machine), and `claude` and `codex` (the programs, when they are not on `PATH`). `pools-shadow bridge
 status <client-dir>` shows the machine's registered name and which machines accept it now.
 
-**Trust.** A message starts work in an agent that has the user's access, so receiving is off until
-`acceptFrom` names someone, and `"*"` is not accepted. Accepting a machine also lets it list this
-one's conversation titles and folders. The gateway takes the sender's name from the key it
+**Trust.** A message starts work in an agent that has the user's access, and a machine that may send
+can also list this one's conversation titles and folders. Registering a machine with the pool
+therefore lets its agents do both on every machine that has not narrowed `acceptFrom`: register only
+machines you trust that far, and `remove` or `disable` one that is lost. The gateway takes the sender's name from the key it
 presented, and the receiving machine checks that name again. A message says which agent sent it and
 that it carries no approval from the user; ChatGPT has no other way to show that, since a queued
 message looks like the user's own. The gateway keeps a request in memory while its caller waits (60 s
