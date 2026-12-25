@@ -303,7 +303,9 @@ if ($Action -eq 'Codex') {
   $state.addedNewline = $lines.Count -gt 0 -and $lines[$lines.Count-1] -notmatch '[\r\n]\z'
   if ($state.addedNewline) { $lines[$lines.Count-1] += $nl }
   $block = @($begin,'[model_providers.agent_pools]','name = "Agent Pools"',('base_url = "{0}/v1"' -f $machine.url),
-    'wire_api = "responses"','requires_openai_auth = true','request_max_retries = 5','stream_max_retries = 6','',
+    'wire_api = "responses"','requires_openai_auth = true','request_max_retries = 5','stream_max_retries = 6',
+    # Codex compacts locally, without tools, unless told otherwise; that misses Claude's whole prompt cache.
+    'capabilities = { remote_compaction = "v2" }','',
     '[model_providers.agent_pools.gateway_oauth]','delivery = { kind = "header", name = "X-Api-Key", scheme = "Bearer" }','',
     '[model_providers.agent_pools.gateway_oauth.credential_export]',"command = '$shell'",
     ('args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ''{0}'']' -f $helper),$end)

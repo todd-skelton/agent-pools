@@ -157,6 +157,10 @@ Notes:
    (OpenAI models at 272K, Claude models at 400K by default); see `Auto-compact windows` in the
    [README](../README.md#auto-compact-windows). A `model_catalog_json` file or a
    `model_auto_compact_token_limit` in `config.toml` replaces it.
+5. The block sets `capabilities = { remote_compaction = "v2" }`, so the pool writes the compaction
+   summary. Without it Codex compacts any provider not named `OpenAI` itself, in a request without
+   the thread's tools, which reads nothing from Claude's prompt cache and writes the whole history
+   again. A machine connected before 2026-12-25 needs `Codex` rerun once, then Codex restarted.
 
 ## 4. Claude Code (Windows)
 
