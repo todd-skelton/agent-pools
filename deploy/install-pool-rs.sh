@@ -10,7 +10,7 @@
 #    SHA-256 and the commit). A version is never replaced: the same version again must be the same
 #    file.
 # 2. Writes pool-rs.json ("current", "previous"; "tailnet" is kept) and the `current` link.
-# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,inference,gateway,tunnel,backup}
+# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,gateway,tunnel,backup}
 #    .service and agent-pools-backup.timer, running as the invoking user. A unit written for the
 #    first time is left disabled, as a new task is on Windows (`systemctl enable --now <unit>`).
 #    Each unit starts <root>/pool-rs/current/pools-rs, so a new version needs only a restart
