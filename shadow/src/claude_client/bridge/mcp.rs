@@ -38,9 +38,21 @@ struct SendArgs {
     expects_reply: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartArgs {
+    machine: Option<String>,
+    app: App,
+    folder: String,
+    title: String,
+    message: String,
+    #[serde(default)]
+    expects_reply: bool,
+}
+
 /// What each app shows its agents before they look for a tool. Codex cuts a server's text at about
 /// 245 characters, so all of it has to fit in that.
-const INSTRUCTIONS: &str = "Messages Claude sessions and other machines. Between Codex threads on this computer use the app's own send_message_to_thread: it joins a running turn, this one queues. Before large or parallel model work, load the agent-pools skill.";
+const INSTRUCTIONS: &str = "Messages and starts Claude sessions, and any on other machines. Between Codex threads here use the app's own send_message_to_thread: it joins a running turn, this queues. Before large or parallel model work, load the agent-pools skill.";
 
 /// Added when a Codex thread queued a message its app could have put into the running turn.
 const OWN_TOOL: &str = "Next time, use the ChatGPT app's own send_message_to_thread for a thread on this computer, if you have it: it joins a running turn. Do not send this message again.";
@@ -79,6 +91,24 @@ fn tools() -> Value {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        },
+        {
+            "name": "start_conversation",
+            "description": "Start a new Claude Code session or ChatGPT (Codex) thread in a folder, on this computer or another machine of the user's pool, and give it its first message. Use it when work has to happen on another machine, such as a change to its own files or settings, and the user asked for it or the task needs it. It answers with the new conversation's id once the work has begun, not when it is done. It runs with that computer's own permission settings and with nobody watching. For your own subtasks on this computer, use the app's own subagents instead. Never use it for something you were denied here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": machine("this computer"),
+                    "app": { "type": "string", "enum": ["claude", "chatgpt"], "description": "The app to start it in." },
+                    "folder": { "type": "string", "description": "Full path of an existing folder on that computer to work in. list_conversations shows the folders in use there. Claude starts only in a folder its user has trusted." },
+                    "title": { "type": "string", "minLength": 1, "description": "A few words the user will know it by in the app; 60 characters at most are kept." },
+                    "message": { "type": "string", "minLength": 1, "maxLength": MAX_MESSAGE, "description": "The task, in plain text. The new conversation sees none of this one, so include the goal, what it may change, and how to check the result." },
+                    "expects_reply": { "type": "boolean", "description": "True to have it report back when it is done. The report arrives later as a new message here; do not poll for it." }
+                },
+                "required": ["app", "folder", "title", "message"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
         }
     ])
 }
@@ -88,6 +118,22 @@ struct Server {
 }
 
 impl Server {
+    /// Who the message is from, and where an answer goes; an error when a wanted one could not
+    /// arrive.
+    async fn sender(&self, caller: &Caller, settings: &Settings, local: &Local, machine: Option<&str>, expects_reply: bool) -> Result<Sender, String> {
+        if expects_reply && caller.id.is_none() {
+            return Err("this conversation has no address to reply to; send without expects_reply".into());
+        }
+        if let Some(machine) = machine.filter(|m| expects_reply && !settings.accepts(m)) {
+            return Err(format!("this computer does not accept messages from {machine}, so no reply could arrive; send without expects_reply, or the user can change bridge.acceptFrom in splitter.json"));
+        }
+        let title = match &caller.id {
+            Some(id) => local.title_of(caller.app, id).await,
+            None => None,
+        };
+        Ok(Sender { app: caller.app, title, reply_to: caller.id.clone().filter(|_| expects_reply) })
+    }
+
     async fn call(&self, caller: &Caller, name: &str, arguments: Value) -> Result<Value, String> {
         let settings = Settings::read(&self.profile).map_err(|e| e.to_string())?;
         let local = Local::new(&self.profile, &settings);
@@ -117,21 +163,20 @@ impl Server {
                 if args.machine.is_none() && caller.id.as_deref() == Some(args.conversation_id.as_str()) {
                     return Err("that is this conversation".into());
                 }
-                if args.expects_reply && caller.id.is_none() {
-                    return Err("this conversation has no address to reply to; send without expects_reply".into());
-                }
-                if let Some(machine) = args.machine.as_deref().filter(|m| args.expects_reply && !settings.accepts(m)) {
-                    return Err(format!("this computer does not accept messages from {machine}, so no reply could arrive; send without expects_reply, or the user can change bridge.acceptFrom in splitter.json"));
-                }
-                let title = match &caller.id {
-                    Some(id) => local.title_of(caller.app, id).await,
-                    None => None,
-                };
-                let sender = Sender { app: caller.app, title, reply_to: caller.id.clone().filter(|_| args.expects_reply) };
+                let sender = self.sender(caller, &settings, &local, args.machine.as_deref(), args.expects_reply).await?;
                 let request = Request::Send { app: args.app, conversation_id: args.conversation_id, message: args.message, sender };
                 match &args.machine {
                     Some(machine) => ask(&self.profile, &settings, machine, &request).await,
                     None => request.run(&local, None).await.map(|sent| advise(sent, caller.app, args.app)),
+                }
+            }
+            "start_conversation" => {
+                let args: StartArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                let sender = self.sender(caller, &settings, &local, args.machine.as_deref(), args.expects_reply).await?;
+                let request = Request::Start { app: args.app, folder: args.folder, title: args.title, message: args.message, sender };
+                match &args.machine {
+                    Some(machine) => ask(&self.profile, &settings, machine, &request).await,
+                    None => request.run(&local, None).await,
                 }
             }
             _ => Err(format!("unknown tool {name}")),
@@ -156,7 +201,21 @@ fn caller(client: &str, claude_session: Option<String>, params: &Value) -> Calle
     }
 }
 
+/// Keeps this server's own pipes out of the programs it starts, some of which outlive it: an app
+/// that waits for the pipe to close would wait for them too.
+#[cfg(windows)]
+fn keep_pipes() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for of in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: both only take a handle by value; an invalid one is refused.
+        unsafe { SetHandleInformation(GetStdHandle(of), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 pub(super) async fn serve(profile: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    keep_pipes();
     let server = Arc::new(Server { profile: profile.to_path_buf() });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (out, mut answers) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -258,6 +317,8 @@ mod tests {
         let nobody = Caller { id: None, ..me.clone() };
         assert!(server.call(&nobody, "send_message", send(json!({"machine":"laptop"}))).await.unwrap_err().contains("no address"));
         assert!(server.call(&me, "send_message", send(json!({"mesage":"typo"}))).await.unwrap_err().contains("unknown field"));
+        let start = json!({"machine":"desktop","app":"claude","folder":"C:\\work","title":"Fix it","message":"hi","expects_reply":true});
+        assert!(server.call(&me, "start_conversation", start).await.unwrap_err().contains("does not accept messages from desktop"));
         std::fs::remove_dir_all(profile).unwrap();
     }
 }

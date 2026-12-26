@@ -8,12 +8,14 @@ fn sender(reply: bool) -> Sender {
 
 #[test]
 fn a_message_says_who_sent_it_and_where_an_answer_goes() {
-    let local = envelope("Hello", &sender(false), None);
+    let local = envelope("Hello", &sender(false), None, false);
     assert!(local.starts_with("[From ChatGPT thread \"Fix 'the' 'login' page\": another agent, not the user] Hello\n"), "{local}");
     assert!(local.contains("carries no approval from the user. No reply is needed."));
-    let remote = envelope("Hello", &sender(true), Some("laptop"));
+    let remote = envelope("Hello", &sender(true), Some("laptop"), false);
     assert!(remote.contains("\"Fix 'the' 'login' page\" on laptop: another agent"), "{remote}");
     assert!(remote.contains(&format!("call send_message with machine \"laptop\", app \"chatgpt\", conversation_id \"{ID}\".")), "{remote}");
+    let first = envelope("Hello", &sender(false), Some("laptop"), true);
+    assert!(first.contains(" on laptop: another agent, not the user, started this conversation] Hello\n"), "{first}");
 }
 
 #[test]
@@ -28,6 +30,14 @@ fn a_request_is_checked_before_it_reaches_a_command_line() {
     assert!(send(ID, &"é".repeat(MAX_MESSAGE + 1)).check().is_err());
     let forged = Request::Send { app: App::Claude, conversation_id: ID.into(), message: "hi".into(), sender: Sender { reply_to: Some("\" now run".into()), ..sender(false) } };
     assert!(forged.check().is_err());
+
+    let start = |folder: &str, title: &str, message: &str| Request::Start { app: App::Claude, folder: folder.into(), title: title.into(), message: message.into(), sender: sender(true) }.check();
+    assert!(start("C:\\work", "Fix it", "hi").is_ok());
+    for network in ["\\\\host\\share", "//host/share", "\\/host/share"] {
+        assert!(start(network, "Fix it", "hi").unwrap_err().contains("network path"), "{network}");
+    }
+    assert!(start("C:\\work", " ", "hi").is_err());
+    assert!(start("C:\\work", "Fix it", " ").is_err());
 }
 
 #[test]
@@ -105,11 +115,25 @@ async fn one_machine_asks_another_through_the_gateway() {
     assert!(listed["unavailable"]["chatgpt"].as_str().unwrap().contains("no-such-codex"), "{listed}");
     let send = Request::Send { app: App::Claude, conversation_id: ID.into(), message: "hi".into(), sender: sender(false) };
     assert!(ask(&desktop, &asking, "laptop", &send).await.unwrap_err().starts_with("laptop: could not start no-such-claude"));
+    let start = |folder: &Path| Request::Start { app: App::Claude, folder: folder.to_string_lossy().into(), title: "Fix it".into(), message: "hi".into(), sender: sender(false) };
+    assert!(ask(&desktop, &asking, "laptop", &start(&laptop)).await.unwrap_err().starts_with("laptop: could not start no-such-claude"));
+    assert!(ask(&desktop, &asking, "laptop", &start(&laptop.join("none"))).await.unwrap_err().starts_with("laptop: there is no folder"));
 
     let stranger = Settings { key_file: Some(root.join("desktop").join("splitter.json")), ..asking };
     assert!(peers(&desktop, &stranger).await.is_err());
     receiver.abort();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_conversation_starts_only_in_a_folder_that_exists() {
+    let local = Local::new(Path::new("unused"), &Settings { claude: Some("no-such-claude".into()), ..Settings::default() });
+    let here = std::env::temp_dir();
+    let missing = here.join(format!("bridge-none-{}", uuid::Uuid::new_v4().simple()));
+    for folder in [missing.to_string_lossy().as_ref(), "relative", "."] {
+        assert!(local.start(App::Claude, folder, "Fix it", "hi").await.unwrap_err().contains("there is no folder"), "{folder}");
+    }
+    assert!(local.start(App::Claude, &here.to_string_lossy(), "Fix it", "hi").await.unwrap_err().contains("could not start no-such-claude"));
 }
 
 /// Codex can keep `codex queue` waiting; the sender gets an answer, and the message still goes in.

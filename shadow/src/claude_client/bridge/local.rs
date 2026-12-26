@@ -2,11 +2,16 @@
 //! ChatGPT (Codex) threads with a short-lived `codex app-server`; a message goes in by
 //! `$.session.send` and by `codex queue`. A queued message waits for the thread's turn to end,
 //! which can take hours, so the `PostToolUse` hook ([`Local::steer`]) hands it over during the turn.
+//!
+//! A new Claude session is a background one (`claude --bg`), which Claude Code's own service runs. A
+//! new Codex thread needs a process that has it open until its turn ends: [`hold`].
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -22,6 +27,10 @@ const QUEUE: Duration = Duration::from_secs(30);
 const PICKUP: Duration = Duration::from_secs(8);
 /// How long a send waits for the sender's own title, which it can go without.
 const TITLE: Duration = Duration::from_secs(8);
+/// How long a start waits for a new Codex thread's first turn to begin: 10 s measured.
+const START: Duration = Duration::from_secs(45);
+/// How long [`hold`] keeps an idle thread open: a message queued during the turn starts the next.
+const LINGER: Duration = Duration::from_secs(15);
 const MARKER: &str = "agent-pools-bridge:";
 
 /// The Claude mod a send loads: its hook sends the message and drops the prompt, so no model runs.
@@ -32,6 +41,7 @@ const SENDER: [(&str, &str); 3] = [
 ];
 
 pub(super) struct Local {
+    profile: PathBuf,
     claude: String,
     codex: String,
     sender: PathBuf,
@@ -44,8 +54,9 @@ pub(super) struct Local {
 impl Local {
     pub(super) fn new(profile: &Path, settings: &Settings) -> Local {
         Local {
-            claude: settings.program("claude").into(),
-            codex: settings.program("codex").into(),
+            profile: profile.to_path_buf(),
+            claude: settings.program("claude"),
+            codex: settings.program("codex"),
             sender: profile.join("bridge-sender"),
             marks: profile.join("bridge-queued"),
             queue_wait: QUEUE,
@@ -84,6 +95,19 @@ impl Local {
             App::Claude => self.to_claude(id, text, sender).await,
             App::ChatGpt => self.to_chatgpt(id, text).await,
         }
+    }
+
+    /// A new conversation in `folder`, with this machine's own settings and permissions. Answers when
+    /// its first turn has begun, not when it is done.
+    pub(super) async fn start(&self, app: App, folder: &str, name: &str, text: &str) -> Result<Value, String> {
+        if !Path::new(folder).is_absolute() || !Path::new(folder).is_dir() {
+            return Err(format!("there is no folder {folder} on that computer; give the full path of one that exists, such as a folder list_conversations shows there"));
+        }
+        let (id, note) = match app {
+            App::Claude => (self.new_session(folder, name, text).await?, "It runs in the background with that computer's permission settings, and waits there if it needs an approval. `claude agents` there shows it."),
+            App::ChatGpt => (Some(self.new_thread(folder, name, text).await?), "It runs with that computer's permission settings; whatever needs an approval is declined, as nobody is there to ask. The ChatGPT app there lists it."),
+        };
+        Ok(json!({ "status": "started", "app": app, "conversation_id": id, "title": name, "folder": folder, "note": note }))
     }
 
     /// What the user calls the conversation `id`, if that can be told soon.
@@ -140,6 +164,25 @@ impl Local {
             "title": title(target["name"].as_str()),
             "note": "The session has the message and reads it at its next step. One that bypasses permission prompts may hold it for its user first.",
         }))
+    }
+
+    /// Its id, unless Claude Code started it without listing it soon.
+    async fn new_session(&self, folder: &str, name: &str, text: &str) -> Result<Option<String>, String> {
+        let mut start = command(&self.claude);
+        // The text starts with the envelope's bracket, so it cannot be taken for an option.
+        start.args(["--bg", &format!("--name={name}"), text]).current_dir(folder);
+        let out = tokio::time::timeout(COMMAND, finish(start, format!("{} --bg", self.claude), String::new()))
+            .await
+            .map_err(|_| "claude --bg took too long; the session may still start")??;
+        let short = background_id(&out).ok_or("claude --bg did not say which session it started; it needs an update")?;
+        for _ in 0..5 {
+            let sessions = self.agents().await.unwrap_or_default();
+            if let Some(id) = sessions.iter().find(|s| s["id"] == short).and_then(|s| s["sessionId"].as_str()) {
+                return Ok(Some(id.into()));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(None)
     }
 
     fn write_sender(&self) -> std::io::Result<()> {
@@ -204,6 +247,27 @@ impl Local {
         Ok(json!({ "status": status, "title": thread, "note": note }))
     }
 
+    /// Starts [`hold`] in a process of its own, which outlives this one.
+    async fn new_thread(&self, folder: &str, name: &str, text: &str) -> Result<String, String> {
+        let program = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
+        let mut holder = command(&program.to_string_lossy());
+        holder.args(["bridge", "hold"]).arg(&self.profile).stderr(Stdio::null()).kill_on_drop(false);
+        #[cfg(windows)]
+        holder.creation_flags(crate::live::machine::CREATE_NO_WINDOW | crate::live::machine::CREATE_NEW_PROCESS_GROUP);
+        let mut holder = holder.spawn().map_err(|e| format!("could not start the thread's process: {e}"))?;
+        let thread = NewThread { folder: folder.into(), name: name.into(), text: text.into() };
+        let mut stdin = holder.stdin.take().expect("piped");
+        stdin.write_all(json!(thread).to_string().as_bytes()).await.map_err(|e| format!("the thread's process: {e}"))?;
+        drop(stdin);
+        let mut lines = BufReader::new(holder.stdout.take().expect("piped")).lines();
+        let answer = tokio::time::timeout(START, lines.next_line()).await.map_err(|_| "codex took too long; the thread may still start")?;
+        let answer: Value = answer.ok().flatten().and_then(|l| serde_json::from_str(&l).ok()).ok_or("the thread's process ended early")?;
+        match answer["id"].as_str() {
+            Some(id) => Ok(id.into()),
+            None => Err(answer["error"].as_str().unwrap_or("no thread").into()),
+        }
+    }
+
     /// Codex's `PostToolUse` hook: takes the bridge's messages off the queue of the thread that
     /// `event` comes from. Returns their text, which the running turn reads next. It runs after
     /// every tool call, so it starts Codex only when a message is marked.
@@ -254,6 +318,61 @@ impl Local {
     }
 }
 
+/// The new thread, on [`hold`]'s stdin.
+#[derive(Serialize, Deserialize)]
+struct NewThread {
+    folder: String,
+    name: String,
+    text: String,
+}
+
+/// `bridge hold`: starts the thread stdin describes, answers with one line on stdout (`id` or
+/// `error`), and has the thread open until it is idle. Then the app can open it.
+pub(super) async fn hold(program: &str) -> std::io::Result<()> {
+    let thread: NewThread = serde_json::from_reader(std::io::stdin().lock())?;
+    let mut answered = false;
+    let held = run_thread(program, &thread, LINGER, |id| {
+        answered = true;
+        println!("{}", json!({ "id": id }));
+    });
+    let held = held.await;
+    if let (Err(error), false) = (&held, answered) {
+        println!("{}", json!({ "error": error }));
+    }
+    held.map_err(super::invalid)
+}
+
+async fn run_thread(program: &str, thread: &NewThread, linger: Duration, began: impl FnOnce(&str)) -> Result<(), String> {
+    let mut codex = Codex::start(program).await?;
+    let started = codex.request("thread/start", json!({ "cwd": thread.folder })).await?;
+    let id = started["thread"]["id"].as_str().filter(|id| super::is_id(id)).ok_or("codex did not name the new thread")?;
+    let input = json!([{ "type": "text", "text": thread.text, "text_elements": [] }]);
+    codex.request("turn/start", json!({ "threadId": id, "input": input })).await?;
+    began(id);
+    // Without it the app shows the start of the text.
+    let _ = codex.request("thread/name/set", json!({ "threadId": id, "name": thread.name })).await;
+    codex.until_idle(id, linger).await?;
+    codex.close().await;
+    Ok(())
+}
+
+/// What a client with no user answers to a request of Codex's; `None` when it has no answer.
+fn unattended(method: &str) -> Option<Value> {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => Some(json!({ "decision": "decline" })),
+        "item/permissions/requestApproval" => Some(json!({ "permissions": {}, "scope": "turn" })),
+        "item/tool/requestUserInput" => Some(json!({ "answers": {} })),
+        "mcpServer/elicitation/request" => Some(json!({ "action": "decline", "content": null, "_meta": null })),
+        _ => None,
+    }
+}
+
+/// The short id in `backgrounded · 3b03a863 · <name>`.
+fn background_id(output: &str) -> Option<String> {
+    let (_, rest) = output.split_once("backgrounded")?;
+    rest.split_whitespace().find(|w| w.len() == 8 && w.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from)
+}
+
 fn thread_title(thread: &Value) -> Option<String> {
     ["name", "preview"].iter().find_map(|k| thread[k].as_str().filter(|t| !t.trim().is_empty())).map(String::from)
 }
@@ -289,26 +408,28 @@ async fn finish(mut cmd: Command, what: String, input: String) -> Result<String,
     }
     let out = child.wait_with_output().await.map_err(|e| format!("{what}: {e}"))?;
     if !out.status.success() {
-        let error = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{what} failed: {}", error.trim().chars().take(300).collect::<String>()));
+        let said = if out.stderr.trim_ascii().is_empty() { &out.stdout } else { &out.stderr };
+        return Err(format!("{what} failed: {}", String::from_utf8_lossy(said).trim().chars().take(300).collect::<String>()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A `codex app-server` of this call's own. It only reads: no thread is loaded in it, so it never
-/// competes with the app to run one.
+/// A `codex app-server` of this call's own. No thread is loaded in it but one it started itself, so
+/// it never competes with the app to run one.
 struct Codex {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
+    /// Its notifications and own requests that came while [`Codex::request`] waited for an answer.
+    passed: VecDeque<Value>,
 }
 
 impl Codex {
     async fn start(program: &str) -> Result<Codex, String> {
         let mut child = command(program).arg("app-server").stderr(Stdio::null()).spawn().map_err(|e| format!("could not start {program}: {e}"))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let mut codex = Codex { _child: child, stdin, lines: BufReader::new(stdout).lines(), next: 0 };
+        let mut codex = Codex { child, stdin, lines: BufReader::new(stdout).lines(), next: 0, passed: VecDeque::new() };
         let client = json!({ "clientInfo": { "name": "agent-pools-bridge", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } });
         codex.request("initialize", client).await?;
         codex.write(&json!({ "method": "initialized" })).await?;
@@ -327,6 +448,51 @@ impl Codex {
         }
     }
 
+    /// Waits until thread `id` has been idle for `linger`, and answers what Codex asks on the way.
+    async fn until_idle(&mut self, id: &str, linger: Duration) -> Result<(), String> {
+        let mut busy = true;
+        loop {
+            let message = match self.passed.pop_front() {
+                Some(message) => message,
+                None => {
+                    let line = if busy {
+                        self.lines.next_line().await
+                    } else {
+                        match tokio::time::timeout(linger, self.lines.next_line()).await {
+                            Ok(line) => line,
+                            Err(_) => return Ok(()),
+                        }
+                    };
+                    let line = line.ok().flatten().ok_or("codex app-server ended")?;
+                    let Ok(message) = serde_json::from_str(&line) else { continue };
+                    message
+                }
+            };
+            let method = message["method"].as_str().unwrap_or_default();
+            if let Some(request) = message.get("id").filter(|_| !method.is_empty()) {
+                let answer = match unattended(method) {
+                    Some(result) => json!({ "id": request, "result": result }),
+                    None => json!({ "id": request, "error": { "code": -32601, "message": "nobody is there to answer" } }),
+                };
+                self.write(&answer).await?;
+            } else if message["params"]["threadId"] == id {
+                match method {
+                    "turn/started" => busy = true,
+                    "turn/completed" => busy = false,
+                    "thread/status/changed" => busy = message["params"]["status"]["type"] == "active",
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Lets it write what it has and end by itself.
+    async fn close(self) {
+        let Codex { mut child, stdin, .. } = self;
+        drop(stdin);
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
         let id = self.next;
@@ -335,7 +501,11 @@ impl Codex {
             while let Ok(Some(line)) = self.lines.next_line().await {
                 // Its notifications and own requests carry a method.
                 let Ok(mut message) = serde_json::from_str::<Value>(&line) else { continue };
-                if message["id"] == id && message.get("method").is_none() {
+                if message.get("method").is_some() {
+                    self.passed.push_back(message);
+                    continue;
+                }
+                if message["id"] == id {
                     return match message["error"]["message"].as_str() {
                         Some(error) => Err(format!("codex {method}: {error}")),
                         None => Ok(message["result"].take()),
@@ -345,5 +515,86 @@ impl Codex {
             Err("codex app-server ended".to_string())
         };
         tokio::time::timeout(COMMAND, answer).await.unwrap_or_else(|_| Err(format!("codex {method} took too long")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_sessions_id_is_read_from_what_claude_prints() {
+        let printed = "Starting background service…\nbackgrounded · 3b03a863 · deadbeef fix\n  claude attach 3b03a863    open in this terminal\n";
+        assert_eq!(background_id(printed).as_deref(), Some("3b03a863"));
+        assert_eq!(background_id("Workspace not trusted."), None);
+    }
+
+    /// Stand-ins for both apps' commands, which note what they were given.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_new_conversation_gets_its_folder_name_and_text() {
+        const ID: &str = "00000000-0000-4000-8000-00000000000a";
+        let root = std::env::temp_dir().join(format!("bridge-start-{}", uuid::Uuid::new_v4().simple()));
+        let folder = root.join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = |name: &str, script: &str| {
+            std::fs::write(root.join(format!("{name}.ps1")), script).unwrap();
+            let file = root.join(format!("{name}.cmd"));
+            std::fs::write(&file, format!("@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0{name}.ps1\" %*\r\n")).unwrap();
+            file.to_string_lossy().into_owned()
+        };
+        let noted = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+
+        let claude = app(
+            "claude",
+            r#"if ($args[0] -eq 'agents') { '[{"id":"0a0b0c0d","sessionId":"00000000-0000-4000-8000-00000000000a"}]'; exit }
+Set-Content -LiteralPath "$PSScriptRoot\claude-got" -Value (@((Get-Location).Path) + $args)
+'backgrounded - 0a0b0c0d - x'
+"#,
+        );
+        let local = Local::new(&root, &Settings { claude: Some(claude), ..Settings::default() });
+        let started = local.start(App::Claude, &folder.to_string_lossy(), "Fix it", "[From x] do it").await.unwrap();
+        assert_eq!((&started["status"], &started["conversation_id"]), (&json!("started"), &json!(ID)), "{started}");
+        let got = noted("claude-got");
+        assert_eq!(got.lines().collect::<Vec<_>>(), [&*folder.to_string_lossy(), "--bg", "--name=Fix it", "[From x] do it"], "{got}");
+
+        // An approval in the first turn, asked before `turn/start` is answered, is declined; a
+        // subagent's end is not the thread's; and a message queued meanwhile starts another turn.
+        let codex = app(
+            "codex",
+            r#"function Say($text) { [Console]::Out.WriteLine($text) }
+$id = '00000000-0000-4000-8000-00000000000a'
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  Add-Content -LiteralPath "$PSScriptRoot\codex-got" -Value $line
+  $m = $line | ConvertFrom-Json
+  if ($m.method -eq 'thread/start') { Say ('{"id":' + $m.id + ',"result":{"thread":{"id":"' + $id + '"}}}') }
+  elseif ($m.method -eq 'turn/start') {
+    Say ('{"method":"item/commandExecution/requestApproval","id":"ask","params":{"threadId":"' + $id + '"}}')
+    Say ('{"id":' + $m.id + ',"result":{}}')
+  }
+  elseif ($m.id -eq 'ask') {
+    Say '{"method":"turn/completed","params":{"threadId":"another"}}'
+    Say ('{"method":"turn/completed","params":{"threadId":"' + $id + '"}}')
+    Say ('{"method":"turn/started","params":{"threadId":"' + $id + '"}}')
+    Start-Sleep -Milliseconds 1500
+    Add-Content -LiteralPath "$PSScriptRoot\codex-got" -Value 'second turn over'
+    Say ('{"method":"thread/status/changed","params":{"threadId":"' + $id + '","status":{"type":"idle"}}}')
+  }
+  elseif ($null -ne $m.id) { Say ('{"id":' + $m.id + ',"result":{}}') }
+}
+Add-Content -LiteralPath "$PSScriptRoot\codex-got" -Value 'closed'
+"#,
+        );
+        let thread = NewThread { folder: folder.to_string_lossy().into(), name: "Fix it".into(), text: "do it".into() };
+        let mut began = None;
+        run_thread(&codex, &thread, Duration::from_millis(500), |id| began = Some(id.to_string())).await.unwrap();
+        assert_eq!(began.as_deref(), Some(ID));
+        let got = noted("codex-got");
+        assert!(got.contains(r#""decision":"decline""#), "{got}");
+        assert!(got.contains(r#""name":"Fix it""#) && got.contains(r#""text":"do it""#), "{got}");
+        assert_eq!(got.lines().rev().take(2).collect::<Vec<_>>(), ["closed", "second turn over"], "{got}");
+        let failed = run_thread("no-such-codex", &thread, Duration::ZERO, |_| unreachable!()).await;
+        assert!(failed.unwrap_err().contains("could not start no-such-codex"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
