@@ -254,7 +254,7 @@ impl Local {
         Ok(json!({ "status": status, "title": thread, "note": note }))
     }
 
-    /// Starts [`hold`] in a process of its own, which outlives this one. The thread's id, and whether
+    /// Starts [`hold`] in a process of its own, which outlives this one, the splitter. The thread's id, and whether
     /// its first turn has begun.
     async fn new_thread(&self, thread: NewThread) -> Result<(String, bool), String> {
         let program = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
@@ -363,6 +363,8 @@ pub(super) async fn hold(profile: &Path, settings: &Settings) -> std::io::Result
     };
     let held = run_thread(&settings.program("codex"), &thread, LINGER, say, report).await;
     if let Err(error) = &held {
+        // The caller hears only of what fails before the turn begins.
+        crate::claude_client::log(profile, json!({"route":"bridge-thread","error":error}));
         say(json!({ "error": error }));
     }
     held.map_err(super::invalid)

@@ -1768,12 +1768,14 @@ A Claude session starts with `claude --bg`: Claude Code's own background service
 lists it, and a question or permission prompt waits there. Claude refuses a folder whose trust prompt
 nobody has accepted. The session stays open, so `send_message` can go on with it.
 
-A Codex thread needs a process that has it open. `bridge hold`, a process of its own that outlives the
-splitter and the app that asked, starts it in a `codex app-server`, waits until it has been idle for 15 s
-and ends; the ChatGPT app lists the thread like any other. Nobody is there to approve anything, so an
-approval that reaches the user under that machine's settings is declined, and the agent is told. Codex
-asks before `send_message` too, so when a report is wanted the same process sends the first turn's final
-message back. After that, a message waits until the thread is opened there.
+A Codex thread needs a process that has it open. The splitter runs `bridge hold` for that, on this
+machine too (through the gateway, so a narrowed `acceptFrom` must name the machine itself), because
+Claude Code ends what its MCP servers started when it closes. It outlives a restart of the splitter,
+starts the thread in a `codex app-server`, waits until it has been idle for 15 s and ends; the ChatGPT
+app lists the thread like any other. Nobody is there to approve anything, so an approval that reaches
+the user under that machine's settings is declined, and the agent is told. Codex asks before
+`send_message` too, so when a report is wanted the same process sends the first turn's final message
+back. After that, a message waits until the thread is opened there.
 
 **Limits.** A machine that is off is an error for the sender, not a queue. macOS and Linux clients
 have no splitter, so they can neither send nor receive. Regular chats, outside Claude's Code tab and

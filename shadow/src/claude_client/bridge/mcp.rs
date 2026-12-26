@@ -134,6 +134,15 @@ impl Server {
         Ok(Sender { app: caller.app, title, reply_to: caller.id.clone().filter(|_| expects_reply) })
     }
 
+    /// Has this computer's splitter start a ChatGPT thread, as another machine's would: Claude Code
+    /// ends whatever its MCP servers started when it closes, and the thread's process with it.
+    async fn start_here(&self, settings: &Settings, request: &Request) -> Result<Value, String> {
+        let unavailable = |e: String| format!("this computer's own splitter has to start the thread, and did not: {e}. If bridge.acceptFrom in splitter.json names machines, this one must be among them.");
+        let peers = peers(&self.profile, settings).await.map_err(unavailable)?;
+        let own = peers["machine"].as_str().ok_or_else(|| unavailable("the pool did not name this computer".into()))?;
+        ask(&self.profile, settings, own, request).await.map_err(unavailable)
+    }
+
     async fn call(&self, caller: &Caller, name: &str, arguments: Value) -> Result<Value, String> {
         let settings = Settings::read(&self.profile).map_err(|e| e.to_string())?;
         let local = Local::new(&self.profile, &settings);
@@ -174,9 +183,10 @@ impl Server {
                 let args: StartArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
                 let sender = self.sender(caller, &settings, &local, args.machine.as_deref(), args.expects_reply).await?;
                 let request = Request::Start { app: args.app, folder: args.folder, title: args.title, message: args.message, sender };
-                match &args.machine {
-                    Some(machine) => ask(&self.profile, &settings, machine, &request).await,
-                    None => request.run(&local, None).await,
+                match (&args.machine, args.app) {
+                    (Some(machine), _) => ask(&self.profile, &settings, machine, &request).await,
+                    (None, App::Claude) => request.run(&local, None).await,
+                    (None, App::ChatGpt) => self.start_here(&settings, &request).await,
                 }
             }
             _ => Err(format!("unknown tool {name}")),
@@ -201,21 +211,7 @@ fn caller(client: &str, claude_session: Option<String>, params: &Value) -> Calle
     }
 }
 
-/// Keeps this server's own pipes out of the programs it starts, some of which outlive it: an app
-/// that waits for the pipe to close would wait for them too.
-#[cfg(windows)]
-fn keep_pipes() {
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-    for of in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: both only take a handle by value; an invalid one is refused.
-        unsafe { SetHandleInformation(GetStdHandle(of), HANDLE_FLAG_INHERIT, 0) };
-    }
-}
-
 pub(super) async fn serve(profile: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    keep_pipes();
     let server = Arc::new(Server { profile: profile.to_path_buf() });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (out, mut answers) = tokio::sync::mpsc::unbounded_channel::<Value>();
