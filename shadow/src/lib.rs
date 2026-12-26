@@ -21,6 +21,7 @@ pub mod codex_catalog;
 mod dash;
 mod design;
 mod known_resets;
+mod promotions;
 mod live;
 mod parity;
 mod served;

@@ -1113,6 +1113,12 @@ impl<'a> Ctx<'a> {
         arr(self.f(p)?.get("knownResets")).iter().find(|r| r["status"] == "ahead" && js::date_parse_value(r.get("at")) > self.now)
     }
 
+    /// The provider's promotion that runs now, as the forecast lists it.
+    fn promotion(&self, p: &str) -> Option<&'a Value> {
+        let time = |r: &Value, k| js::date_parse_value(r.get(k));
+        arr(self.f(p)?.get("promotions")).iter().find(|r| time(r, "from") <= self.now && time(r, "until") > self.now)
+    }
+
     /// Where a recorded reset stands, by the forecast's reading of the accounts.
     pub fn known_reset_status(&self, r: &pool_core::forecast::known::KnownReset, now: f64) -> &'static str {
         if r.at <= now { return "past"; }
@@ -1156,6 +1162,9 @@ impl<'a> Ctx<'a> {
         if let Some(r) = self.known_reset(p) {
             let note = r["note"].as_str().map_or_else(String::new, |s| format!(" ({s})"));
             rows.insert(0, row("Known reset", self.dt(r.get("at")), format!("everyone's usage is reset by then; what is left is lost{note}"), true));
+        }
+        if let Some(r) = self.promotion(p) {
+            rows.insert(0, row("Promotion", format!("{}x until {}", num(n(r.get("factor")), 1), self.dt(r.get("until"))), "quota left counts that many times over until then; what is left at the end is worth its usual amount again".into(), false));
         }
         if let Some((title, detail, now)) = self.reset_dispatch(p) {
             rows.insert(0, row(if now { "Dispatch now" } else { "Reset dispatch" }, title.into(), detail, now));

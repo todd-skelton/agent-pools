@@ -151,6 +151,11 @@ pub fn simulate_policy(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOpti
     while h < o.horizon_hours {
         let t = o.now + h * HOUR;
         for a in &mut accts {
+            if let Some((lost, nominal)) = a.reweigh(t) {
+                r.result.expiring_units += js::max([0.0, lost]);
+                r.window_waste += js::max([0.0, nominal]);
+                r.renewed += js::max([0.0, -nominal]);
+            }
             for cap in &mut a.caps {
                 while let Some(reset) = cap.reset_at.filter(|r| *r <= t) {
                     cap.used = 0.0;
@@ -291,8 +296,8 @@ impl Search<'_> {
 /// `uncapped` marks a segment at the search's rate ceiling: use as fast as
 /// possible. `unitsPerHour` there is the modeled ceiling, not a target.
 ///
-/// The simulation steps by the hour; a segment up to an announced reset is
-/// published as ending at the reset itself.
+/// The simulation steps by the hour; a segment up to an announced reset, or
+/// a promotion's start or end, is published as ending at that time itself.
 fn segments_view(c: &Candidate, now: f64, cap: f64, known: &[f64]) -> Value {
     let mut from = now;
     Value::Array(c.segments.iter().map(|&(until, rate)| {
@@ -308,7 +313,24 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     let horizon = f["pace"]["horizonHours"].as_f64().unwrap_or_else(|| run_hours(supply, config.horizon_days * 24.0));
     let end = now + horizon * HOUR;
     let natural = natural_units_per_hour(supply);
+    let lasting = lasting_units_per_hour(supply);
+    let changes = &supply[0].weight_changes;
     let cap = natural * PACE.burst;
+    // A schedule's own segments, then the recurring pace: what renews at each time, which a
+    // promotion's start or end changes.
+    let then_natural = |own: &[(f64, f64)]| {
+        let mut out = own.to_vec();
+        let from = own.last().map_or(now, |s| s.0);
+        let mut rate = natural;
+        for &(at, m) in changes {
+            let at = now + ((at - now) / HOUR).ceil() * HOUR;
+            if at >= end { break; }
+            if at > from { out.push((at, rate)); }
+            rate *= m;
+        }
+        out.push((end, rate));
+        out
+    };
     let mut search = Search { supply, opts: SimOptions::new(now, horizon, enabled, max_runway), evaluations: 0, exhausted: false, evaluated: Vec::new(), memo: HashMap::new() };
     let legacy = Policy::legacy();
     let current = search.evaluate(&legacy, &[(end, demand)]).unwrap();
@@ -320,6 +342,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
         if let Some(r) = f["pace"][key]["unitsPerHour"].as_f64().filter(|r| r.is_finite() && *r >= 0.0 && *r <= cap) { rates.push(r); }
     }
     rates.push(cap);
+    if !changes.is_empty() { rates.push(lasting); }
     rates.sort_by(f64::total_cmp);
     rates.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
     let mut constants = Vec::new();
@@ -358,7 +381,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     }
     // Search breakpoints at actual quota/credit event hours. A three-segment
     // candidate can front-load benefits and return to the recurring pace.
-    let mut events: Vec<f64> = supply.iter().flat_map(|a| a.reset_at.into_iter().chain(a.credits.iter().copied()).chain(a.known_resets.iter().copied())).filter(|t| t.is_finite() && *t > now && *t < end).map(|t| now + ((t - now) / HOUR).ceil() * HOUR).collect();
+    let mut events: Vec<f64> = supply.iter().flat_map(|a| a.reset_at.into_iter().chain(a.credits.iter().copied()).chain(a.known_resets.iter().copied()).chain(a.weight_changes.iter().map(|c| c.0))).filter(|t| t.is_finite() && *t > now && *t < end).map(|t| now + ((t - now) / HOUR).ceil() * HOUR).collect();
     events.extend(best.run.result.redemptions.iter().map(|r| r.at + HOUR).filter(|t| *t < end));
     events.sort_by(f64::total_cmp);
     events.dedup();
@@ -371,23 +394,25 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     // Nothing renews between the last redemption and the first renewal after
     // it, so the schedule can pause there instead of asking for empty quota.
     if let Some(last) = best.run.result.redemptions.iter().map(|r| r.at).max_by(f64::total_cmp).map(|t| t + HOUR).filter(|t| *t < end) {
-        if let Some(c) = search.evaluate(&policy, &[(last, cap), (end, natural)]) {
+        if let Some(c) = search.evaluate(&policy, &then_natural(&[(last, cap)])) {
             let renewal = c.run.renewals.iter().copied().filter(|t| *t >= last).reduce(f64::min);
             if c.better(&best) { best = c; }
             if let Some(renewal) = renewal.filter(|t| *t > last) {
-                search.improve(&mut best, &policy, &[(last, cap), (renewal, 0.0), (end, natural)]);
+                search.improve(&mut best, &policy, &then_natural(&[(last, cap), (renewal, 0.0)]));
             }
         }
     }
-    for &at in events.iter().take(16) {
+    let ends = changes.iter().map(|c| now + ((c.0 - now) / HOUR).ceil() * HOUR).filter(|t| *t < end);
+    if !changes.is_empty() { search.improve(&mut best, &policy, &then_natural(&[])); }
+    for at in ends.chain(events.iter().copied().take(16)) {
         for &rate in &rates {
-            search.improve(&mut best, &policy, &[(at, rate), (end, natural)]);
+            search.improve(&mut best, &policy, &then_natural(&[(at, rate)]));
         }
     }
     let policy = if first_use { best.policy.starting_windows() } else { best.policy.clone() };
     for pair in events.windows(2).take(8) {
         for &rate in &rates {
-            search.improve(&mut best, &policy, &[(pair[0], cap), (pair[1], rate), (end, natural)]);
+            search.improve(&mut best, &policy, &then_natural(&[(pair[0], cap), (pair[1], rate)]));
         }
     }
     let steady = constants.iter().filter(|c| c.run.value() + EPS >= best.run.value() * (1.0 - PACE.tie)).min_by(|a, b| a.peak().total_cmp(&b.peak())).map(Candidate::peak);
@@ -405,21 +430,53 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     // work allows: always in the last day, and earlier when it takes more than
     // the pool's planning demand to use it all in time.
     let known: Vec<f64> = supply[0].known_resets.iter().copied().filter(|k| *k < end).collect();
+    let announced: Vec<f64> = known.iter().copied().chain(changes.iter().map(|c| c.0)).collect();
     let left: f64 = supply.iter().map(Supply::effective_units_left).sum();
+    let mut burning = false;
     if let Some(&at) = known.first() {
         let usual = f["creditPlan"]["unitsPerHour"].as_f64().unwrap_or(demand).max(demand);
         if left > tolerance && (at - now <= known::NEAR_MS || left / ((at - now) / HOUR) > usual) {
             let until = now + ((at - now) / HOUR).ceil() * HOUR;
-            if let Some(c) = search.evaluate(&policy, &[(until, cap), (end, natural)]) { recommended = c; }
+            if let Some(c) = search.evaluate(&policy, &then_natural(&[(until, cap)])) { recommended = c; burning = true; }
+        }
+    }
+    // Before a promotion ends what is left loses part of its worth, so use more while it runs:
+    // the highest steady pace that does not run out before the end. The search's own answer is
+    // faster still, for the last units, and would leave the provider empty for most of the time.
+    if !changes.is_empty() && !burning {
+        let hour = |t: f64| now + ((t - now) / HOUR).ceil() * HOUR;
+        let starts = changes.iter().take_while(|c| c.1 > 1.0);
+        let floor = starts.clone().fold(natural, |r, c| r * c.1);
+        let from = starts.map(|c| hour(c.0)).last();
+        if let Some(until) = promotion_end(&supply[0]).map(hour).filter(|t| *t < end) {
+            let own: Vec<(f64, f64)> = from.map(|t| (t, natural)).into_iter().collect();
+            let mut at = |rate: f64| {
+                let mut own = own.clone();
+                own.push((until, rate));
+                search.evaluate(&policy, &then_natural(&own))
+            };
+            let lasts = |c: &Candidate| c.run.result.first_outage_at.is_none_or(|t| t >= until);
+            let (mut lo, mut hi) = (floor, floor * PACE.max_factor);
+            recommended = at(lo).unwrap_or(recommended);
+            while lasts(&recommended) && hi - lo > PACE.precision * natural {
+                let mid = (lo + hi) / 2.0;
+                match at(mid) {
+                    Some(c) if lasts(&c) => { recommended = c; lo = mid; }
+                    Some(_) => hi = mid,
+                    None => break,
+                }
+            }
+        } else if from.is_some() {
+            if let Some(c) = search.evaluate(&policy, &then_natural(&[])) { recommended = c; }
         }
     }
     let mut best_view = best.run.view();
-    best_view["segments"] = segments_view(&best, now, cap, &known);
+    best_view["segments"] = segments_view(&best, now, cap, &announced);
     best_view["frontLoad"] = json!(steady.is_none() || best.segments.len() > 1);
     best_view["steadyUnitsPerHour"] = json!(steady);
     best_view["requiredPeakUnitsPerHour"] = json!(best.peak());
     let mut recommended_view = recommended.run.view();
-    recommended_view["segments"] = segments_view(&recommended, now, cap, &known);
+    recommended_view["segments"] = segments_view(&recommended, now, cap, &announced);
     recommended_view["creditsUsedBy"] = json!(recommended.run.result.redemptions.iter().map(|r| r.at).max_by(f64::total_cmp).map(js::iso));
     recommended_view["requiredPeakUnitsPerHour"] = json!(recommended.peak());
     recommended_view["objectiveGapUnits"] = json!(rounded(best.run.value() - recommended.run.value()));
@@ -484,6 +541,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     let mut assumptions = vec!["known general credits only; no future grants", "hourly quota algebra, not measured throughput", "session and model caps constrain the same weekly stock", "requires useful additional work and account scheduling; does not change automation"];
     if first_use { assumptions.push("segmented schedules start each first-use window when it renews; an idle renewed window delays its next renewal"); }
     if !known.is_empty() { assumptions.push("announced resets happen at their announced time; what is left then is lost"); }
+    if !changes.is_empty() { assumptions.push("a promotion starts and ends at its recorded times; the used percent stays and what is left is worth its usual units again after it"); }
     json!({
         "format": FORMAT, "computedAt": js::iso(now), "key": "",
         "horizonHours": horizon, "until": js::iso(end),
@@ -501,7 +559,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
         "recommended": recommended_view,
         "capacityGainUnits": rounded((best.run.value() - current.run.value()).max(0.0)),
         "recommendedGainUnits": rounded((recommended.run.value() - current.run.value()).max(0.0)),
-        "sustainableUnitsPerHour": natural,
+        "sustainableUnitsPerHour": lasting,
         "finiteHorizonUnitsPerHour": recommended.run.value() / horizon,
         "knownCreditsMarginalUnits": rounded(marginal_total),
         "extraWorkNeededUnits": rounded((recommended.run.delivered() - current.run.delivered()).max(0.0)),
@@ -514,12 +572,11 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], config: &ForecastConfig, now: f64, previous: Option<&Value>, policies: &[ResetPolicy], automation: bool) {
-    let replay = replay_samples(samples, &config.weights, accounts);
+    let replay = config.replay(samples, accounts);
     let Some(providers) = doc["providers"].as_object_mut() else { return; };
     for (provider, f) in providers {
         let mut supply = supply_for(accounts, provider, weekly_window_id(provider).unwrap(), &config.weights, true);
-        let known_ahead = config.known_ahead(provider, now);
-        for a in &mut supply { a.known_resets.clone_from(&known_ahead); }
+        config.announce(&mut supply, provider, now);
         if supply.is_empty() || f["state"] == "unknown" || f["stale"] == true || supply.iter().any(|a| a.stale)
             || !(natural_units_per_hour(&supply) * PACE.burst).is_finite() { continue; }
         let policy = policies.iter().find(|p| p.provider == *provider);
@@ -527,7 +584,7 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
         let runway = policy.and_then(|p| p.max_runway_percent).unwrap_or_else(|| default_max_runway_percent(provider));
         let key = js::digest(&json!([FORMAT, supply.iter().map(|a| json!([a.id, a.weight, a.used, a.reset_at, a.period_ms, a.first_use, a.floating, a.refill, a.unmodeled_credits, a.credits.iter().map(|c| if c.is_finite() { Some(*c) } else { None }).collect::<Vec<_>>(), a.stale, a.caps.iter().map(|c| json!([c.used, c.reset_at, c.period_ms, c.floating])).collect::<Vec<_>>()])).collect::<Vec<_>>(), accounts.iter().filter(|a| a["provider"] == *provider).map(|a| json!([a["id"], a["modelCreditCount"]])).collect::<Vec<_>>(), enabled, runway, f["demand"]["unitsPerHour"], (now / HOUR).floor(), f["pace"], config.to_value()]));
         let key = js::digest(&json!([key, f["creditPlan"], "account-lapses/v1"]));
-        let key = if known_ahead.is_empty() { key } else { js::digest(&json!([key, known_ahead])) };
+        let key = announced_key(&supply, key);
         let prev = previous.and_then(|d| d["providers"][provider]["guidance"].as_object());
         if let Some(prev) = prev {
             let at = js::date_parse_value(prev.get("computedAt"));
@@ -553,7 +610,7 @@ mod tests {
     use super::*;
 
     fn account(id: &str, refill: bool, used: f64, reset: f64, credits: Vec<f64>) -> Supply {
-        Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|h| h * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly"), known_resets: Vec::new() }
+        Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|h| h * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly"), known_resets: Vec::new(), weight_changes: Vec::new() }
     }
 
     fn check_ledger(r: &Run) {

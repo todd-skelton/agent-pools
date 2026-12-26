@@ -270,7 +270,7 @@ readings suppress guidance, and disabled automation prevents credit use in candi
 
 A provider sometimes announces that it will reset everyone's usage at a certain time. What is left of
 the quota then is lost, so record it and the forecast has the quota used first. On the dashboard,
-**Known resets** takes the provider, the latest time announced, its time zone and a note; or send the
+**Announcements** takes the provider, the latest time announced, its time zone and a note; or send the
 service's own write (as for `/api/work`; `GET` lists them):
 
 ```json
@@ -295,6 +295,35 @@ write starts a refresh, which rebuilds the forecast (`pool-core/src/forecast/kno
 - An announcement is a latest time. When, in the last 24 hours before it, most of the provider's running
   weekly windows start again before they were due, the reset has landed (`status: landed`) and the burn ends.
   At `at` it ends in any case; if the reset is late, record the new time.
+
+#### Promotions
+
+A provider sometimes gives more usage for a while, such as twice the usual limits over the holidays.
+Then the same work moves the used percent half as far: without a record of it, demand reads too low
+until some days after the promotion, and quota looks worth more work than it is. Record it on the
+dashboard under **Announcements**, or with the service's own write:
+
+```json
+POST /api/promotions
+{ "provider": "claude", "from": "2026-12-21T11:00:00-08:00", "until": "2027-01-03T16:00:00-08:00", "factor": 2, "note": "holiday usage" }
+{ "id": "claude@2026-12-21T19:00:00.000Z", "remove": true }
+```
+
+Both times need their offset from UTC. `from` may be past; `until` must be within 90 days. Recording the
+same provider and `from` again replaces the entry, for a promotion that ends early or is extended. The
+list is `state/promotions.json` (`pool-core/src/forecast/promo.rs`). Keep an ended promotion on it for as
+long as the usage measured under it is read (the value report's `analysisDays`).
+
+- Quota units stay normal-rate units. A percent used while a factor of 2 runs counts double in the demand
+  and in the value report's `quotaUnitsUsed`, `usdPerAccountWeek` and model fits, so they compare across it.
+- `remainingUnits`, `weightedAccounts` and `naturalUnitsPerHour` are what the quota is worth now, so they
+  double too. `sustainableUnitsPerHour` is the pace that lasts after the promotion.
+- Every simulation gives what is left its usual worth again at `until`; the used percent stays. The
+  difference counts as waste. The recommended schedule is the highest steady pace that does not run out
+  before the end, then the usual pace.
+- Running short after the end does not put the provider in `conserve` before it: what is saved is worth
+  less by then, and demand is measured anew.
+- `providers.<provider>.promotions` in `/api/capacity` lists those running or ahead.
 
 `shadow/src/dash/` is `dashboard.html` on Corten: `model.rs` ports its pure functions of `S`
 (`/api/status`), `V` (`/api/value`) and `NOW` (names kept, so the two read side by side),

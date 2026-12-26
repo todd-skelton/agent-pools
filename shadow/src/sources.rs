@@ -41,7 +41,7 @@ impl Install {
         &self.root
     }
 
-    fn path(&self, rel: &str) -> PathBuf {
+    pub fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
 

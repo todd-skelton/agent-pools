@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 pub mod guidance;
 pub mod history;
 pub mod known;
+pub mod promo;
 mod dispatch;
 
 /// Keep shortage projections separate from time-limited reset dispatch decisions.
@@ -31,6 +32,7 @@ pub fn build_guided_forecast(
     let config = &ForecastConfig { known_resets: ahead, ..config.clone() };
     let mut doc = build_forecast(accounts, samples, config, now, previous, policies, automation);
     known::publish(&mut doc, &config.known_resets, &landed);
+    promo::publish(&mut doc, &config.promotions, now);
     guidance::enrich(&mut doc, accounts, samples, config, now, previous, policies, automation);
     dispatch::apply(&mut doc, accounts, now);
     known::favor(&mut doc, now);
@@ -99,6 +101,8 @@ macro_rules! forecast_config {
             pub mode: String,
             /// Announced resets still ahead (`known`), from the owner's list, not `install.json`.
             pub known_resets: Vec<known::KnownReset>,
+            /// Usage promotions (`promo`), from the owner's list too.
+            pub promotions: Vec<promo::Promotion>,
         }
 
         /// Numeric settings in `DEFAULTS` order: key, default, upper bound.
@@ -122,7 +126,7 @@ macro_rules! forecast_config {
 
         impl Default for ForecastConfig {
             fn default() -> Self {
-                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into(), known_resets: Vec::new() }
+                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into(), known_resets: Vec::new(), promotions: Vec::new() }
             }
         }
     };
@@ -165,6 +169,30 @@ impl ForecastConfig {
     fn known_ahead(&self, provider: &str, now: f64) -> Vec<f64> {
         let mut out: Vec<f64> = self.known_resets.iter().filter(|r| r.provider == provider && r.at > now).map(|r| r.at).collect();
         out.sort_by(f64::total_cmp);
+        out
+    }
+
+    /// Tells a provider's accounts what the owner recorded for it: announced resets, and what a
+    /// promotion makes their quota worth now and later.
+    fn announce(&self, supply: &mut [Supply], provider: &str, now: f64) {
+        let known_ahead = self.known_ahead(provider, now);
+        let factor = promo::factor(&self.promotions, provider, now);
+        let changes = promo::changes(&self.promotions, provider, now);
+        for a in supply {
+            a.known_resets.clone_from(&known_ahead);
+            a.weight *= factor;
+            a.weight_changes.clone_from(&changes);
+        }
+    }
+
+    /// [`replay_samples`], with use measured under a promotion in normal-rate units.
+    fn replay(&self, samples: &[Value], accounts: &[Value]) -> Replay {
+        let mut out = replay_samples(samples, &self.weights, accounts);
+        if !self.promotions.is_empty() {
+            for e in &mut out.events {
+                if let Some(p) = &e.provider { e.units *= promo::factor(&self.promotions, p, e.at); }
+            }
+        }
         out
     }
 }
@@ -600,9 +628,22 @@ pub struct Supply {
     pub label: Value,
     /// Announced resets of the whole provider still ahead, soonest first.
     pub known_resets: Vec<f64>,
+    /// When a promotion starts or ends, soonest first, and by what `weight` is multiplied then.
+    /// `weight` is already the current one.
+    pub weight_changes: Vec<(f64, f64)>,
 }
 
 impl Supply {
+    /// Applies the weight changes due at `t`. The used percent stays, so what is left is worth
+    /// that much more or less. Answers the units lost: usable, and nominal (without caps).
+    fn reweigh(&mut self, t: f64) -> Option<(f64, f64)> {
+        let due = self.weight_changes.iter().take_while(|(at, _)| *at <= t).count();
+        if due == 0 { return None; }
+        let before = (self.effective_units_left(), self.units_left());
+        for (_, m) in self.weight_changes.drain(..due) { self.weight *= m; }
+        Some((before.0 - self.effective_units_left(), before.1 - self.units_left()))
+    }
+
     /// Whether an announced reset is due at `t`; it is then taken off the list.
     fn known_reset_due(&mut self, t: f64) -> bool {
         let due = self.known_resets.iter().take_while(|k| **k <= t).count();
@@ -772,6 +813,7 @@ pub fn supply_for(
                     .cloned()
                     .unwrap_or(Value::Null),
                 known_resets: Vec::new(),
+                weight_changes: Vec::new(),
             })
         })
         .collect()
@@ -841,8 +883,9 @@ pub struct SimResult {
     pub remaining_units: f64,
     pub credit_units_left: f64,
     pub outage_hours: f64,
-    /// Those of `outage_hours` in the last 24 hours before an announced reset.
-    pub outage_hours_near_known: f64,
+    /// Those of `outage_hours` in the last 24 hours before an announced reset, or after a running
+    /// promotion ends: they call for no saving now.
+    pub outage_hours_excused: f64,
     pub first_outage_at: Option<f64>,
     pub expiring_units: f64,
     pub credits_used: f64,
@@ -959,6 +1002,8 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
     let mut pending: Vec<f64> = o.grants.to_vec();
     js::sort_by(&mut pending, |x, y| x - y);
     let mut r = SimResult::default();
+    // Quota saved for after a promotion is worth less there, and by then the demand is measured anew.
+    let promotion_end = accts.iter().find_map(promotion_end);
     let max_runway = o.max_runway_percent;
     let runway_ok = |a: &Supply, t: f64, rate: f64| -> bool {
         if a.holds_credit(t) {
@@ -988,6 +1033,7 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
     while h < o.horizon_hours {
         let t = now + h * HOUR;
         for a in accts.iter_mut() {
+            if let Some((lost, _)) = a.reweigh(t) { r.expiring_units += js::max([0.0, lost]); }
             for cap in &mut a.caps {
                 while let Some(reset) = cap.reset_at.filter(|r| *r <= t) {
                     cap.used = 0.0;
@@ -1108,8 +1154,8 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
         if need > 1e-12 {
             r.unmet_units += need;
             r.outage_hours += 1.0;
-            if accts.iter().any(|a| a.known_resets.first().is_some_and(|k| k - t <= known::NEAR_MS)) {
-                r.outage_hours_near_known += 1.0;
+            if accts.iter().any(|a| a.known_resets.first().is_some_and(|k| k - t <= known::NEAR_MS)) || promotion_end.is_some_and(|e| t >= e) {
+                r.outage_hours_excused += 1.0;
             }
             r.first_outage_at.get_or_insert(t);
         }
@@ -1134,6 +1180,18 @@ fn natural_units_per_hour(supply: &[Supply]) -> f64 {
     supply
         .iter()
         .fold(0.0, |s, a| s + a.weight / (a.period_ms / HOUR))
+}
+
+/// When what is left becomes worth less, as a promotion ends.
+fn promotion_end(a: &Supply) -> Option<f64> {
+    a.weight_changes.iter().find(|(_, m)| *m < 1.0).map(|(t, _)| *t)
+}
+
+/// The same once every promotion on record is over.
+fn lasting_units_per_hour(supply: &[Supply]) -> f64 {
+    supply
+        .iter()
+        .fold(0.0, |s, a| s + a.weight_changes.iter().fold(a.weight, |w, (_, m)| w * m) / (a.period_ms / HOUR))
 }
 
 fn run_hours(supply: &[Supply], horizon_hours: f64) -> f64 {
@@ -1681,7 +1739,7 @@ fn pace_plan(
                 lo = mid;
             }
         }
-        Some((from, js::max([hi, natural])))
+        Some((from, js::max([hi, lasting_units_per_hour(supply)])))
     });
     Some(PacePlan {
         horizon_hours: run,
@@ -1727,9 +1785,15 @@ pub fn pace_key(supply: &[Supply], max_runway_percent: f64) -> String {
         js::number_value(max_runway_percent),
         rows
     ]));
-    match supply.first().map(|a| &a.known_resets).filter(|k| !k.is_empty()) {
-        Some(known) => js::digest(&json!([key, known])),
-        None => key,
+    announced_key(supply, key)
+}
+
+/// A reuse key with the announced resets and weight changes in it, when there are any.
+fn announced_key(supply: &[Supply], key: String) -> String {
+    match supply.first().map(|a| (&a.known_resets, &a.weight_changes)) {
+        Some((known, changes)) if !changes.is_empty() => js::digest(&json!([key, known, changes])),
+        Some((known, _)) if !known.is_empty() => js::digest(&json!([key, known])),
+        _ => key,
     }
 }
 
@@ -1984,8 +2048,7 @@ fn forecast_class(
     full: bool,
 ) -> Map<String, Value> {
     let mut supply = supply_for(accounts, provider, window, &config.weights, semantic_weekly);
-    let known_ahead = config.known_ahead(provider, now);
-    for a in &mut supply { a.known_resets.clone_from(&known_ahead); }
+    config.announce(&mut supply, provider, now);
     let supply = supply;
     let replay_window = forecast_replay_window(provider, window, semantic_weekly);
     let roster: Vec<String> = supply.iter().map(|a| a.id.clone()).collect();
@@ -2168,9 +2231,10 @@ fn forecast_class(
     let m = Measures {
         unknown,
         exhausted_now,
-        // Running short just before everything is reset is the quota being used, not a shortage.
-        outage: base.outage_hours - base.outage_hours_near_known,
-        outage_at_margin: at_margin.outage_hours - at_margin.outage_hours_near_known,
+        // Running short just before everything is reset is the quota being used, not a shortage;
+        // running short once a promotion is over does not call for saving while it runs.
+        outage: base.outage_hours - base.outage_hours_excused,
+        outage_at_margin: at_margin.outage_hours - at_margin.outage_hours_excused,
         wasted: base.wasted_units,
         wasted_at_margin: at_margin.wasted_units,
     };
@@ -2470,7 +2534,7 @@ pub fn build_forecast(
     reset_policies: &[ResetPolicy],
     reset_automation: bool,
 ) -> Value {
-    let replay = replay_samples(samples, &config.weights, accounts);
+    let replay = config.replay(samples, accounts);
     let basis = plan_weight::roster_basis(accounts);
     // Do not carry pace, decisions, or dwell history across incompatible unit systems.
     let previous = previous.filter(|p| p.get("planWeightBasis") == basis.as_ref());

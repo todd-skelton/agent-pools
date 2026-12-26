@@ -68,6 +68,7 @@ fn only_an_account_on_a_window_that_is_not_weekly_carries_a_window_check() {
             prices: &Value::Null,
             config: &config,
             weights: &Map::new(),
+            promotions: &[],
             forecast: None,
             registry: None,
             now: NOW,
