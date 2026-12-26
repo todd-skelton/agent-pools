@@ -188,8 +188,8 @@ if ($Action -eq 'Check') {
 # Keep each physical line with its original terminator. The scanner only needs
 # locations, not decoded TOML values; unknown settings are never serialized.
 function Get-Layout($Lines) {
-  $layout = @{ first=-1; last=-1; provider=-1; foreign=$false }
-  $inBlock = $false; $table = ''; $multi = ''; $depth = 0
+  $layout = @{ first=-1; last=-1; provider=-1; foreign=$false; kept=[Collections.Generic.List[string]]::new() }
+  $inBlock = $false; $theirs = $false; $table = ''; $multi = ''; $depth = 0
   $part = '(?:model_providers|"model_providers"|''model_providers'')'
   $pool = '(?:agent_pools|"agent_pools"|''agent_pools'')'
   for ($i = 0; $i -lt $Lines.Count; $i++) {
@@ -197,7 +197,7 @@ function Get-Layout($Lines) {
     if (-not $multi -and $depth -eq 0) {
       if ($line -ceq $begin) {
         if ($layout.first -ge 0) { throw 'Duplicate managed block marker.' }
-        $layout.first = $i; $inBlock = $true; continue
+        $layout.first = $i; $inBlock = $true; $theirs = $false; continue
       }
       if ($line -ceq $end) {
         if (-not $inBlock) { throw 'Unexpected managed block end marker.' }
@@ -205,7 +205,9 @@ function Get-Layout($Lines) {
       }
       if ($line -cmatch '^\s*\[') {
         $table = $line
-        if (-not $inBlock -and $line -cmatch "^\s*\[+\s*$part\s*\.\s*$pool\s*[\].]") { $layout.foreign = $true }
+        $own = $line -cmatch "^\s*\[+\s*$part\s*\.\s*$pool\s*[\].]"
+        if ($own -and -not $inBlock) { $layout.foreign = $true }
+        $theirs = -not $own
       } elseif (-not $inBlock) {
         if ((-not $table -and $line -cmatch "^\s*$part\s*\.\s*$pool\s*[.=]") -or
             ($table -cmatch "^\s*\[\s*$part\s*\]" -and $line -cmatch "^\s*$pool\s*[.=]")) { $layout.foreign = $true }
@@ -216,6 +218,8 @@ function Get-Layout($Lines) {
         }
       }
     }
+    # Codex adds a table (`codex mcp add`) after the last one, before the end marker: not ours to replace.
+    if ($inBlock -and $theirs) { $layout.kept.Add($Lines[$i]) }
     # Consume quoted strings and comments before counting array/inline-table
     # delimiters. In a multiline basic string a backslash escapes the next char.
     for ($j=0; $j -lt $line.Length; $j++) {
@@ -308,6 +312,7 @@ if ($state.managesDefault -and ($layout.provider -lt 0 -or
 }
 if ($layout.first -ge 0) {
   $lines.RemoveRange($layout.first, $layout.last-$layout.first+1)
+  $lines.InsertRange($layout.first, $layout.kept)
   if ($state.addedNewline -and $layout.first -eq $lines.Count -and $lines.Count) {
     $lines[$lines.Count-1] = $lines[$lines.Count-1].TrimEnd([char[]]@([char]13,[char]10))
   }

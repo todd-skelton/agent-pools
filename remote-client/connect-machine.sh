@@ -242,6 +242,7 @@ end = "# <<< agent-pools machine <<<"
 selection = 'model_provider = "agent_pools"'
 quote = r'''(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))'''
 keypart = re.compile(quote)
+header_line = re.compile(r"^\s*\[{1,2}\s*(.*?)\s*\]{1,2}\s*(?:#.*)?$")
 
 def fail(msg):
     sys.exit(msg)
@@ -315,7 +316,7 @@ def scan(lines):
         if not multi and depth == 0:
             if s in (begin, end):
                 markers.append((i, s))
-            header = re.match(r"^\s*\[{1,2}\s*(.*?)\s*\]{1,2}\s*(?:#.*)?$", s)
+            header = header_line.match(s)
             if header:
                 table = unquote_path(header[1]) or ("?",)
                 foreign |= table[:2] == ("model_providers", "agent_pools")
@@ -333,6 +334,18 @@ def scan(lines):
     if len(defaults) > 1:
         fail("Duplicate model_provider; no changes made.")
     return markers, defaults, foreign
+
+def others(block):
+    # Codex adds a table (`codex mcp add`) after the last one, before the end marker: not ours to replace.
+    multi, depth, mine, kept = "", 0, True, []
+    for line in block:
+        header = header_line.match(line.rstrip("\r\n")) if not multi and depth == 0 else None
+        if header:
+            mine = unquote_path(header[1])[:2] == ("model_providers", "agent_pools")
+        if not mine:
+            kept.append(line)
+        multi, depth = lexical(line, multi, depth)
+    return kept
 
 with meta.open(encoding="utf-8") as f:
     machine = json.load(f)
@@ -352,9 +365,10 @@ if markers:
     if not (state and len(markers) == 2 and [x[1] for x in markers] == [begin, end]):
         fail("Unowned or malformed managed block; no changes made.")
     start, stop = markers[0][0], markers[1][0]
-    del lines[start:stop + 1]
+    kept = others(lines[start + 1:stop])
+    lines[start:stop + 1] = kept
     # Only the separator before the marker may not have existed before install.
-    if state["pad"] and start and lines[start-1].endswith(state["pad"]):
+    if state["pad"] and start and not kept and lines[start-1].endswith(state["pad"]):
         lines[start-1] = lines[start-1][:-len(state["pad"])]
 elif state:
     fail("Managed block missing; no changes made.")
