@@ -112,6 +112,12 @@ pub(super) fn changes(list: &[Promotion], provider: &str, now: f64) -> Vec<(f64,
     }).collect()
 }
 
+/// Whether a provider's published forecast has a promotion running at `now`.
+pub fn running(provider: &Value, now: f64) -> bool {
+    let time = |p: &Value, k| js::date_parse_value(p.get(k));
+    js::values(provider.get("promotions")).into_iter().any(|p| time(p, "from") <= now && now < time(p, "until"))
+}
+
 /// Lists those running or ahead on their providers in a built forecast.
 pub(super) fn publish(doc: &mut Value, list: &[Promotion], now: f64) {
     for p in list.iter().filter(|p| p.until > now) {
