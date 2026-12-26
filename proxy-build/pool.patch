@@ -10184,10 +10184,10 @@ index 0000000000000000000000000000000000000000..ce2b6e46a82fde355b5742aa58c8d0e2
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_image_limits.go b/internal/translator/claude/openai/responses/claude_image_limits.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac535c5abcaa
+index 0000000000000000000000000000000000000000..9ac302b935c757fd005ddf095803d54cc2f7de9b
 --- /dev/null
 +++ b/internal/translator/claude/openai/responses/claude_image_limits.go
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,199 @@
 +package responses
 +
 +import (
@@ -10215,7 +10215,7 @@ index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac53
 +	// count, so one tall screenshot ends a thread once enough others follow it.
 +	claudeMaxImageSide = 3000
 +	// Anthropic's limit for one image, base64-encoded.
-+	claudeMaxImageBase64 = 10 * 1000 * 1000
++	claudeMaxImageBase64 = 10 << 20
 +	// Larger images are passed on as they are instead of decoded: 8000x8000
 +	// takes 256 MB as RGBA.
 +	claudeMaxDecodedPixels = 8000 * 8000
@@ -10223,14 +10223,21 @@ index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac53
 +)
 +
 +// claudeBase64ImagePart builds a Claude image block, with the image shrunk to
-+// claudeMaxImageSide when a side exceeds it.
++// claudeMaxImageSide when a side exceeds it, and to claudeMaxImageBase64. One
++// that cannot be brought under the latter is left out with a note: Anthropic
++// refuses every request that has it, so it would end the thread, compaction
++// included.
 +//
-+// The limit applies whatever the number of images: shrinking only past 20 would
++// The limit on a side applies whatever the number of images: shrinking only past 20 would
 +// change earlier images' bytes when the 21st arrives and lose the thread's
 +// prompt cache. Claude downsizes images to at most 2576 px itself, so the model
 +// sees no less.
 +func claudeBase64ImagePart(mediaType, data string) []byte {
 +	mediaType, data = fitClaudeImage(mediaType, data)
++	if len(data) > claudeMaxImageBase64 {
++		log.Warnf("claude image limits: left out an image of %d base64 bytes", len(data))
++		return []byte(`{"type":"text","text":"[An image was left out here: it is over the 10 MB limit and could not be shrunk. Save it smaller, or as JPEG, to view it.]"}`)
++	}
 +	part := []byte(`{"type":"image","source":{"type":"base64","media_type":"","data":""}}`)
 +	part, _ = sjson.SetBytes(part, "source.media_type", mediaType)
 +	part, _ = sjson.SetBytes(part, "source.data", data)
@@ -10241,7 +10248,7 @@ index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac53
 +func fitClaudeImage(mediaType, data string) (string, string) {
 +	// Reads only the header.
 +	config, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
-+	if err != nil || max(config.Width, config.Height) <= claudeMaxImageSide {
++	if err != nil || (max(config.Width, config.Height) <= claudeMaxImageSide && len(data) <= claudeMaxImageBase64) {
 +		return mediaType, data
 +	}
 +	if int64(config.Width)*int64(config.Height) > claudeMaxDecodedPixels {
@@ -10294,20 +10301,28 @@ index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac53
 +		if base64.StdEncoding.EncodedLen(out.Len()) <= claudeMaxImageBase64 {
 +			return claudeImage{"image/png", base64.StdEncoding.EncodeToString(out.Bytes())}, nil
 +		}
-+		// A photo that came as WebP can outgrow the size limit as PNG.
++		// A photo or a dense sheet is over the size limit as PNG. JPEG has no
++		// transparency, which would turn black.
++		flat := image.NewRGBA(dst.Bounds())
++		draw.Draw(flat, flat.Bounds(), image.White, image.Point{}, draw.Src)
++		draw.Draw(flat, flat.Bounds(), dst, image.Point{}, draw.Over)
++		dst = flat
++	}
++	size := 0
++	for _, quality := range []int{90, 75, 60, 40} {
 +		out.Reset()
++		if err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: quality}); err != nil {
++			return claudeImage{}, err
++		}
++		encoded := out.Bytes()
++		if format == "jpeg" {
++			encoded = withJPEGExif(encoded, raw)
++		}
++		if size = base64.StdEncoding.EncodedLen(len(encoded)); size <= claudeMaxImageBase64 {
++			return claudeImage{"image/jpeg", base64.StdEncoding.EncodeToString(encoded)}, nil
++		}
 +	}
-+	if err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 90}); err != nil {
-+		return claudeImage{}, err
-+	}
-+	encoded := out.Bytes()
-+	if format == "jpeg" {
-+		encoded = withJPEGExif(encoded, raw)
-+	}
-+	if size := base64.StdEncoding.EncodedLen(len(encoded)); size > claudeMaxImageBase64 {
-+		return claudeImage{}, fmt.Errorf("%d base64 bytes after shrinking", size)
-+	}
-+	return claudeImage{"image/jpeg", base64.StdEncoding.EncodeToString(encoded)}, nil
++	return claudeImage{}, fmt.Errorf("%d base64 bytes after shrinking", size)
 +}
 +
 +// withJPEGExif carries the original's Exif segment, which holds a photo's
@@ -10374,10 +10389,10 @@ index 0000000000000000000000000000000000000000..43d810ec8fa6b7234eda7bac4347ac53
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_image_limits_test.go b/internal/translator/claude/openai/responses/claude_image_limits_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f8e99f010be95c102c3056776d42eca71fa05cb
+index 0000000000000000000000000000000000000000..4be4cba14d4cc91bb37843e592d6d423d1887aa6
 --- /dev/null
 +++ b/internal/translator/claude/openai/responses/claude_image_limits_test.go
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,210 @@
 +package responses
 +
 +import (
@@ -10391,6 +10406,7 @@ index 0000000000000000000000000000000000000000..4f8e99f010be95c102c3056776d42eca
 +	"image/gif"
 +	"image/jpeg"
 +	"image/png"
++	"math/rand"
 +	"strings"
 +	"testing"
 +
@@ -10524,6 +10540,67 @@ index 0000000000000000000000000000000000000000..4f8e99f010be95c102c3056776d42eca
 +	}
 +	if _, ok := cache.get(key(1)); !ok {
 +		t.Fatal("the recently used entry was evicted")
++	}
++}
++
++// limitTestNoise is a transparent-cornered PNG that compression cannot help.
++func limitTestNoise(t *testing.T, width, height int) string {
++	t.Helper()
++	img := image.NewNRGBA(image.Rect(0, 0, width, height))
++	rand.New(rand.NewSource(1)).Read(img.Pix)
++	for i := 3; i < len(img.Pix); i += 4 {
++		img.Pix[i] = 255
++	}
++	for y := range height / 10 {
++		for x := range width / 10 {
++			img.SetNRGBA(x, y, color.NRGBA{})
++		}
++	}
++	var out bytes.Buffer
++	if err := png.Encode(&out, img); err != nil {
++		t.Fatal(err)
++	}
++	return base64.StdEncoding.EncodeToString(out.Bytes())
++}
++
++// The shape that ended a Codex thread: a contact sheet of a permitted size in
++// pixels but not in bytes, which each later turn and compaction sent again.
++func TestConvertOpenAIResponsesRequestToClaude_FitsImagesOverTheByteLimit(t *testing.T) {
++	heavy := limitTestNoise(t, 1800, 1700)
++	if len(heavy) <= 10<<20 {
++		t.Fatalf("the test image is only %d base64 bytes", len(heavy))
++	}
++	url := "data:image/png;base64,"
++	raw, _ := json.Marshal(map[string]any{"input": []any{
++		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_image", "image_url": url + heavy}}},
++		map[string]any{"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{}"},
++		map[string]any{"type": "function_call_output", "call_id": "c1", "output": []any{
++			map[string]any{"type": "input_image", "image_url": url + heavy},
++			// Unreadable, so it cannot be shrunk.
++			map[string]any{"type": "input_image", "image_url": url + strings.Repeat("AAAA", 3<<20)},
++		}},
++	}})
++	out := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", raw, true)
++	for _, path := range []string{"messages.0.content.0", "messages.2.content.0.content.0"} {
++		source := gjson.GetBytes(out, path+".source")
++		data := source.Get("data").String()
++		if len(data) == 0 || len(data) > 10<<20 {
++			t.Fatalf("%s: %d base64 bytes, over Anthropic's 10 MB", path, len(data))
++		}
++		img, format := decodeLimitTestImage(t, data)
++		if source.Get("media_type").String() != "image/"+format || img.Bounds().Size() != (image.Point{X: 1800, Y: 1700}) {
++			t.Fatalf("%s: %s holding %s %v", path, source.Get("media_type"), format, img.Bounds())
++		}
++		if r, g, b, _ := img.At(20, 20).RGBA(); min(r, g, b)>>8 < 240 {
++			t.Fatalf("%s: a transparent corner became %v, want white", path, img.At(20, 20))
++		}
++	}
++	left := gjson.GetBytes(out, "messages.2.content.0.content.1")
++	if left.Get("type").String() != "text" || !strings.Contains(left.Get("text").String(), "10 MB") {
++		t.Fatalf("an image that cannot be fitted is %.200s, want a note in its place", left.Raw)
++	}
++	if again := ConvertOpenAIResponsesRequestToClaude("claude-opus-5-6", raw, true); !bytes.Equal(again, out) {
++		t.Fatal("the same history converted differently, which loses the prompt cache")
 +	}
 +}
 diff --git a/internal/translator/claude/openai/responses/claude_openai-responses_mid_system_test.go b/internal/translator/claude/openai/responses/claude_openai-responses_mid_system_test.go
