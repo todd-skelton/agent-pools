@@ -1113,7 +1113,7 @@ llvm-mingw (`<install>\build`).
    images are kept in a 64 MB cache, since Codex resends the history every turn. An image that
    cannot be read is sent as it is. Claude's own clients are not affected. This adds
    `golang.org/x/image` to the proxy's modules.
-   7.2.158-pool.63 (not deployed) lets Claude models in Codex load MCP and app tools on demand, as
+   7.2.158-pool.63 (2026-12-25) lets Claude models in Codex load MCP and app tools on demand, as
    GPT models do. Codex defers those tools only for a model whose catalog entry has
    `supports_search_tool`, which the proxy's Codex catalog now sets when every provider of the
    model is Claude. Codex then declares a client-run `tool_search`; the proxy gives Claude a tool
@@ -1124,6 +1124,10 @@ llvm-mingw (`<install>\build`).
    refers to; without it the first search lost the whole prompt cache. A tool result whose call
    is no longer in the history is sent as text. Quota fallback accepts requests with a
    client-run search. Tools found before a compaction have to be searched for again.
+   7.2.158-pool.64 (2026-12-26) also fits an image that is over Anthropic's 10 MB (base64) but within
+   3000 px, as a dense PNG sheet can be: pool.62 passed it on, and every later turn of the Codex
+   thread got 400, compaction included. It is re-encoded at its size, as JPEG on white when PNG
+   stays too large. An image that cannot be fitted is replaced by a note to the model.
 2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
    `build\candidate.exe`.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
