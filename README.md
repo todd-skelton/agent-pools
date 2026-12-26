@@ -270,7 +270,7 @@ readings suppress guidance, and disabled automation prevents credit use in candi
 
 A provider sometimes announces that it will reset everyone's usage at a certain time. What is left of
 the quota then is lost, so record it and the forecast has the quota used first. On the dashboard,
-**Known resets** takes the provider, the latest time announced, its time zone and a note; or send the
+**Announcements** takes the provider, the latest time announced, its time zone and a note; or send the
 service's own write (as for `/api/work`; `GET` lists them):
 
 ```json
@@ -301,7 +301,7 @@ write starts a refresh, which rebuilds the forecast (`pool-core/src/forecast/kno
 A provider sometimes gives more usage for a while, such as twice the usual limits over the holidays.
 Then the same work moves the used percent half as far: without a record of it, demand reads too low
 until some days after the promotion, and quota looks worth more work than it is. Record it on the
-dashboard under **Resets and promotions**, or with the service's own write:
+dashboard under **Announcements**, or with the service's own write:
 
 ```json
 POST /api/promotions

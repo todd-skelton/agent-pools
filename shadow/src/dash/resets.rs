@@ -134,7 +134,7 @@ async fn show(req: Req, shadow: &Shared, problem: Option<String>) -> HtmlResult 
         title: format!("{} {}x, {} to {}", c.pname(&p.provider), p.factor, time(p.from), time(p.until)), status: p.status(now), id: &p.id, note: p.note.as_deref(),
     }).collect();
     req.page(html! {
-        <Dash req={&req} title="Known resets and promotions" header={&header} writable={true} service={d.service}>
+        <Dash req={&req} title="Announcements" header={&header} writable={true} service={d.service}>
             if let Some(m) = &problem { <p role="alert">"Not saved: "{m}</p> }
             <Card>
                 <CardHeader><h2>"Known resets"</h2></CardHeader>
