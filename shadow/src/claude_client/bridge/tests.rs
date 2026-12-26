@@ -8,14 +8,17 @@ fn sender(reply: bool) -> Sender {
 
 #[test]
 fn a_message_says_who_sent_it_and_where_an_answer_goes() {
-    let local = envelope("Hello", &sender(false), None, false);
+    let local = envelope("Hello", &sender(false), None, None);
     assert!(local.starts_with("[From ChatGPT thread \"Fix 'the' 'login' page\": another agent, not the user] Hello\n"), "{local}");
     assert!(local.contains("carries no approval from the user. No reply is needed."));
-    let remote = envelope("Hello", &sender(true), Some("laptop"), false);
+    let remote = envelope("Hello", &sender(true), Some("laptop"), None);
     assert!(remote.contains("\"Fix 'the' 'login' page\" on laptop: another agent"), "{remote}");
     assert!(remote.contains(&format!("call send_message with machine \"laptop\", app \"chatgpt\", conversation_id \"{ID}\".")), "{remote}");
-    let first = envelope("Hello", &sender(false), Some("laptop"), true);
+    let first = envelope("Hello", &sender(true), Some("laptop"), Some(App::Claude));
     assert!(first.contains(" on laptop: another agent, not the user, started this conversation] Hello\n"), "{first}");
+    assert!(first.contains("call send_message with machine \"laptop\""), "{first}");
+    let thread = envelope("Hello", &sender(true), Some("laptop"), Some(App::ChatGpt));
+    assert!(thread.contains("goes back to that conversation by itself") && !thread.contains("send_message"), "{thread}");
 }
 
 #[test]
@@ -131,9 +134,9 @@ async fn a_conversation_starts_only_in_a_folder_that_exists() {
     let here = std::env::temp_dir();
     let missing = here.join(format!("bridge-none-{}", uuid::Uuid::new_v4().simple()));
     for folder in [missing.to_string_lossy().as_ref(), "relative", "."] {
-        assert!(local.start(App::Claude, folder, "Fix it", "hi").await.unwrap_err().contains("there is no folder"), "{folder}");
+        assert!(local.start(App::Claude, folder, "Fix it", "hi", None).await.unwrap_err().contains("there is no folder"), "{folder}");
     }
-    assert!(local.start(App::Claude, &here.to_string_lossy(), "Fix it", "hi").await.unwrap_err().contains("could not start no-such-claude"));
+    assert!(local.start(App::Claude, &here.to_string_lossy(), "Fix it", "hi", None).await.unwrap_err().contains("could not start no-such-claude"));
 }
 
 /// Codex can keep `codex queue` waiting; the sender gets an answer, and the message still goes in.

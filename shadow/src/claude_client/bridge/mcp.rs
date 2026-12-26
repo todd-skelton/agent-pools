@@ -103,7 +103,7 @@ fn tools() -> Value {
                     "folder": { "type": "string", "description": "Full path of an existing folder on that computer to work in. list_conversations shows the folders in use there. Claude starts only in a folder its user has trusted." },
                     "title": { "type": "string", "minLength": 1, "description": "A few words the user will know it by in the app; 60 characters at most are kept." },
                     "message": { "type": "string", "minLength": 1, "maxLength": MAX_MESSAGE, "description": "The task, in plain text. The new conversation sees none of this one, so include the goal, what it may change, and how to check the result." },
-                    "expects_reply": { "type": "boolean", "description": "True to have it report back when it is done. The report arrives later as a new message here; do not poll for it." }
+                    "expects_reply": { "type": "boolean", "description": "True to have it report back when it is done: a Codex thread's final message, or a message the Claude session sends. It arrives later as a new message here; do not poll for it." }
                 },
                 "required": ["app", "folder", "title", "message"],
                 "additionalProperties": false

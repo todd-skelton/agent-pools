@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use super::{App, Sender, Settings, title};
+use super::{App, Reply, Sender, Settings, title};
 use crate::live::machine::hide_window;
 
 const COMMAND: Duration = Duration::from_secs(30);
@@ -103,18 +103,74 @@ impl Local {
 
     /// A new conversation in `folder`, with this machine's own settings and permissions. Answers when
     /// its first turn has begun, not when it is done.
-    pub(super) async fn start(&self, app: App, folder: &str, name: &str, text: &str) -> Result<Value, String> {
+    pub(super) async fn start(&self, app: App, folder: &str, name: &str, text: &str, reply: Option<Reply>) -> Result<Value, String> {
         if !Path::new(folder).is_absolute() || !Path::new(folder).is_dir() {
             return Err(format!("there is no folder {folder} on that computer; give the full path of one that exists, such as a folder list_conversations shows there"));
         }
         let (id, status, note) = match app {
             App::Claude => (self.new_session(folder, name, text).await?, "started", "It runs in the background with that computer's permission settings, and waits there if it needs an approval. `claude agents` there shows it."),
-            App::ChatGpt => match self.new_thread(folder, name, text).await? {
+            App::ChatGpt => match self.new_thread(NewThread { folder: folder.into(), name: name.into(), text: text.into(), reply }).await? {
                 (id, true) => (Some(id), "started", "It runs with that computer's permission settings; whatever needs an approval is declined, as nobody is there to ask. The ChatGPT app there lists it."),
                 (id, false) => (Some(id), "starting", "Codex is slow and has not begun the work yet. It keeps trying, so do not start another."),
             },
         };
         Ok(json!({ "status": status, "app": app, "conversation_id": id, "title": name, "folder": folder, "note": note }))
+    }
+
+    /// What the user calls the conversation `id`, if that can be told soon.
+    pub(super) async fn title_of(&self, app: App, id: &str) -> Option<String> {
+        tokio::time::timeout(TITLE, self.find_title(app, id)).await.ok().flatten()
+    }
+
+    async fn find_title(&self, app: App, id: &str) -> Option<String> {
+        match app {
+            App::Claude => self.agents().await.ok()?.into_iter().find(|s| s["sessionId"] == id)?["name"].as_str().map(String::from),
+            App::ChatGpt => {
+                let mut codex = Codex::start(&self.codex).await.ok()?;
+                thread_title(&codex.request("thread/read", json!({ "threadId": id })).await.ok()?["thread"])
+            }
+        }
+    }
+
+    // ---- Claude
+
+    async fn agents(&self) -> Result<Vec<Value>, String> {
+        let out = run(&self.claude, &["agents", "--json"], "").await?;
+        serde_json::from_str(&out).map_err(|_| "claude agents did not answer with JSON".into())
+    }
+
+    async fn sessions(&self, search: Option<&str>, limit: usize) -> Result<Vec<Value>, String> {
+        let search = search.unwrap_or_default().to_lowercase();
+        let mut sessions = self.agents().await?;
+        sessions.retain(|s| s["name"].as_str().unwrap_or_default().to_lowercase().contains(&search));
+        sessions.truncate(limit);
+        Ok(sessions
+            .iter()
+            .map(|s| json!({ "app": App::Claude, "conversation_id": s["sessionId"], "title": title(s["name"].as_str()), "folder": s["cwd"], "status": s["status"] }))
+            .collect())
+    }
+
+    async fn to_claude(&self, id: &str, text: &str, sender: &Sender) -> Result<Value, String> {
+        let sessions = self.agents().await?;
+        let target = sessions.iter().find(|s| s["sessionId"] == id).ok_or("no running Claude session has that id; list the conversations again")?;
+        self.write_sender().map_err(|e| format!("could not write the sender: {e}"))?;
+        let dir = self.sender.to_string_lossy();
+        let app = if sender.app == App::Claude { "Claude" } else { "ChatGPT" };
+        let name = format!("{app}: {}", title(sender.title.as_deref()));
+        let args = [
+            "-p", "--plugin-dir", &dir, "--name", &name, "--tools", "SendMessage", "--strict-mcp-config", "--setting-sources", "",
+            "--no-session-persistence", "--output-format", "json",
+        ];
+        let prompt = json!({ "agentPoolsBridge": 1, "sessionId": id, "text": text }).to_string();
+        let sent = sent(&run(&self.claude, &args, &prompt).await?)?;
+        if sent["isDelivered"] != true {
+            return Err(format!("not delivered: {}", sent["reason"].as_str().unwrap_or("no reason given")));
+        }
+        Ok(json!({
+            "status": "delivered",
+            "title": title(target["name"].as_str()),
+            "note": "The session has the message and reads it at its next step. One that bypasses permission prompts may hold it for its user first.",
+        }))
     }
 
     /// Its id, unless Claude Code started it without listing it soon.
@@ -200,14 +256,13 @@ impl Local {
 
     /// Starts [`hold`] in a process of its own, which outlives this one. The thread's id, and whether
     /// its first turn has begun.
-    async fn new_thread(&self, folder: &str, name: &str, text: &str) -> Result<(String, bool), String> {
+    async fn new_thread(&self, thread: NewThread) -> Result<(String, bool), String> {
         let program = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
         let mut holder = command(&program.to_string_lossy());
         holder.args(["bridge", "hold"]).arg(&self.profile).stderr(Stdio::null()).kill_on_drop(false);
         #[cfg(windows)]
         holder.creation_flags(crate::live::machine::CREATE_NO_WINDOW | crate::live::machine::CREATE_NEW_PROCESS_GROUP);
         let mut holder = holder.spawn().map_err(|e| format!("could not start the thread's process: {e}"))?;
-        let thread = NewThread { folder: folder.into(), name: name.into(), text: text.into() };
         let mut stdin = holder.stdin.take().expect("piped");
         stdin.write_all(json!(thread).to_string().as_bytes()).await.map_err(|e| format!("the thread's process: {e}"))?;
         drop(stdin);
@@ -291,22 +346,29 @@ struct NewThread {
     folder: String,
     name: String,
     text: String,
+    /// Gets the first turn's final message.
+    reply: Option<Reply>,
 }
 
 /// `bridge hold`: starts the thread stdin describes, says on stdout how that goes, a line each (`id`,
 /// then `begun`, or `error`), and has the thread open until it is idle. Then the app can open it.
-pub(super) async fn hold(program: &str) -> std::io::Result<()> {
+pub(super) async fn hold(profile: &Path, settings: &Settings) -> std::io::Result<()> {
     let thread: NewThread = serde_json::from_reader(std::io::stdin().lock())?;
     // Whoever asked may have stopped waiting; the thread goes on without them.
     let say = |line: Value| drop(writeln!(std::io::stdout(), "{line}"));
-    let held = run_thread(program, &thread, LINGER, say).await;
+    let report = async |text: String| {
+        if let Some(reply) = &thread.reply {
+            reply.send(profile, settings, &thread.name, &text).await;
+        }
+    };
+    let held = run_thread(&settings.program("codex"), &thread, LINGER, say, report).await;
     if let Err(error) = &held {
         say(json!({ "error": error }));
     }
     held.map_err(super::invalid)
 }
 
-async fn run_thread(program: &str, thread: &NewThread, linger: Duration, say: impl Fn(Value)) -> Result<(), String> {
+async fn run_thread(program: &str, thread: &NewThread, linger: Duration, say: impl Fn(Value), report: impl AsyncFnOnce(String)) -> Result<(), String> {
     let mut codex = Codex::start(program).await?;
     codex.patience = PATIENCE;
     let started = codex.request("thread/start", json!({ "cwd": thread.folder })).await?;
@@ -317,7 +379,9 @@ async fn run_thread(program: &str, thread: &NewThread, linger: Duration, say: im
     say(json!({ "begun": true }));
     // Without it the app shows the start of the text.
     let _ = codex.request("thread/name/set", json!({ "threadId": id, "name": thread.name })).await;
-    codex.until_idle(id, linger).await?;
+    let last = codex.until_idle(id, true, Duration::ZERO).await?;
+    report(last.unwrap_or_else(|| "The thread's turn ended without a final message. It may have failed; look at it there.".into())).await;
+    codex.until_idle(id, false, linger).await?;
     codex.close().await;
     Ok(())
 }
@@ -415,9 +479,10 @@ impl Codex {
         }
     }
 
-    /// Waits until thread `id` has been idle for `linger`, and answers what Codex asks on the way.
-    async fn until_idle(&mut self, id: &str, linger: Duration) -> Result<(), String> {
-        let mut busy = true;
+    /// Waits until thread `id`, `busy` or not now, has been idle for `linger`, and answers what Codex
+    /// asks on the way. The last message its agent wrote meanwhile.
+    async fn until_idle(&mut self, id: &str, mut busy: bool, linger: Duration) -> Result<Option<String>, String> {
+        let mut last = None;
         loop {
             let message = match self.passed.pop_front() {
                 Some(message) => message,
@@ -427,7 +492,7 @@ impl Codex {
                     } else {
                         match tokio::time::timeout(linger, self.lines.next_line()).await {
                             Ok(line) => line,
-                            Err(_) => return Ok(()),
+                            Err(_) => return Ok(last),
                         }
                     };
                     let line = line.ok().flatten().ok_or("codex app-server ended")?;
@@ -444,6 +509,9 @@ impl Codex {
                 self.write(&answer).await?;
             } else if message["params"]["threadId"] == id {
                 match method {
+                    "item/completed" if message["params"]["item"]["type"] == "agentMessage" => {
+                        last = message["params"]["item"]["text"].as_str().filter(|t| !t.trim().is_empty()).map(String::from).or(last);
+                    }
                     "turn/started" => busy = true,
                     "turn/completed" => busy = false,
                     "thread/status/changed" => busy = message["params"]["status"]["type"] == "active",
@@ -520,7 +588,7 @@ Set-Content -LiteralPath "$PSScriptRoot\claude-got" -Value (@((Get-Location).Pat
 "#,
         );
         let local = Local::new(&root, &Settings { claude: Some(claude), ..Settings::default() });
-        let started = local.start(App::Claude, &folder.to_string_lossy(), "Fix it", "[From x] do it").await.unwrap();
+        let started = local.start(App::Claude, &folder.to_string_lossy(), "Fix it", "[From x] do it", None).await.unwrap();
         assert_eq!((&started["status"], &started["conversation_id"]), (&json!("started"), &json!(ID)), "{started}");
         let got = noted("claude-got");
         assert_eq!(got.lines().collect::<Vec<_>>(), [&*folder.to_string_lossy(), "--bg", "--name=Fix it", "[From x] do it"], "{got}");
@@ -541,6 +609,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   }
   elseif ($m.id -eq 'ask') {
     Say '{"method":"turn/completed","params":{"threadId":"another"}}'
+    Say '{"method":"item/completed","params":{"threadId":"another","item":{"type":"agentMessage","text":"not this"}}}'
+    foreach ($text in 'working', 'all done') { Say ('{"method":"item/completed","params":{"threadId":"' + $id + '","item":{"type":"agentMessage","text":"' + $text + '"}}}') }
     Say ('{"method":"turn/completed","params":{"threadId":"' + $id + '"}}')
     Say ('{"method":"turn/started","params":{"threadId":"' + $id + '"}}')
     Start-Sleep -Milliseconds 1500
@@ -552,15 +622,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 Add-Content -LiteralPath "$PSScriptRoot\codex-got" -Value 'closed'
 "#,
         );
-        let thread = NewThread { folder: folder.to_string_lossy().into(), name: "Fix it".into(), text: "do it".into() };
+        let thread = NewThread { folder: folder.to_string_lossy().into(), name: "Fix it".into(), text: "do it".into(), reply: None };
         let said = std::cell::RefCell::new(Vec::new());
-        run_thread(&codex, &thread, Duration::from_millis(500), |line| said.borrow_mut().push(line)).await.unwrap();
-        assert_eq!(said.take(), [json!({ "id": ID }), json!({ "begun": true })]);
+        let say = |line| said.borrow_mut().push(line);
+        run_thread(&codex, &thread, Duration::from_millis(500), say, async |report| say(json!(report))).await.unwrap();
+        assert_eq!(said.take(), [json!({ "id": ID }), json!({ "begun": true }), json!("all done")]);
         let got = noted("codex-got");
         assert!(got.contains(r#""decision":"decline""#), "{got}");
         assert!(got.contains(r#""name":"Fix it""#) && got.contains(r#""text":"do it""#), "{got}");
         assert_eq!(got.lines().rev().take(2).collect::<Vec<_>>(), ["closed", "second turn over"], "{got}");
-        let failed = run_thread("no-such-codex", &thread, Duration::ZERO, |_| unreachable!()).await;
+        let failed = run_thread("no-such-codex", &thread, Duration::ZERO, |_| unreachable!(), async |_| unreachable!()).await;
         assert!(failed.unwrap_err().contains("could not start no-such-codex"));
         let _ = std::fs::remove_dir_all(root);
     }

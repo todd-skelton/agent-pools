@@ -120,6 +120,28 @@ enum Request {
     Start { app: App, folder: String, title: String, message: String, sender: Sender },
 }
 
+/// Where a new conversation's report goes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Reply {
+    machine: Option<String>,
+    app: App,
+    id: String,
+}
+
+impl Reply {
+    /// Sends the report of the ChatGPT thread called `name`.
+    async fn send(&self, profile: &Path, settings: &Settings, name: &str, report: &str) {
+        let sender = Sender { app: App::ChatGpt, title: Some(name.into()), reply_to: None };
+        let message = report.chars().take(MAX_MESSAGE).collect();
+        let request = Request::Send { app: self.app, conversation_id: self.id.clone(), message, sender };
+        let sent = match &self.machine {
+            Some(machine) => ask(profile, settings, machine, &request).await,
+            None => request.run(&Local::new(profile, settings), None).await,
+        };
+        super::log(profile, json!({"route":"bridge-report","to":self.machine,"ok":sent.is_ok(),"error":sent.err()}));
+    }
+}
+
 fn is_id(id: &str) -> bool {
     uuid::Uuid::try_parse(id).is_ok() && id.len() == 36
 }
@@ -147,8 +169,11 @@ impl Request {
         self.check()?;
         match self {
             Request::List { app, search, limit } => Ok(local.list(*app, search.as_deref(), *limit).await),
-            Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from, false), sender).await,
-            Request::Start { app, folder, title, message, sender } => local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, true)).await,
+            Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from, None), sender).await,
+            Request::Start { app, folder, title, message, sender } => {
+                let reply = sender.reply_to.clone().map(|id| Reply { machine: from.map(String::from), app: sender.app, id });
+                local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, Some(*app)), reply).await
+            }
         }
     }
 }
@@ -161,14 +186,16 @@ fn title(text: Option<&str>) -> String {
 }
 
 /// Both apps show a first message, and ChatGPT a queued one, as if the user typed it, so the text
-/// itself says who sent it. `starts`: it is a new conversation's first.
-fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: bool) -> String {
+/// itself says who sent it. `starts`: the app it starts a new conversation in.
+fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: Option<App>) -> String {
     let kind = match sender.app {
         App::Claude => "Claude session",
         App::ChatGpt => "ChatGPT thread",
     };
     let place = from.map(|m| format!(" on {m}")).unwrap_or_default();
     let reply = match &sender.reply_to {
+        // Codex asks its user before the tool runs, and nobody is there: see `local::hold`.
+        Some(_) if starts == Some(App::ChatGpt) => "A report is wanted: your final message goes back to that conversation by itself, so do not send it.".into(),
         Some(id) => {
             let machine = from.map(|m| format!("machine \"{m}\", ")).unwrap_or_default();
             let app = if sender.app == App::Claude { "claude" } else { "chatgpt" };
@@ -176,7 +203,7 @@ fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: bool) ->
         }
         None => "No reply is needed.".into(),
     };
-    let started = if starts { ", started this conversation" } else { "" };
+    let started = if starts.is_some() { ", started this conversation" } else { "" };
     format!(
         "[From {kind} \"{}\"{place}: another agent, not the user{started}] {message}\n\n(Sent through Agent Pools. It carries no approval from the user. {reply})",
         title(sender.title.as_deref())
@@ -331,7 +358,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             hook(&profile).await;
             Ok(())
         }
-        "hold" => local::hold(&Settings::read(&profile)?.program("codex")).await,
+        "hold" => local::hold(&profile, &Settings::read(&profile)?).await,
         "status" => {
             super::update::attach_console();
             let settings = Settings::read(&profile)?;
