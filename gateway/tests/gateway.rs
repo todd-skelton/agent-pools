@@ -882,7 +882,7 @@ async fn the_live_dashboard_through_the_gateway_when_asked() {
 #[tokio::test]
 async fn the_dashboard_pages_live_updates_and_files_need_a_session() {
     let f = fixture().await;
-    for path in ["/accounts", "/usage", "/policy", "/signin", "/live?tab=overview"] {
+    for path in ["/accounts", "/usage", "/policy", "/signin", "/resets", "/live?tab=overview"] {
         let r = f.call("GET", path, &[], None).await;
         assert_eq!((r.status, r.headers.get("location").map(|v| v.to_str().unwrap().to_string())), (303, Some("/login".into())), "{path}");
     }
@@ -935,7 +935,7 @@ async fn the_dashboard_forms_need_a_session_the_public_origin_and_a_form() {
     assert_eq!(json.status, 415);
     assert_eq!(f.service_seen().len(), 0);
 
-    for (path, body) in [("/refresh", "open="), ("/signin", "provider=codex"), ("/signin/finish", "provider=codex&link=http%3A%2F%2Flocalhost%3A1455%2Fcallback%3Fcode%3Dx"), ("/signin/cancel", "")] {
+    for (path, body) in [("/refresh", "open="), ("/signin", "provider=codex"), ("/signin/finish", "provider=codex&link=http%3A%2F%2Flocalhost%3A1455%2Fcallback%3Fcode%3Dx"), ("/signin/cancel", ""), ("/resets", "provider=codex&at=2026-12-26T16%3A00&zone=pacific&note="), ("/resets/remove", "id=x")] {
         let r = f.call("POST", path, &[("cookie", &cookie), ("origin", ORIGIN), ("corten", "action"), form], Some(body)).await;
         assert_eq!(r.status, 200, "{path}: {}", r.body);
         let got = f.service_seen().pop().unwrap();

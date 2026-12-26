@@ -86,7 +86,7 @@ pub fn read_ladder_inputs(root: &std::path::Path) -> Result<Value, String> {
 
 /// model-store.mjs `writeJSONAtomic`: a unique temporary file, then a rename, retried while a
 /// reader holds the file open on Windows.
-fn write_json_atomic(file: &std::path::Path, doc: &Value) -> std::io::Result<()> {
+pub fn write_json_atomic(file: &std::path::Path, doc: &Value) -> std::io::Result<()> {
     let tmp = file.with_extension(format!("json.{}.{:08x}.tmp", std::process::id(), rand_u32()));
     std::fs::write(&tmp, js::stringify_pretty(doc, 2) + "\n")?;
     let mut i = 0u64;
@@ -173,6 +173,11 @@ impl Publisher {
         forecast::refill_demand_of(self.inner.lock().unwrap().previous.as_ref(), provider, now)
     }
 
+    /// From the forecast, which knows whether an announced reset has landed early.
+    pub fn known_reset(&self, provider: &str, now: f64) -> Option<f64> {
+        forecast::known::next(self.inner.lock().unwrap().previous.as_ref(), provider, now)
+    }
+
     pub fn drain_first(&self, provider: &str, now: f64) -> Option<std::collections::HashMap<String, f64>> {
         forecast::drain_first_of(self.inner.lock().unwrap().previous.as_ref(), provider, now)
     }
@@ -199,7 +204,11 @@ impl Publisher {
     /// stays published). Blocking: run it off the async threads.
     pub fn update(&self, install: &Value, input: Owned, now: f64) -> (Option<Value>, Logged) {
         let mut logged = Vec::new();
-        let (config, problems) = forecast::forecast_config(install.get("capacityForecast"));
+        let (mut config, mut problems) = forecast::forecast_config(install.get("capacityForecast"));
+        match crate::known_resets::read(&self.root) {
+            Ok(list) => config.known_resets = list,
+            Err(e) => problems.push(format!("known resets ignored: {e}")),
+        }
         let keep_from = now - (config.lookback_hours + 48.0) * HOUR;
         let loaded = {
             let inner = self.inner.lock().unwrap();

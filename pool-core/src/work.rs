@@ -261,11 +261,13 @@ struct Advice {
     until: Option<f64>,
     next: Value,
     state: Value,
+    /// The provider's next announced reset: quota left then is lost.
+    known_reset: Option<f64>,
 }
 
 impl Advice {
     fn unknown(reason: &'static str) -> Advice {
-        Advice { mode: "unknown", source: None, reason: Some(reason), target: None, ceiling: None, observed: None, from: None, until: None, next: Value::Null, state: Value::Null }
+        Advice { mode: "unknown", source: None, reason: Some(reason), target: None, ceiling: None, observed: None, from: None, until: None, next: Value::Null, state: Value::Null, known_reset: None }
     }
 }
 
@@ -297,6 +299,7 @@ fn advise(forecast: Option<&Value>, provider: &str, now: f64) -> Advice {
     };
     let mut a = Advice { observed: Some(observed), state: f.get("state").cloned().unwrap_or(Value::Null), ..Advice::unknown("NO_TARGET") };
     a.reason = None;
+    a.known_reset = crate::forecast::known::next(forecast, provider, now);
     let segments = js::values(js::get(js::get(f.get("guidance"), "recommended"), "segments"));
     let current = segments.iter().position(|s| {
         js::date_parse_value(s.get("from")) <= now && now < js::date_parse_value(s.get("until"))
@@ -529,7 +532,7 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
                 "spareUnitsPerHour": spare.map_or(Value::Null, number),
                 "pendingEstimatedUnitsPerHour": number(pending_estimated), "pendingUnestimated": pending_unestimated,
                 "conservativeSpareUnitsPerHour": conservative.map_or(Value::Null, number),
-                "next": a.next,
+                "next": a.next, "knownResetAt": a.known_reset.map_or(Value::Null, iso_or_null),
             },
             "running": running,
             "costs": cost_rows,

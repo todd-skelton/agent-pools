@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub mod guidance;
 pub mod history;
+pub mod known;
 mod dispatch;
 
 /// Keep shortage projections separate from time-limited reset dispatch decisions.
@@ -26,9 +27,13 @@ pub fn build_guided_forecast(
     accounts: &[Value], samples: &[Value], config: &ForecastConfig, now: f64,
     previous: Option<&Value>, policies: &[ResetPolicy], automation: bool,
 ) -> Value {
+    let (ahead, landed) = known::split(&config.known_resets, samples, now);
+    let config = &ForecastConfig { known_resets: ahead, ..config.clone() };
     let mut doc = build_forecast(accounts, samples, config, now, previous, policies, automation);
+    known::publish(&mut doc, &config.known_resets, &landed);
     guidance::enrich(&mut doc, accounts, samples, config, now, previous, policies, automation);
     dispatch::apply(&mut doc, accounts, now);
+    known::favor(&mut doc, now);
     doc
 }
 
@@ -92,6 +97,8 @@ macro_rules! forecast_config {
             /// Capacity weight overrides: account id or `"<provider>:<plan>"` to a weight.
             pub weights: Map<String, Value>,
             pub mode: String,
+            /// Announced resets still ahead (`known`), from the owner's list, not `install.json`.
+            pub known_resets: Vec<known::KnownReset>,
         }
 
         /// Numeric settings in `DEFAULTS` order: key, default, upper bound.
@@ -115,7 +122,7 @@ macro_rules! forecast_config {
 
         impl Default for ForecastConfig {
             fn default() -> Self {
-                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into() }
+                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into(), known_resets: Vec::new() }
             }
         }
     };
@@ -150,6 +157,15 @@ impl ForecastConfig {
         m.insert("weights".into(), Value::Object(js_ordered(&self.weights)));
         m.insert("mode".into(), json!(self.mode));
         Value::Object(m)
+    }
+}
+
+impl ForecastConfig {
+    /// The provider's announced resets still ahead, soonest first.
+    fn known_ahead(&self, provider: &str, now: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = self.known_resets.iter().filter(|r| r.provider == provider && r.at > now).map(|r| r.at).collect();
+        out.sort_by(f64::total_cmp);
+        out
     }
 }
 
@@ -582,9 +598,34 @@ pub struct Supply {
     pub stale: bool,
     pub scope: Value,
     pub label: Value,
+    /// Announced resets of the whole provider still ahead, soonest first.
+    pub known_resets: Vec<f64>,
 }
 
 impl Supply {
+    /// Whether an announced reset is due at `t`; it is then taken off the list.
+    fn known_reset_due(&mut self, t: f64) -> bool {
+        let due = self.known_resets.iter().take_while(|k| **k <= t).count();
+        self.known_resets.drain(..due);
+        due > 0
+    }
+
+    /// Every window empty again. A window that starts on first use restarts its clock, as
+    /// OpenAI's reset of 2026-12-25 did; other windows keep their dates, as a refill does.
+    fn restart(&mut self) {
+        self.used = 0.0;
+        for cap in &mut self.caps { cap.used = 0.0; }
+        if self.first_use {
+            self.reset_at = None;
+            self.floating = true;
+        }
+    }
+
+    /// Whether the next credit waits for an announced reset instead of being spent at `t`.
+    fn holds_credit(&self, t: f64) -> bool {
+        self.credits.first().is_some_and(|c| known::holds(self.known_resets.first().copied(), *c, t))
+    }
+
     fn units_left(&self) -> f64 {
         (self.weight * (100.0 - self.used)) / 100.0
     }
@@ -730,6 +771,7 @@ pub fn supply_for(
                 label: js::coalesce([js::get(w, "label")])
                     .cloned()
                     .unwrap_or(Value::Null),
+                known_resets: Vec::new(),
             })
         })
         .collect()
@@ -799,6 +841,8 @@ pub struct SimResult {
     pub remaining_units: f64,
     pub credit_units_left: f64,
     pub outage_hours: f64,
+    /// Those of `outage_hours` in the last 24 hours before an announced reset.
+    pub outage_hours_near_known: f64,
     pub first_outage_at: Option<f64>,
     pub expiring_units: f64,
     pub credits_used: f64,
@@ -838,7 +882,7 @@ pub fn refill_runway(
     let Some(reset) = a.reset_at else {
         return false;
     };
-    if reset <= t {
+    if reset <= t || a.holds_credit(t) {
         return false;
     }
     if a.credits.first().is_some_and(|c| *c <= reset) {
@@ -917,6 +961,9 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
     let mut r = SimResult::default();
     let max_runway = o.max_runway_percent;
     let runway_ok = |a: &Supply, t: f64, rate: f64| -> bool {
+        if a.holds_credit(t) {
+            return false;
+        }
         if !a.refill {
             return true;
         }
@@ -960,6 +1007,10 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
                 } else {
                     a.reset_at = Some(reset + a.period_ms);
                 }
+            }
+            if a.known_reset_due(t) {
+                r.expiring_units += a.effective_units_left();
+                a.restart();
             }
             while a.credits.first().is_some_and(|c| *c <= t) {
                 a.credits.remove(0);
@@ -1057,6 +1108,9 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
         if need > 1e-12 {
             r.unmet_units += need;
             r.outage_hours += 1.0;
+            if accts.iter().any(|a| a.known_resets.first().is_some_and(|k| k - t <= known::NEAR_MS)) {
+                r.outage_hours_near_known += 1.0;
+            }
             r.first_outage_at.get_or_insert(t);
         }
         h += 1.0;
@@ -1667,12 +1721,16 @@ pub fn pace_key(supply: &[Supply], max_runway_percent: f64) -> String {
             1.0
         }
     });
-    js::digest(&json!([
+    let key = js::digest(&json!([
         PACE_FORMAT,
         pace_constants_value(),
         js::number_value(max_runway_percent),
         rows
-    ]))
+    ]));
+    match supply.first().map(|a| &a.known_resets).filter(|k| !k.is_empty()) {
+        Some(known) => js::digest(&json!([key, known])),
+        None => key,
+    }
 }
 
 fn iso_or_null(t: Option<f64>) -> Value {
@@ -1925,7 +1983,10 @@ fn forecast_class(
     semantic_weekly: bool,
     full: bool,
 ) -> Map<String, Value> {
-    let supply = supply_for(accounts, provider, window, &config.weights, semantic_weekly);
+    let mut supply = supply_for(accounts, provider, window, &config.weights, semantic_weekly);
+    let known_ahead = config.known_ahead(provider, now);
+    for a in &mut supply { a.known_resets.clone_from(&known_ahead); }
+    let supply = supply;
     let replay_window = forecast_replay_window(provider, window, semantic_weekly);
     let roster: Vec<String> = supply.iter().map(|a| a.id.clone()).collect();
     let end = (now / HOUR).floor();
@@ -2107,8 +2168,9 @@ fn forecast_class(
     let m = Measures {
         unknown,
         exhausted_now,
-        outage: base.outage_hours,
-        outage_at_margin: at_margin.outage_hours,
+        // Running short just before everything is reset is the quota being used, not a shortage.
+        outage: base.outage_hours - base.outage_hours_near_known,
+        outage_at_margin: at_margin.outage_hours - at_margin.outage_hours_near_known,
         wasted: base.wasted_units,
         wasted_at_margin: at_margin.wasted_units,
     };

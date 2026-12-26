@@ -352,6 +352,12 @@ pub mod url {
     #[route("/signin/cancel", post = dashboard_write)]
     pub struct SigninCancel;
 
+    #[route("/resets", get = dashboard_read, post = dashboard_write)]
+    pub struct KnownResets;
+
+    #[route("/resets/remove", post = dashboard_write)]
+    pub struct KnownResetRemove;
+
     #[route("/refresh", post = dashboard_write)]
     pub struct RefreshForm;
 
@@ -369,6 +375,9 @@ pub mod url {
 
     #[route("/api/work", get = dashboard_read)]
     pub struct Work;
+
+    #[route("/api/known-resets", get = dashboard_read)]
+    pub struct KnownResetsJson;
 
     #[route("/api/ladders", get = dashboard_read)]
     pub struct Ladders;

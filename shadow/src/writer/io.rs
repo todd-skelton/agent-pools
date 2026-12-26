@@ -378,6 +378,10 @@ impl Io for FileIo {
         Some(Ok(self.publisher.refill_demand(&policy.provider, now)))
     }
 
+    fn known_reset(&self, provider: &str, now: f64) -> Option<f64> {
+        self.publisher.known_reset(provider, now)
+    }
+
     fn drain_first(&self, provider: &str, now: f64) -> Option<Result<Option<HashMap<String, f64>>, Failure>> {
         Some(Ok(self.publisher.drain_first(provider, now)))
     }

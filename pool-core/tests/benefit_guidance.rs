@@ -6,7 +6,7 @@ use pool_core::{js, resets};
 use serde_json::{json, Value};
 
 fn account(id: &str, refill: bool, used: f64, reset: f64, credits: Vec<f64>) -> Supply {
-    Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|t| t * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly") }
+    Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|t| t * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly"), known_resets: Vec::new() }
 }
 
 fn fields(r: &SimResult) -> Value {

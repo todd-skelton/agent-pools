@@ -77,7 +77,7 @@ impl Run {
 fn rounded(x: f64) -> f64 { (x * 1e8).round() / 1e8 }
 
 fn eligible(a: &Supply, i: usize, t: f64, rate: f64, o: &SimOptions, p: &Policy) -> bool {
-    if a.credits.is_empty() { return false; }
+    if a.credits.is_empty() || a.holds_credit(t) { return false; }
     if !p.legacy && (a.stale || a.used < 100.0 - EPS) { return false; }
     if a.refill {
         let Some(reset) = a.reset_at.filter(|r| *r > t) else { return false; };
@@ -165,6 +165,13 @@ pub fn simulate_policy(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOpti
                 a.used = 0.0;
                 if a.first_use { a.reset_at = None; a.floating = true; }
                 else { a.reset_at = Some(reset + a.period_ms); }
+            }
+            if a.known_reset_due(t) {
+                r.result.expiring_units += a.effective_units_left();
+                r.window_waste += a.units_left();
+                r.renewed += a.weight;
+                r.renewals.push(t);
+                a.restart();
             }
             while a.credits.first().is_some_and(|c| *c <= t) {
                 a.credits.remove(0);
@@ -283,9 +290,13 @@ impl Search<'_> {
 
 /// `uncapped` marks a segment at the search's rate ceiling: use as fast as
 /// possible. `unitsPerHour` there is the modeled ceiling, not a target.
-fn segments_view(c: &Candidate, now: f64, cap: f64) -> Value {
+///
+/// The simulation steps by the hour; a segment up to an announced reset is
+/// published as ending at the reset itself.
+fn segments_view(c: &Candidate, now: f64, cap: f64, known: &[f64]) -> Value {
     let mut from = now;
     Value::Array(c.segments.iter().map(|&(until, rate)| {
+        let until = known.iter().copied().find(|k| *k <= until && until - *k < HOUR).unwrap_or(until);
         let s = json!({ "from": js::iso(from), "until": js::iso(until), "unitsPerHour": rate, "uncapped": rate >= cap - EPS });
         from = until;
         s
@@ -347,7 +358,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     }
     // Search breakpoints at actual quota/credit event hours. A three-segment
     // candidate can front-load benefits and return to the recurring pace.
-    let mut events: Vec<f64> = supply.iter().flat_map(|a| a.reset_at.into_iter().chain(a.credits.iter().copied())).filter(|t| t.is_finite() && *t > now && *t < end).map(|t| now + ((t - now) / HOUR).ceil() * HOUR).collect();
+    let mut events: Vec<f64> = supply.iter().flat_map(|a| a.reset_at.into_iter().chain(a.credits.iter().copied()).chain(a.known_resets.iter().copied())).filter(|t| t.is_finite() && *t > now && *t < end).map(|t| now + ((t - now) / HOUR).ceil() * HOUR).collect();
     events.extend(best.run.result.redemptions.iter().map(|r| r.at + HOUR).filter(|t| *t < end));
     events.sort_by(f64::total_cmp);
     events.dedup();
@@ -390,13 +401,25 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
         if c.peak() < recommended.peak() - EPS
             || ((c.peak() - recommended.peak()).abs() <= EPS && c.better(&recommended)) { recommended = c.clone(); }
     }
+    // Before an announced reset what is left is lost, so use it as fast as useful
+    // work allows: always in the last day, and earlier when it takes more than
+    // the pool's planning demand to use it all in time.
+    let known: Vec<f64> = supply[0].known_resets.iter().copied().filter(|k| *k < end).collect();
+    let left: f64 = supply.iter().map(Supply::effective_units_left).sum();
+    if let Some(&at) = known.first() {
+        let usual = f["creditPlan"]["unitsPerHour"].as_f64().unwrap_or(demand).max(demand);
+        if left > tolerance && (at - now <= known::NEAR_MS || left / ((at - now) / HOUR) > usual) {
+            let until = now + ((at - now) / HOUR).ceil() * HOUR;
+            if let Some(c) = search.evaluate(&policy, &[(until, cap), (end, natural)]) { recommended = c; }
+        }
+    }
     let mut best_view = best.run.view();
-    best_view["segments"] = segments_view(&best, now, cap);
+    best_view["segments"] = segments_view(&best, now, cap, &known);
     best_view["frontLoad"] = json!(steady.is_none() || best.segments.len() > 1);
     best_view["steadyUnitsPerHour"] = json!(steady);
     best_view["requiredPeakUnitsPerHour"] = json!(best.peak());
     let mut recommended_view = recommended.run.view();
-    recommended_view["segments"] = segments_view(&recommended, now, cap);
+    recommended_view["segments"] = segments_view(&recommended, now, cap, &known);
     recommended_view["creditsUsedBy"] = json!(recommended.run.result.redemptions.iter().map(|r| r.at).max_by(f64::total_cmp).map(js::iso));
     recommended_view["requiredPeakUnitsPerHour"] = json!(recommended.peak());
     recommended_view["objectiveGapUnits"] = json!(rounded(best.run.value() - recommended.run.value()));
@@ -460,6 +483,7 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     }).collect();
     let mut assumptions = vec!["known general credits only; no future grants", "hourly quota algebra, not measured throughput", "session and model caps constrain the same weekly stock", "requires useful additional work and account scheduling; does not change automation"];
     if first_use { assumptions.push("segmented schedules start each first-use window when it renews; an idle renewed window delays its next renewal"); }
+    if !known.is_empty() { assumptions.push("announced resets happen at their announced time; what is left then is lost"); }
     json!({
         "format": FORMAT, "computedAt": js::iso(now), "key": "",
         "horizonHours": horizon, "until": js::iso(end),
@@ -493,7 +517,9 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
     let replay = replay_samples(samples, &config.weights, accounts);
     let Some(providers) = doc["providers"].as_object_mut() else { return; };
     for (provider, f) in providers {
-        let supply = supply_for(accounts, provider, weekly_window_id(provider).unwrap(), &config.weights, true);
+        let mut supply = supply_for(accounts, provider, weekly_window_id(provider).unwrap(), &config.weights, true);
+        let known_ahead = config.known_ahead(provider, now);
+        for a in &mut supply { a.known_resets.clone_from(&known_ahead); }
         if supply.is_empty() || f["state"] == "unknown" || f["stale"] == true || supply.iter().any(|a| a.stale)
             || !(natural_units_per_hour(&supply) * PACE.burst).is_finite() { continue; }
         let policy = policies.iter().find(|p| p.provider == *provider);
@@ -501,6 +527,7 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
         let runway = policy.and_then(|p| p.max_runway_percent).unwrap_or_else(|| default_max_runway_percent(provider));
         let key = js::digest(&json!([FORMAT, supply.iter().map(|a| json!([a.id, a.weight, a.used, a.reset_at, a.period_ms, a.first_use, a.floating, a.refill, a.unmodeled_credits, a.credits.iter().map(|c| if c.is_finite() { Some(*c) } else { None }).collect::<Vec<_>>(), a.stale, a.caps.iter().map(|c| json!([c.used, c.reset_at, c.period_ms, c.floating])).collect::<Vec<_>>()])).collect::<Vec<_>>(), accounts.iter().filter(|a| a["provider"] == *provider).map(|a| json!([a["id"], a["modelCreditCount"]])).collect::<Vec<_>>(), enabled, runway, f["demand"]["unitsPerHour"], (now / HOUR).floor(), f["pace"], config.to_value()]));
         let key = js::digest(&json!([key, f["creditPlan"], "account-lapses/v1"]));
+        let key = if known_ahead.is_empty() { key } else { js::digest(&json!([key, known_ahead])) };
         let prev = previous.and_then(|d| d["providers"][provider]["guidance"].as_object());
         if let Some(prev) = prev {
             let at = js::date_parse_value(prev.get("computedAt"));
@@ -526,7 +553,7 @@ mod tests {
     use super::*;
 
     fn account(id: &str, refill: bool, used: f64, reset: f64, credits: Vec<f64>) -> Supply {
-        Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|h| h * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly") }
+        Supply { id: id.into(), weight: 1.0, used, reset_at: Some(reset * HOUR), period_ms: 168.0 * HOUR, first_use: !refill, floating: false, refill, caps: Vec::new(), credits: credits.into_iter().map(|h| h * HOUR).collect(), unmodeled_credits: 0.0, stale: false, scope: json!("All models"), label: json!("Weekly"), known_resets: Vec::new() }
     }
 
     fn check_ledger(r: &Run) {

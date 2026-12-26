@@ -10,11 +10,13 @@
 //! | `GET /usage` | Usage & value |
 //! | `GET /policy` | Automation |
 //! | `GET /live?tab=&filter=&open=` | the open tab, sent again whenever it changes, for its `<corten-live>` |
+//! | `GET /resets`, `POST /resets`, `/resets/remove` | on a copy: the resets a provider announced ([`resets`]) |
 //! | `GET /signin?provider=&account=`, `POST /signin`, `/signin/finish`, `/signin/cancel` | on a copy: the sign-in steps ([`signin`]) |
 
 pub mod fmt;
 pub mod model;
 pub mod refill;
+pub mod resets;
 pub mod signin;
 pub mod views;
 

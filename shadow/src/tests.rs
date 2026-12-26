@@ -902,6 +902,8 @@ async fn the_tailnet_reads_and_only_its_owner_writes() {
     assert_eq!(status(app.clone(), send("GET", "/accounts", None, form, "")).await, StatusCode::OK);
     for login in [None, Some("guest@example.com")] {
         assert_eq!(status(app.clone(), send("GET", "/refill", login, form, "")).await, StatusCode::FORBIDDEN);
+        assert_eq!(status(app.clone(), send("POST", "/resets", login, form, "provider=codex&at=2026-12-26T16%3A00&zone=pacific")).await, StatusCode::FORBIDDEN, "{login:?}");
+        assert_eq!(status(app.clone(), send("POST", "/api/known-resets", login, "application/json", "{}")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/refill", login, form, "account=a&grant=g&scope=full&observed=x")).await, StatusCode::FORBIDDEN);
         assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "plan=true&open=missing.json")).await, StatusCode::FORBIDDEN, "{login:?}");
@@ -1417,4 +1419,41 @@ async fn account_usage_lists_each_reported_window_with_its_reset() {
     let open = policy.find("Show the endpoints").expect("endpoint disclosure");
     assert!(policy[..open].rfind("<details").is_some_and(|d| policy[..open].rfind("</details>").is_none_or(|e| e < d)));
     assert!(policy.contains("GET /api/work") && !policy.contains("127.0.0.1:8318"));
+}
+
+/// A recorded reset: the JSON write's origin and fields are checked, the page lists it and takes it
+/// off, a refused form says why, and the read-only shadow has no write.
+#[tokio::test]
+async fn a_copy_records_an_announced_reset() {
+    let t = snapshot("copy-known-resets", false);
+    let key = "test-key".to_string();
+    let proxy = crate::writer::fake_proxy::start(t.dir.clone(), key.clone(), None).await.unwrap();
+    let io = std::sync::Arc::new(crate::writer::io::FileIo::new(t.dir.clone(), proxy, key));
+    let copy = std::sync::Arc::new(crate::writer::Copy::new(io));
+    let shadow = Shadow::new(t.install(), "(a copy)".into(), t.dir.join("parity.jsonl"));
+    let app = crate::app::app_copy(shadow, copy, Default::default(), Default::default()).router();
+    let at = js::iso(now_ms() + 20.0 * 3_600_000.0);
+    let input = format!(r#"{{"provider":"codex","at":"{at}","note":"announced"}}"#);
+
+    assert_eq!(send_json(app.clone(), "POST", "/api/known-resets", None, &input).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send_json(app.clone(), "POST", "/api/known-resets", Some("http://localhost"), r#"{"provider":"codex","at":"tomorrow"}"#).await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = send_json(app.clone(), "POST", "/api/known-resets", Some("http://localhost"), &input).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["resets"][0]["id"].as_str().unwrap().to_owned();
+    let (_, text) = get(app.clone(), "/api/known-resets").await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), body);
+
+    let (status, page) = get(app.clone(), "/resets").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("announced") && page.contains("Remove") && page.contains(&id), "{page}");
+    let (status, page, _) = send_form(app.clone(), "/resets", "provider=codex&at=2020-01-01T10%3A00&zone=pacific&note=").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Not saved: "), "{page}");
+    let (status, _, location) = send_form(app.clone(), "/resets/remove", &format!("id={}", enc(&id))).await;
+    assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/resets")));
+    assert!(get(app.clone(), "/resets").await.1.contains("None recorded."));
+
+    assert_eq!(send_json(router(&t), "POST", "/api/known-resets", Some("http://localhost"), &input).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(router(&t), "/resets").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(router(&t), "/api/known-resets").await.0, StatusCode::OK);
 }
