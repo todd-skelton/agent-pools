@@ -19,10 +19,14 @@ pub enum Refusal {
 
 /// The recorded resets, soonest first; none when there is no file yet.
 pub fn read(root: &Path) -> Result<Vec<KnownReset>, String> {
-    let path = root.join(FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map(|d| known::list(&d)).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+    Ok(document(&root.join(FILE))?.map(|d| known::list(&d)).unwrap_or_default())
+}
+
+/// A JSON document the owner's writes keep, `None` before the first one.
+pub fn document(path: &Path) -> Result<Option<Value>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }

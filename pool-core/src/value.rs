@@ -7,6 +7,7 @@
 //! models and sessions keep insertion order here (`Ordered`), and every sum runs in the same
 //! order as the reference.
 
+use crate::forecast::promo::{self, Promotion};
 use crate::forecast::{capacity_weight, plan_of};
 use crate::js;
 use crate::plan_weight::{self, FIELD};
@@ -1065,6 +1066,8 @@ pub struct ReportInput<'a> {
     pub config: &'a ValueConfig,
     /// install.json `capacityForecast.weights`.
     pub weights: &'a Map<String, Value>,
+    /// Usage promotions on record: quota used or left under one counts in normal-rate units.
+    pub promotions: &'a [Promotion],
     /// The published capacity forecast, for projected credit lapses.
     pub forecast: Option<&'a Value>,
     /// model-registry/v2, for which models a model-specific limit covers.
@@ -1119,6 +1122,7 @@ pub fn build_usage_reports(
         prices,
         config,
         weights,
+        promotions,
         forecast,
         registry,
         now,
@@ -1145,9 +1149,10 @@ pub fn build_usage_reports(
     };
     let history = WeightTimeline::new(accounts, samples);
     let weight_at = |id: &str, provider: &str, at: f64| {
-        if history.versioned.contains(provider) {
+        let plan = if history.versioned.contains(provider) {
             history.epoch(id, at).and_then(|(_, w)| plan_weight::units(w))
-        } else { Some(capacity_weight(provider, id, weights)) }
+        } else { Some(capacity_weight(provider, id, weights)) };
+        plan.map(|w| w * promo::factor(promotions, provider, at))
     };
 
     let mut header_streams: Ordered<Vec<Reading>> = Ordered::default();
@@ -2083,6 +2088,13 @@ pub fn build_usage_reports(
                 .iter()
                 .filter(|i| i.at >= window_start)
                 .fold(0.0, |s, i| s + i.percent);
+            // The same in normal-rate percent, for an account whose plan weight is one setting.
+            let normal_percent = usage
+                .map(|u| u.increments.as_slice())
+                .unwrap_or(&[])
+                .iter()
+                .filter(|i| i.at >= window_start)
+                .fold(0.0, |s, i| s + i.percent * promo::factor(promotions, &provider, i.at));
             let mut missing = false;
             let known_units: f64 = usage.into_iter().flat_map(|u| &u.increments)
                 .filter(|i| i.at >= window_start).filter_map(|i| {
@@ -2091,7 +2103,7 @@ pub fn build_usage_reports(
                     weight.map(|w| window_units(w, i.percent, i.seconds))
                 }).sum();
             let used_units = if !history.versioned.contains(provider.as_str()) {
-                current_weight.unwrap_or(f64::NAN) * used_percent / 100.0
+                current_weight.unwrap_or(f64::NAN) * normal_percent / 100.0
             } else if missing || (current_weight.is_none() && known_units == 0.0) { f64::NAN } else { known_units };
             let predicted = (agg.unpriced == 0.0).then(|| est_units(&provider, &agg.usd_by_model)).flatten();
             let (monthly, plan_price_source) = plan_price(&id, &provider);

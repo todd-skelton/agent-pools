@@ -209,6 +209,10 @@ impl Publisher {
             Ok(list) => config.known_resets = list,
             Err(e) => problems.push(format!("known resets ignored: {e}")),
         }
+        match crate::promotions::read(&self.root) {
+            Ok(list) => config.promotions = list,
+            Err(e) => problems.push(format!("promotions ignored: {e}")),
+        }
         let keep_from = now - (config.lookback_hours + 48.0) * HOUR;
         let loaded = {
             let inner = self.inner.lock().unwrap();

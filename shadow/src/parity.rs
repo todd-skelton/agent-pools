@@ -433,7 +433,11 @@ pub fn value_at(inp: &ValueInputs, t: f64) -> Value {
 /// session usage document.
 pub fn reports_at(inp: &ValueInputs, t: f64) -> value::UsageReports {
     let settings = inp.install.settings();
-    let (config, problems) = value::value_config(settings.get("usageLedger"));
+    let (config, mut problems) = value::value_config(settings.get("usageLedger"));
+    let promotions = crate::promotions::read(&inp.install.path("")).unwrap_or_else(|e| {
+        problems.push(format!("promotions ignored: {e}"));
+        Vec::new()
+    });
     let prices = value::supplement_prices(inp.install.json("model-prices.json").unwrap_or(Value::Null), t);
     let registry = inp.install.json("state/model-registry.json");
     let first_day: String = js::iso(t - (config.analysis_days + 1.0) * DAY)
@@ -480,6 +484,7 @@ pub fn reports_at(inp: &ValueInputs, t: f64) -> value::UsageReports {
             prices: &prices,
             config: &config,
             weights: &weights,
+            promotions: &promotions,
             forecast: inp.forecast,
             registry: registry.as_ref(),
             now: t,

@@ -904,6 +904,8 @@ async fn the_tailnet_reads_and_only_its_owner_writes() {
         assert_eq!(status(app.clone(), send("GET", "/refill", login, form, "")).await, StatusCode::FORBIDDEN);
         assert_eq!(status(app.clone(), send("POST", "/resets", login, form, "provider=codex&at=2026-12-26T16%3A00&zone=pacific")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/api/known-resets", login, "application/json", "{}")).await, StatusCode::FORBIDDEN, "{login:?}");
+        assert_eq!(status(app.clone(), send("POST", "/promotions", login, form, "provider=claude&from=2026-12-21T11%3A00&until=2027-01-03T16%3A00&zone=pacific&factor=2")).await, StatusCode::FORBIDDEN, "{login:?}");
+        assert_eq!(status(app.clone(), send("POST", "/api/promotions", login, "application/json", "{}")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/refill", login, form, "account=a&grant=g&scope=full&observed=x")).await, StatusCode::FORBIDDEN);
         assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "")).await, StatusCode::FORBIDDEN, "{login:?}");
         assert_eq!(status(app.clone(), send("POST", "/refresh", login, form, "plan=true&open=missing.json")).await, StatusCode::FORBIDDEN, "{login:?}");
@@ -1456,4 +1458,45 @@ async fn a_copy_records_an_announced_reset() {
     assert_eq!(send_json(router(&t), "POST", "/api/known-resets", Some("http://localhost"), &input).await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(router(&t), "/resets").await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(router(&t), "/api/known-resets").await.0, StatusCode::OK);
+}
+
+/// The same for a usage promotion, which may have started already.
+#[tokio::test]
+async fn a_copy_records_a_promotion() {
+    let t = snapshot("copy-promotions", false);
+    let key = "test-key".to_string();
+    let proxy = crate::writer::fake_proxy::start(t.dir.clone(), key.clone(), None).await.unwrap();
+    let io = std::sync::Arc::new(crate::writer::io::FileIo::new(t.dir.clone(), proxy, key));
+    let copy = std::sync::Arc::new(crate::writer::Copy::new(io));
+    let shadow = Shadow::new(t.install(), "(a copy)".into(), t.dir.join("parity.jsonl"));
+    let app = crate::app::app_copy(shadow, copy, Default::default(), Default::default()).router();
+    let input = |factor: &str| {
+        let (from, until) = (js::iso(now_ms() - 100.0 * 3_600_000.0), js::iso(now_ms() + 200.0 * 3_600_000.0));
+        format!(r#"{{"provider":"claude","from":"{from}","until":"{until}","factor":{factor},"note":"holiday gift"}}"#)
+    };
+
+    assert_eq!(send_json(app.clone(), "POST", "/api/promotions", None, &input("2")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send_json(app.clone(), "POST", "/api/promotions", Some("http://localhost"), &input("1")).await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = send_json(app.clone(), "POST", "/api/promotions", Some("http://localhost"), &input("2")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["promotions"][0]["id"].as_str().unwrap().to_owned();
+    let (_, text) = get(app.clone(), "/api/promotions").await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), body);
+
+    let (_, page) = get(app.clone(), "/resets").await;
+    assert!(page.contains("holiday gift") && page.contains("Claude 2x") && page.contains("(running)"), "{page}");
+    let form = "provider=claude&from=2026-12-21T11%3A00&until=2026-12-20T16%3A00&zone=pacific&factor=2&note=";
+    let (status, page, _) = send_form(app.clone(), "/promotions", form).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Not saved: "), "{page}");
+    let (status, _, location) = send_form(app.clone(), "/promotions/remove", &format!("id={}", enc(&id))).await;
+    assert_eq!((status, location.as_deref()), (StatusCode::SEE_OTHER, Some("/resets")));
+    let form = "provider=claude&from=2026-12-21T11%3A00&until=2027-01-03T16%3A00&zone=pacific&factor=2&note=";
+    assert_eq!(send_form(app.clone(), "/promotions", form).await.0, StatusCode::SEE_OTHER);
+    let (_, text) = get(app.clone(), "/api/promotions").await;
+    let recorded = serde_json::from_str::<Value>(&text).unwrap()["promotions"][0].clone();
+    assert_eq!((&recorded["from"], &recorded["until"]), (&serde_json::json!("2026-12-21T19:00:00.000Z"), &serde_json::json!("2027-01-04T00:00:00.000Z")));
+
+    assert_eq!(send_json(router(&t), "POST", "/api/promotions", Some("http://localhost"), &input("2")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(router(&t), "/api/promotions").await.0, StatusCode::OK);
 }

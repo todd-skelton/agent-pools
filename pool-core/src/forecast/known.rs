@@ -55,17 +55,25 @@ pub fn document(list: &[KnownReset]) -> Value {
 /// Checks `{ provider, at, note? }`. `at` needs its offset from UTC, so nobody's zone is guessed.
 pub fn entry(input: &Value, now: f64) -> Result<KnownReset, String> {
     let provider = input["provider"].as_str().filter(|p| providers::provider(p).is_some()).ok_or("provider must be claude or codex")?;
-    let text = input["at"].as_str().unwrap_or_default().trim();
-    let zoned = text.ends_with('Z') || text.len() > 19 && text.is_char_boundary(16) && text[16..].contains(['+', '-']);
-    let at = js::date_parse(text).filter(|t| zoned && t.is_finite()).ok_or("at must be a date and time with its UTC offset, such as 2026-12-26T16:00:00-08:00")?;
+    let at = zoned(&input["at"]).ok_or("at must be a date and time with its UTC offset, such as 2026-12-26T16:00:00-08:00")?;
     if at <= now { return Err("at must be in the future".into()); }
     if at > now + MAX_AHEAD_MS { return Err("at must be within 35 days".into()); }
-    let note = match input.get("note") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.chars().count() <= 200 => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Some(_) => return Err("note must be text of at most 200 characters".into()),
-    };
-    Ok(KnownReset { id: format!("{provider}@{}", js::iso(at)), provider: provider.into(), at, added_at: now, note })
+    Ok(KnownReset { id: format!("{provider}@{}", js::iso(at)), provider: provider.into(), at, added_at: now, note: note(input)? })
+}
+
+/// A date and time that carries its offset from UTC.
+pub(super) fn zoned(v: &Value) -> Option<f64> {
+    let text = v.as_str()?.trim();
+    let zoned = text.ends_with('Z') || text.len() > 19 && text.is_char_boundary(16) && text[16..].contains(['+', '-']);
+    js::date_parse(text).filter(|t| zoned && t.is_finite())
+}
+
+pub(super) fn note(input: &Value) -> Result<Option<String>, String> {
+    match input.get("note") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.chars().count() <= 200 => Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty())),
+        Some(_) => Err("note must be text of at most 200 characters".into()),
+    }
 }
 
 /// The list with `new` added. One already recorded for that time keeps when it was added.
