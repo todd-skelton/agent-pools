@@ -95,6 +95,42 @@ fn the_extra_quota_is_used_before_the_promotion_ends() {
     assert!(a["mode"] == "burn" || n(&a["targetUnitsPerHour"]) > n(&a0["targetUnitsPerHour"]), "{a} {a0}");
 }
 
+/// The target uses the extra quota at a rate the provider can keep up until the end.
+#[test]
+fn the_target_does_not_empty_the_provider_while_the_promotion_runs() {
+    let (from, until) = (now() - 48.0 * HOUR, now() + 198.0 * HOUR);
+    let doc = build(&accounts(50.0), &history(0.4, from, until), vec![promotion(from, until)]);
+    let g = &doc["providers"]["claude"]["guidance"];
+    let segments = g["recommended"]["segments"].as_array().unwrap();
+    let (rate, lasting) = (n(&segments[0]["unitsPerHour"]), n(&g["sustainableUnitsPerHour"]));
+    assert!(rate >= lasting * 2.0 && rate < lasting * 4.0, "{segments:?}");
+    let short = &g["recommended"]["firstShortAt"];
+    assert!(short.is_null() || js::date_parse(short.as_str().unwrap()).unwrap() >= until, "{}", g["recommended"]);
+    // One that has yet to start is not a reason to wait for it.
+    let ahead = build(&accounts(50.0), &history(0.4, 0.0, 0.0), vec![promotion(now() + 48.0 * HOUR, until)]);
+    let segments = ahead["providers"]["claude"]["guidance"]["recommended"]["segments"].clone();
+    assert!((n(&segments[0]["unitsPerHour"]) - lasting).abs() < 1e-9 && n(&segments[1]["unitsPerHour"]) >= lasting * 2.0, "{segments}");
+}
+
+/// Demand that only the promotion can cover: saving starts when it ends, not before.
+#[test]
+fn a_shortage_after_the_end_does_not_call_for_saving_before_it() {
+    let (from, until) = (now() - 160.0 * HOUR, now() + 120.0 * HOUR);
+    // 4 accounts renew 4 units a week, 8 under the promotion; this uses about 7.
+    let samples = |from, until| (0..4).flat_map(|k| history(2.0, from, until).into_iter().map(move |mut s| {
+        let used = n(&s["used"]) / 2.0;
+        s["accountId"] = json!(IDS[k]);
+        s["used"] = json!(used);
+        s
+    })).collect::<Vec<_>>();
+    let running = build(&accounts(50.0), &samples(from, until), vec![promotion(from, until)]);
+    let f = &running["providers"]["claude"];
+    assert!(js::date_parse(f["projection"]["firstOutageAt"].as_str().unwrap()).unwrap() >= until, "{}", f["projection"]);
+    assert_ne!(f["state"], "conserve", "{}", f["demand"]);
+    let over = build(&accounts(50.0), &samples(from, now() - HOUR), vec![promotion(from, now() - HOUR)]);
+    assert_eq!(over["providers"]["claude"]["state"], "conserve", "{}", over["providers"]["claude"]["projection"]);
+}
+
 fn supplies(changes: Vec<(f64, f64)>) -> Vec<Supply> {
     let mut supply = supply_for(&accounts(25.0), "claude", "limit:1", &Map::new(), true);
     for a in &mut supply { a.weight_changes.clone_from(&changes); }

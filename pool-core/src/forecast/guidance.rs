@@ -432,11 +432,42 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     let known: Vec<f64> = supply[0].known_resets.iter().copied().filter(|k| *k < end).collect();
     let announced: Vec<f64> = known.iter().copied().chain(changes.iter().map(|c| c.0)).collect();
     let left: f64 = supply.iter().map(Supply::effective_units_left).sum();
+    let mut burning = false;
     if let Some(&at) = known.first() {
         let usual = f["creditPlan"]["unitsPerHour"].as_f64().unwrap_or(demand).max(demand);
         if left > tolerance && (at - now <= known::NEAR_MS || left / ((at - now) / HOUR) > usual) {
             let until = now + ((at - now) / HOUR).ceil() * HOUR;
-            if let Some(c) = search.evaluate(&policy, &then_natural(&[(until, cap)])) { recommended = c; }
+            if let Some(c) = search.evaluate(&policy, &then_natural(&[(until, cap)])) { recommended = c; burning = true; }
+        }
+    }
+    // Before a promotion ends what is left loses part of its worth, so use more while it runs:
+    // the highest steady pace that does not run out before the end. The search's own answer is
+    // faster still, for the last units, and would leave the provider empty for most of the time.
+    if !changes.is_empty() && !burning {
+        let hour = |t: f64| now + ((t - now) / HOUR).ceil() * HOUR;
+        let starts = changes.iter().take_while(|c| c.1 > 1.0);
+        let floor = starts.clone().fold(natural, |r, c| r * c.1);
+        let from = starts.map(|c| hour(c.0)).last();
+        if let Some(until) = promotion_end(&supply[0]).map(hour).filter(|t| *t < end) {
+            let own: Vec<(f64, f64)> = from.map(|t| (t, natural)).into_iter().collect();
+            let mut at = |rate: f64| {
+                let mut own = own.clone();
+                own.push((until, rate));
+                search.evaluate(&policy, &then_natural(&own))
+            };
+            let lasts = |c: &Candidate| c.run.result.first_outage_at.is_none_or(|t| t >= until);
+            let (mut lo, mut hi) = (floor, floor * PACE.max_factor);
+            recommended = at(lo).unwrap_or(recommended);
+            while lasts(&recommended) && hi - lo > PACE.precision * natural {
+                let mid = (lo + hi) / 2.0;
+                match at(mid) {
+                    Some(c) if lasts(&c) => { recommended = c; lo = mid; }
+                    Some(_) => hi = mid,
+                    None => break,
+                }
+            }
+        } else if from.is_some() {
+            if let Some(c) = search.evaluate(&policy, &then_natural(&[])) { recommended = c; }
         }
     }
     let mut best_view = best.run.view();

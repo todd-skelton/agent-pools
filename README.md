@@ -319,7 +319,10 @@ long as the usage measured under it is read (the value report's `analysisDays`).
 - `remainingUnits`, `weightedAccounts` and `naturalUnitsPerHour` are what the quota is worth now, so they
   double too. `sustainableUnitsPerHour` is the pace that lasts after the promotion.
 - Every simulation gives what is left its usual worth again at `until`; the used percent stays. The
-  difference counts as waste, so the schedule has more used before the end and the usual pace after it.
+  difference counts as waste. The recommended schedule is the highest steady pace that does not run out
+  before the end, then the usual pace.
+- Running short after the end does not put the provider in `conserve` before it: what is saved is worth
+  less by then, and demand is measured anew.
 - `providers.<provider>.promotions` in `/api/capacity` lists those running or ahead.
 
 `shadow/src/dash/` is `dashboard.html` on Corten: `model.rs` ports its pure functions of `S`

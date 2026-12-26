@@ -883,8 +883,9 @@ pub struct SimResult {
     pub remaining_units: f64,
     pub credit_units_left: f64,
     pub outage_hours: f64,
-    /// Those of `outage_hours` in the last 24 hours before an announced reset.
-    pub outage_hours_near_known: f64,
+    /// Those of `outage_hours` in the last 24 hours before an announced reset, or after a running
+    /// promotion ends: they call for no saving now.
+    pub outage_hours_excused: f64,
     pub first_outage_at: Option<f64>,
     pub expiring_units: f64,
     pub credits_used: f64,
@@ -1001,6 +1002,8 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
     let mut pending: Vec<f64> = o.grants.to_vec();
     js::sort_by(&mut pending, |x, y| x - y);
     let mut r = SimResult::default();
+    // Quota saved for after a promotion is worth less there, and by then the demand is measured anew.
+    let promotion_end = accts.iter().find_map(promotion_end);
     let max_runway = o.max_runway_percent;
     let runway_ok = |a: &Supply, t: f64, rate: f64| -> bool {
         if a.holds_credit(t) {
@@ -1151,8 +1154,8 @@ pub fn simulate(supply: &[Supply], rate: &dyn Fn(f64) -> f64, o: &SimOptions) ->
         if need > 1e-12 {
             r.unmet_units += need;
             r.outage_hours += 1.0;
-            if accts.iter().any(|a| a.known_resets.first().is_some_and(|k| k - t <= known::NEAR_MS)) {
-                r.outage_hours_near_known += 1.0;
+            if accts.iter().any(|a| a.known_resets.first().is_some_and(|k| k - t <= known::NEAR_MS)) || promotion_end.is_some_and(|e| t >= e) {
+                r.outage_hours_excused += 1.0;
             }
             r.first_outage_at.get_or_insert(t);
         }
@@ -1177,6 +1180,11 @@ fn natural_units_per_hour(supply: &[Supply]) -> f64 {
     supply
         .iter()
         .fold(0.0, |s, a| s + a.weight / (a.period_ms / HOUR))
+}
+
+/// When what is left becomes worth less, as a promotion ends.
+fn promotion_end(a: &Supply) -> Option<f64> {
+    a.weight_changes.iter().find(|(_, m)| *m < 1.0).map(|(t, _)| *t)
 }
 
 /// The same once every promotion on record is over.
@@ -2223,9 +2231,10 @@ fn forecast_class(
     let m = Measures {
         unknown,
         exhausted_now,
-        // Running short just before everything is reset is the quota being used, not a shortage.
-        outage: base.outage_hours - base.outage_hours_near_known,
-        outage_at_margin: at_margin.outage_hours - at_margin.outage_hours_near_known,
+        // Running short just before everything is reset is the quota being used, not a shortage;
+        // running short once a promotion is over does not call for saving while it runs.
+        outage: base.outage_hours - base.outage_hours_excused,
+        outage_at_margin: at_margin.outage_hours - at_margin.outage_hours_excused,
         wasted: base.wasted_units,
         wasted_at_margin: at_margin.wasted_units,
     };
