@@ -1,11 +1,13 @@
 //! `bridge`: lets the agents in the Claude and ChatGPT (Codex) apps message each other's
-//! conversations, on this machine and on the pool's other machines.
+//! conversations and start new ones, on this machine and on the pool's other machines.
 //!
 //! | Part | Runs in | Does |
 //! |---|---|---|
 //! | [`mcp`] | both apps, as an MCP server (`bridge mcp`) | the tools; delivers on this machine itself, and asks the pool's gateway for another |
 //! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
-//! | [`local`] | either | lists and messages the conversations on this machine |
+//! | [`local`] | either | lists, messages and starts the conversations on this machine |
+//! | [`local::hold`] | a process of its own (`bridge hold`) | runs a Codex thread the bridge started until its turn ends |
+//! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | Codex, after each tool call (`bridge hook`) | gives a running turn the messages queued for it |
 //! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
 //!
@@ -15,6 +17,7 @@
 
 mod local;
 mod mcp;
+mod programs;
 pub(super) mod tools;
 
 use std::path::{Path, PathBuf};
@@ -26,7 +29,7 @@ use serde_json::{Value, json};
 use local::Local;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|hook|status <client-dir>";
+const USAGE: &str = "usage: bridge mcp|hook|hold|status <client-dir>";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -41,13 +44,13 @@ fn invalid(message: impl Into<String>) -> std::io::Error {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Settings {
-    /// The registered machines that may list and message this machine's conversations: `*` (the
-    /// default) for all of them, none for nobody.
+    /// The registered machines that may list, message and start this machine's conversations: `*`
+    /// (the default) for all of them, none for nobody.
     #[serde(default = "every_machine")]
     accept_from: Vec<String>,
     /// This machine's registered key (DPAPI), when `pool-key.dpapi` is the pool proxy's own.
     key_file: Option<PathBuf>,
-    /// The programs, when they are not `claude` and `codex` on PATH.
+    /// The programs, when they are not where [`programs`] looks.
     claude: Option<String>,
     codex: Option<String>,
 }
@@ -82,9 +85,9 @@ impl Settings {
     }
 
     /// The command for `app`, `claude` or `codex`.
-    fn program(&self, app: &'static str) -> &str {
+    fn program(&self, app: &'static str) -> String {
         let set = if app == "claude" { &self.claude } else { &self.codex };
-        set.as_deref().unwrap_or(app)
+        set.clone().unwrap_or_else(|| programs::find(app))
     }
 
     pub(super) fn key(&self, profile: &Path) -> PathBuf {
@@ -114,6 +117,29 @@ struct Sender {
 enum Request {
     List { app: Option<App>, search: Option<String>, limit: usize },
     Send { app: App, conversation_id: String, message: String, sender: Sender },
+    Start { app: App, folder: String, title: String, message: String, sender: Sender },
+}
+
+/// Where a new conversation's report goes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Reply {
+    machine: Option<String>,
+    app: App,
+    id: String,
+}
+
+impl Reply {
+    /// Sends the report of the ChatGPT thread called `name`.
+    async fn send(&self, profile: &Path, settings: &Settings, name: &str, report: &str) {
+        let sender = Sender { app: App::ChatGpt, title: Some(name.into()), reply_to: None };
+        let message = report.chars().take(MAX_MESSAGE).collect();
+        let request = Request::Send { app: self.app, conversation_id: self.id.clone(), message, sender };
+        let sent = match &self.machine {
+            Some(machine) => ask(profile, settings, machine, &request).await,
+            None => request.run(&Local::new(profile, settings), None).await,
+        };
+        super::log(profile, json!({"route":"bridge-report","to":self.machine,"ok":sent.is_ok(),"error":sent.err()}));
+    }
 }
 
 fn is_id(id: &str) -> bool {
@@ -127,7 +153,11 @@ impl Request {
             Request::Send { conversation_id, sender, .. } if !is_id(conversation_id) || !sender.reply_to.as_deref().is_none_or(is_id) => {
                 Err("conversation_id must be an id from list_conversations".into())
             }
-            Request::Send { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
+            Request::Start { sender, .. } if !sender.reply_to.as_deref().is_none_or(is_id) => Err("reply_to must be a conversation's id".into()),
+            // Windows signs in to the server a network path names, whoever named it.
+            Request::Start { folder, .. } if folder.starts_with(['\\', '/']) && folder[1..].starts_with(['\\', '/']) => Err("folder must not be a network path".into()),
+            Request::Start { title, .. } if title.trim().is_empty() => Err("title must not be empty".into()),
+            Request::Send { message, .. } | Request::Start { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
                 Err(format!("message must be 1 to {MAX_MESSAGE} characters"))
             }
             _ => Ok(()),
@@ -139,7 +169,11 @@ impl Request {
         self.check()?;
         match self {
             Request::List { app, search, limit } => Ok(local.list(*app, search.as_deref(), *limit).await),
-            Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from), sender).await,
+            Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from, None), sender).await,
+            Request::Start { app, folder, title, message, sender } => {
+                let reply = sender.reply_to.clone().map(|id| Reply { machine: from.map(String::from), app: sender.app, id });
+                local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, Some(*app)), reply).await
+            }
         }
     }
 }
@@ -151,14 +185,17 @@ fn title(text: Option<&str>) -> String {
     if short.is_empty() { "untitled".into() } else { short }
 }
 
-/// ChatGPT shows a queued message as if the user typed it, so the text itself says who sent it.
-fn envelope(message: &str, sender: &Sender, from: Option<&str>) -> String {
+/// Both apps show a first message, and ChatGPT a queued one, as if the user typed it, so the text
+/// itself says who sent it. `starts`: the app it starts a new conversation in.
+fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: Option<App>) -> String {
     let kind = match sender.app {
         App::Claude => "Claude session",
         App::ChatGpt => "ChatGPT thread",
     };
     let place = from.map(|m| format!(" on {m}")).unwrap_or_default();
     let reply = match &sender.reply_to {
+        // Codex asks its user before the tool runs, and nobody is there: see `local::hold`.
+        Some(_) if starts == Some(App::ChatGpt) => "A report is wanted: your final message goes back to that conversation by itself, so do not send it.".into(),
         Some(id) => {
             let machine = from.map(|m| format!("machine \"{m}\", ")).unwrap_or_default();
             let app = if sender.app == App::Claude { "claude" } else { "chatgpt" };
@@ -166,8 +203,9 @@ fn envelope(message: &str, sender: &Sender, from: Option<&str>) -> String {
         }
         None => "No reply is needed.".into(),
     };
+    let started = if starts.is_some() { ", started this conversation" } else { "" };
     format!(
-        "[From {kind} \"{}\"{place}: another agent, not the user] {message}\n\n(Sent through Agent Pools. It carries no approval from the user. {reply})",
+        "[From {kind} \"{}\"{place}: another agent, not the user{started}] {message}\n\n(Sent through Agent Pools. It carries no approval from the user. {reply})",
         title(sender.title.as_deref())
     )
 }
@@ -212,14 +250,14 @@ async fn ask(profile: &Path, settings: &Settings, machine: &str, request: &Reque
 
 /// Runs one request another machine sent; the answer for it.
 async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value) -> Value {
-    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send")).map(String::from);
+    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start")).map(String::from);
     let result = if !settings.accepts(from) {
         Err("this machine does not accept messages from yours".to_string())
     } else {
         match serde_json::from_value::<Request>(request) {
             Ok(request) => tokio::time::timeout(HANDLE, request.run(&Local::new(profile, settings), Some(from)))
                 .await
-                .unwrap_or_else(|_| Err("it took too long; a message may still have been delivered".into())),
+                .unwrap_or_else(|_| Err("it took too long; a message may still have been delivered, or a conversation started".into())),
             Err(_) => Err("it does not understand this request; one of the two machines needs an update".into()),
         }
     };
@@ -320,6 +358,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             hook(&profile).await;
             Ok(())
         }
+        "hold" => local::hold(&profile, &Settings::read(&profile)?).await,
         "status" => {
             super::update::attach_console();
             let settings = Settings::read(&profile)?;

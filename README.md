@@ -1684,9 +1684,10 @@ Current models, quotas and prices do not belong in it: it says where to read the
 
 ### Messages between conversations
 
-An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app and send one a
-message, on its own machine or on another machine of the pool. Both apps run the same MCP server,
-`pools-rs bridge mcp <client-dir>`, which has two tools: `list_conversations` and `send_message`.
+An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app, send one a
+message, and start a new one, on its own machine or on another machine of the pool. Both apps run the
+same MCP server, `pools-rs bridge mcp <client-dir>`, which has three tools: `list_conversations`,
+`send_message` and `start_conversation`.
 
 | Part | Where | What |
 |---|---|---|
@@ -1699,8 +1700,9 @@ pool, and at startup the splitter adds the MCP server to Claude and Codex. Resta
 load it. It does this once for each app, keeps an entry that was already there, and records it in
 `bridge-tools.json`, so an entry you remove stays removed; `claude-models disable` takes out what it
 added. An app installed after the splitter gets the entry at the splitter's next start. The app's command,
-`claude` or `codex`, must be on `PATH`; the desktop app alone is not enough. A Claude profile other than
-`~/.claude` needs the commands by hand:
+`claude` or `codex`, may be on `PATH`, where its installer puts it, or the desktop app's own copy: the
+newest under `%APPDATA%\Claude\claude-code` or `%LOCALAPPDATA%\OpenAI\Codex\bin`. A Claude profile other
+than `~/.claude` needs the commands by hand:
 
 ```powershell
 $bridge = "$HOME\.agent-pools\claude-split\bridge.cmd"
@@ -1731,12 +1733,14 @@ receiving off, and `["*"]`, the default, is every registered machine:
 
 The splitter reads this again within a minute, without a restart. Optional: `keyFile` (this machine's
 registered key, sealed with DPAPI, when `pool-key.dpapi` is the proxy's own key, which names no
-machine), and `claude` and `codex` (the programs, when they are not on `PATH`). `pools-shadow bridge
+machine), and `claude` and `codex` (the programs, when they are somewhere else). `pools-shadow bridge
 status <client-dir>` shows the machine's registered name and which machines accept it now.
 
 **Trust.** A message starts work in an agent that has the user's access, and a machine that may send
-can also list this one's conversation titles and folders. Registering a machine with the pool
-therefore lets its agents do both on every machine that has not narrowed `acceptFrom`: register only
+can also list this one's conversation titles and folders and start new conversations in any folder.
+A new conversation has the receiving machine's own permission settings, so on one that is set to skip
+permission prompts it does what it is asked without any. Registering a machine with the pool
+therefore lets its agents do all of this on every machine that has not narrowed `acceptFrom`: register only
 machines you trust that far, and `remove` or `disable` one that is lost. The gateway takes the sender's name from the key it
 presented, and the receiving machine checks that name again. A message says which agent sent it and
 that it carries no approval from the user; ChatGPT has no other way to show that, since a queued
@@ -1755,10 +1759,29 @@ To Claude with `$.session.send` from a mod in a one-shot `claude -p`, which drop
 no model runs: `delivered` once the session has it. The session must be running, and one that bypasses permission prompts holds the
 message for its user unless its `crossSessionInbound` setting is `accept`.
 
+**New conversations.** `start_conversation` takes the app, the full path of an existing folder on that
+machine (not a network path), a title and the first message. It answers with the new conversation's id
+once the work has begun, about 2 s for Claude and 10 to 30 s for Codex, or `starting` after 40 s. For a report at the end, ask with
+`expects_reply`.
+
+A Claude session starts with `claude --bg`: Claude Code's own background service runs it, `claude agents`
+lists it, and a question or permission prompt waits there. Claude refuses a folder whose trust prompt
+nobody has accepted. The session stays open, so `send_message` can go on with it.
+
+A Codex thread needs a process that has it open. The splitter runs `bridge hold` for that, on this
+machine too (through the gateway, so a narrowed `acceptFrom` must name the machine itself), because
+Claude Code ends what its MCP servers started when it closes. It outlives a restart of the splitter,
+starts the thread in a `codex app-server`, waits until it has been idle for 15 s and ends; the ChatGPT
+app lists the thread like any other. Nobody is there to approve anything, so an approval that reaches
+the user under that machine's settings is declined, and the agent is told. Codex asks before
+`send_message` too, so when a report is wanted the same process sends the first turn's final message
+back. After that, a message waits until the thread is opened there.
+
 **Limits.** A machine that is off is an error for the sender, not a queue. macOS and Linux clients
 have no splitter, so they can neither send nor receive. Regular chats, outside Claude's Code tab and
-Codex threads, are not reached. Nothing but `expects_reply` being off by default stops two agents from
-answering each other.
+Codex threads, are not reached. Both machines need a client that knows a request, so `start_conversation`
+to one that was not updated is refused. Nothing but `expects_reply` being off by default stops two agents
+from answering each other.
 
 `cargo test -p pools-gateway --test gateway` covers the gateway's part and `cargo test -p pools-shadow
 --lib claude_client::bridge` the client's, with (on Windows) a request between two made-up machines

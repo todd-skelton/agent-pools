@@ -25,7 +25,7 @@ pub(in super::super) async fn provide(profile: &Path) {
     let Some(claude) = super::super::models::managed_directory(profile).filter(|c| skill::users_own(c)) else { return };
     let Ok(settings) = Settings::read(profile) else { return };
     let codex = skill::apps(&claude).len() > 1;
-    add(profile, settings.program("claude"), codex.then(|| settings.program("codex"))).await;
+    add(profile, &settings.program("claude"), codex.then(|| settings.program("codex")).as_deref()).await;
 }
 
 async fn add(profile: &Path, claude: &str, codex: Option<&str>) {
@@ -71,10 +71,10 @@ pub(in super::super) async fn remove(profile: &Path) {
     let done = state(profile);
     let Ok(settings) = Settings::read(profile) else { return };
     if done.get("claude").is_some_and(|s| s == "added") {
-        let _ = run(settings.program("claude"), &["mcp", "remove", NAME, "-s", "user"], "").await;
+        let _ = run(&settings.program("claude"), &["mcp", "remove", NAME, "-s", "user"], "").await;
     }
     if done.get("codex").is_some_and(|s| s == "added") {
-        let _ = run(settings.program("codex"), &["mcp", "remove", NAME], "").await;
+        let _ = run(&settings.program("codex"), &["mcp", "remove", NAME], "").await;
     }
     let _ = std::fs::remove_file(profile.join(STATE));
 }
