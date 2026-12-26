@@ -323,7 +323,8 @@ long as the usage measured under it is read (the value report's `analysisDays`).
   before the end, then the usual pace.
 - Running short after the end does not put the provider in `conserve` before it: what is saved is worth
   less by then, and demand is measured anew.
-- `providers.<provider>.promotions` in `/api/capacity` lists those running or ahead.
+- `providers.<provider>.promotions` in `/api/capacity` lists those running or ahead. While one runs and
+  there is no guidance (an account's reading is stale), `/api/work` targets `naturalUnitsPerHour`.
 
 `shadow/src/dash/` is `dashboard.html` on Corten: `model.rs` ports its pure functions of `S`
 (`/api/status`), `V` (`/api/value`) and `NOW` (names kept, so the two read side by side),

@@ -112,6 +112,24 @@ fn the_target_does_not_empty_the_provider_while_the_promotion_runs() {
     assert!((n(&segments[0]["unitsPerHour"]) - lasting).abs() < 1e-9 && n(&segments[1]["unitsPerHour"]) >= lasting * 2.0, "{segments}");
 }
 
+/// A stale reading leaves the forecast without guidance for some minutes.
+#[test]
+fn without_guidance_the_target_is_what_renews_now() {
+    let (from, until) = (now() - 48.0 * HOUR, now() + 198.0 * HOUR);
+    let mut accounts = accounts(50.0);
+    accounts[3]["usageStale"] = json!(true);
+    let advice = |d: &Value| work::build_advice(Some(d), None, &[], now())["providers"]["claude"]["advice"].clone();
+    let doc = build(&accounts, &history(0.4, from, until), vec![promotion(from, until)]);
+    let f = &doc["providers"]["claude"];
+    assert!(f["guidance"].is_null());
+    let a = advice(&doc);
+    assert_eq!((&a["mode"], &a["source"]), (&json!("pace"), &json!("natural")), "{a}");
+    assert!((n(&a["targetUnitsPerHour"]) - 8.0 / 168.0).abs() < 1e-4, "{a}");
+    assert!(n(&f["pace"]["fullUse"]["unitsPerHour"]) > n(&a["targetUnitsPerHour"]), "{}", f["pace"]["fullUse"]);
+    let usual = build(&accounts, &history(0.4, 0.0, 0.0), vec![]);
+    assert_eq!(advice(&usual)["source"], "pace", "as before without one");
+}
+
 /// Demand that only the promotion can cover: saving starts when it ends, not before.
 #[test]
 fn a_shortage_after_the_end_does_not_call_for_saving_before_it() {

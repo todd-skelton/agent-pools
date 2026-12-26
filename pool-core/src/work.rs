@@ -322,7 +322,10 @@ fn advise(forecast: Option<&Value>, provider: &str, now: f64) -> Advice {
     }
     let pace = f.get("pace");
     let computed = js::date_parse_value(js::get(pace, "computedAt"));
-    if computed.is_finite() && computed <= now && now - computed <= PACE_FRESH_MS {
+    // The steady pace that gets the most out of quota which loses worth when a promotion ends is
+    // far above what the provider can keep up; without guidance, what renews now is the target.
+    let promoted = crate::forecast::promo::running(f, now);
+    if !promoted && computed.is_finite() && computed <= now && now - computed <= PACE_FRESH_MS {
         let then = js::get(pace, "then");
         let rate = if then.is_some_and(|t| js::date_parse_value(t.get("from")) <= now) {
             js::finite(js::get(then, "unitsPerHour"))
