@@ -93,6 +93,19 @@ fn routing_accounts(accounts: &[Value]) -> Vec<Account> {
     accounts.iter().map(Account::from_value).collect()
 }
 
+/// Banked resets that wait for the provider's announced one: it is near, they outlive it, and
+/// spending them now would only buy the hours until then.
+fn held_credits<'a>(accounts: &'a [Value], policy: &'a CyclePolicy, now: f64) -> impl Iterator<Item = String> + 'a {
+    accounts.iter().filter(|a| str_at(a, "provider") == Some(policy.reset.provider.as_str())).flat_map(move |a| {
+        ["credits", "modelCredits"].into_iter().flat_map(move |k| js::values(at(a, k))).filter_map(move |c| {
+            let raw = js::coalesce([at(c, "expires_at"), at(c, "expiresAt")]);
+            let expiry = raw.map_or(f64::INFINITY, |t| js::date_parse_value(Some(t)));
+            crate::forecast::known::holds(policy.known_reset, expiry, now)
+                .then(|| credit_key(&js::to_string(at(a, "id")), at(c, "id")))
+        })
+    })
+}
+
 /// `resetExpected(state, policy, accounts, now)`: whether automation is about to act.
 pub fn reset_expected(state: &Value, policy: Option<&CyclePolicy>, accounts: &[Value], now: f64) -> bool {
     let Some(policy) = policy.filter(|p| p.reset.enabled) else { return false };
@@ -103,7 +116,7 @@ pub fn reset_expected(state: &Value, policy: Option<&CyclePolicy>, accounts: &[V
     if let Some(pending) = slot.and_then(|s| at(s, "pending")).filter(|p| js::truthy(Some(p))) {
         return str_at(pending, "phase") != Some("attention");
     }
-    let skip: HashSet<String> = active_refusals(slot, now).keys().cloned().collect();
+    let skip: HashSet<String> = active_refusals(slot, now).keys().cloned().chain(held_credits(accounts, policy, now)).collect();
     choose_reset(&routing_accounts(accounts), &policy.routing(), now, &skip, None).is_some()
 }
 
@@ -152,7 +165,7 @@ pub async fn process_reset<L: Lifecycle + Sync>(state: &mut Value, policy: &Cycl
             None => {}
         }
     }
-    let skip: HashSet<String> = refused.keys().cloned().collect();
+    let skip: HashSet<String> = refused.keys().cloned().chain(held_credits(&accounts, policy, now)).collect();
     let routing = routing_accounts(&accounts);
     let p = policy.routing();
     let automatic = choose_reset(&routing, &p, now, &skip, before_lapse.as_ref());

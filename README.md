@@ -254,7 +254,7 @@ copy the published plan without simulation; null values carry `creditPlanReason`
 
 `sustainableUnitsPerHour` is natural renewal only. `finiteHorizonUnitsPerHour` includes the
 modeled banked benefit and ends at `until`; it is not indefinitely sustainable. No future
-grants are assumed. Every candidate rate is finite and capped at 100 times natural supply;
+grants are assumed, other than [known resets](#known-resets). Every candidate rate is finite and capped at 100 times natural supply;
 a segment at that ceiling carries `uncapped: true`, meaning use as fast as possible, and its
 `unitsPerHour` is the modeled ceiling rather than a target. For OpenAI, a reset restarts the
 window clock, so time spent draining before each redemption delays later renewals: the search
@@ -265,6 +265,36 @@ baseline still leaves it idle until its drain turn. `feasibility: "unverified"` 
 avoids treating the quota model as a measured throughput limit. More useful work and a different account schedule may be required. Guidance never
 records hypothetical work as actual demand or redeems a real credit. Unknown/stale account
 readings suppress guidance, and disabled automation prevents credit use in candidate runs.
+
+#### Known resets
+
+A provider sometimes announces that it will reset everyone's usage at a certain time. What is left of
+the quota then is lost, so record it and the forecast has the quota used first. On the dashboard,
+**Known resets** takes the provider, the latest time announced, its time zone and a note; or send the
+service's own write (as for `/api/work`; `GET` lists them):
+
+```json
+POST /api/known-resets
+{ "provider": "codex", "at": "2026-12-26T16:00:00-08:00", "note": "second reset, by 4 pm PST" }
+{ "id": "codex@2026-12-27T00:00:00.000Z", "remove": true }
+```
+
+`at` needs its offset from UTC and must be within 35 days. The list is `state/known-resets.json`; a
+write starts a refresh, which rebuilds the forecast (`pool-core/src/forecast/known.rs`):
+
+- Every simulation empties the provider's windows at that time. A Codex window restarts its clock then,
+  as OpenAI's reset of 2026-12-25 did; a Claude window is assumed to keep its renewal date, as with a refill.
+- The recommended schedule is uncapped until the reset (`advice.mode` is `burn`, `knownResetAt` its time) in
+  the last 24 hours, and earlier when using up what is left takes more than the planning demand.
+- While it is, the balance goes to that provider with every step at once (`known-codex-reset`), instead
+  of ramping, unless both providers have one. Nothing starts work by itself: orchestrators that read the
+  advice do.
+- Running short in the last 24 hours before it does not put the provider in `conserve`.
+- Automation does not spend a banked reset in the last 24 hours before a free one, unless the banked one
+  expires first. You can still spend one by hand.
+- An announcement is a latest time. When, in the last 24 hours before it, most of the provider's running
+  weekly windows start again before they were due, the reset has landed (`status: landed`) and the burn ends.
+  At `at` it ends in any case; if the reset is late, record the new time.
 
 `shadow/src/dash/` is `dashboard.html` on Corten: `model.rs` ports its pure functions of `S`
 (`/api/status`), `V` (`/api/value`) and `NOW` (names kept, so the two read side by side),

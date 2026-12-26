@@ -123,6 +123,7 @@ pub fn Dash<'a>(req: &'a Req, title: &'a str, header: &'a Header, writable: bool
                                 <form class={Inline} method="post" action={url::RefreshNow}>
                                     <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}><button type="submit" title="Run a refresh cycle now">"Refresh"</button></Button>
                                 </form>
+                                <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}><a href={url::KnownResets}>"Known resets"</a></Button>
                                 <Button variant={ButtonVariant::Primary} size={ButtonSize::Sm}><a href={url::Signin { provider: None, account: None }}>"Add account"</a></Button>
                             } else {
                                 <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}><button type="button" disabled title={READ_ONLY}>"Refresh"</button></Button>

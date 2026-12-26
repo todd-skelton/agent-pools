@@ -109,6 +109,10 @@ pub trait Io: Sync {
     fn refill_demand(&self, _policy: &ResetPolicy, _now: f64) -> Option<Result<Option<Value>, Failure>> {
         None
     }
+    /// The provider's next announced reset, if the owner recorded one.
+    fn known_reset(&self, _provider: &str, _now: f64) -> Option<f64> {
+        None
+    }
     /// `drainFirst({ provider, now })`: account id to credit expiry (ms) for planned holders.
     fn drain_first(&self, _provider: &str, _now: f64) -> Option<Result<Option<HashMap<String, f64>>, Failure>> {
         None
@@ -130,6 +134,8 @@ pub struct CyclePolicy {
     pub reset: ResetPolicy,
     pub refill_demand: Option<Value>,
     pub drain_first: Option<HashMap<String, f64>>,
+    /// The provider's next announced reset, for which banked ones are held.
+    pub known_reset: Option<f64>,
 }
 
 impl CyclePolicy {
@@ -619,7 +625,7 @@ impl Refresh {
                 }
             }
             let drain_first = if reset.redemption == "refill" { boosts[p.id].clone() } else { None };
-            policies.push(CyclePolicy { reset, refill_demand, drain_first });
+            policies.push(CyclePolicy { reset, refill_demand, drain_first, known_reset: io.known_reset(p.id, now) });
         }
         let policy_of = |id: &str| policies.iter().find(|p| p.reset.provider == id);
         for p in PROVIDERS.iter() {

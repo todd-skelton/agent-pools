@@ -10,6 +10,8 @@
 //! | `GET /api/status`, `/api/capacity`, `/api/ladders`, `/api/value` | the service's documents, from the files |
 //! | `GET /api/work` | `work-advice/v1`: capacity advice per provider and declared work's measured cost (`pool_core::work`) |
 //! | `POST /api/work` | on a copy only: records a declaration (same-origin JSON); never refused for capacity |
+//! | `GET /api/known-resets` | the resets a provider announced, as the owner recorded them |
+//! | `POST /api/known-resets` | on a copy only: `{ provider, at, note? }` records one, `{ id, remove: true }` takes it off |
 //! | `GET /api/parity` | the parity counts and recent checks as JSON |
 //! | `GET /api/health`, `POST /api/refresh`, `/api/login`, `/api/callback` | on a copy only (`run-copy`): the write side, through the stand-in proxy; 404 on the read-only shadow |
 //! | `POST /api/shutdown` | on a copy only: with the run's management key as a Bearer, 202 and the copy stops (`corten::shutdown`); other writes get 503 while it does |
@@ -20,6 +22,7 @@ use pool_core::js;
 use serde_json::{Value, json};
 
 use crate::dash::refill::{review as refill_review, submit as refill_submit};
+use crate::dash::resets::{add as resets_add, page as resets_page, remove as resets_remove};
 use crate::dash::signin::{cancel as signin_cancel, finish as signin_finish, open as signin_open, page as signin_page};
 use crate::dash::{accounts, live, overview, policy, usage};
 use crate::parity::{self, Kind, Outcome};
@@ -177,6 +180,12 @@ pub mod url {
         pub account: Option<&'a str>,
     }
 
+    #[route("/resets", get = resets_page, post = resets_add)]
+    pub struct KnownResets;
+
+    #[route("/resets/remove", post = resets_remove)]
+    pub struct KnownResetRemove;
+
     #[route("/signin", get = signin_page, post = signin_open)]
     pub struct Signin<'a> {
         pub provider: Option<&'a str>,
@@ -209,6 +218,9 @@ pub mod url {
 
     #[route("/api/work", get = work_json, post = work_declare)]
     pub struct Work;
+
+    #[route("/api/known-resets", get = known_resets_json, post = known_resets_write)]
+    pub struct KnownResetsJson;
 
     #[route("/api/value", get = value_json)]
     pub struct ValueJson;
@@ -300,6 +312,42 @@ async fn work_declare(State(shadow): State<Shared>, Caller(owner): Caller<Owner>
         Ok(Ok(d)) => send(StatusCode::OK, pool_core::work::view(&d)),
         Ok(Err(crate::work_log::Refusal::Invalid(m))) => error(StatusCode::BAD_REQUEST, &m),
         Ok(Err(crate::work_log::Refusal::Io(m))) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `GET /api/known-resets`: `known-resets/v1`.
+async fn known_resets_json(State(shadow): State<Shared>) -> JsonStatus {
+    let root = data_root(&shadow);
+    match tokio::task::spawn_blocking(move || crate::known_resets::read(&root)).await {
+        Ok(Ok(list)) => send(StatusCode::OK, pool_core::forecast::known::document(&list)),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `POST /api/known-resets`: records or takes off an announced reset, then a refresh cycle
+/// rebuilds the forecast with it.
+async fn known_resets_write(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+    let copy = match copy_of(&shadow) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if let Err(e) = refuse_while_closing(&copy) {
+        return e;
+    }
+    let input = match json_input(&headers, &body, tailnet_origin(&shadow, owner)) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let root = copy.io.root.clone();
+    match tokio::task::spawn_blocking(move || crate::known_resets::write(&root, &input, now_ms())).await {
+        Ok(Ok(list)) => {
+            copy.trigger.request();
+            send(StatusCode::OK, pool_core::forecast::known::document(&list))
+        }
+        Ok(Err(crate::known_resets::Refusal::Invalid(m))) => error(StatusCode::BAD_REQUEST, &m),
+        Ok(Err(crate::known_resets::Refusal::Io(m))) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }

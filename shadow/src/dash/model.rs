@@ -596,6 +596,18 @@ impl<'a> Ctx<'a> {
             ));
         }
         for (p, f) in js::entries(self.cap()) {
+            let Some(r) = self.known_reset(&p) else { continue };
+            let left = n(get(f.get("supply"), "remainingUnits"));
+            if left < 0.05 || left.is_nan() { continue; }
+            items.push(Item::new(
+                Tone::Info,
+                Some(&p),
+                format!("{} usage is reset {}", self.pname(&p), self.dt(r.get("at"))),
+                format!("{} left now would be lost then. Start the useful {} work that is ready.", aw(left), self.pname(&p)),
+                vec![Act::Go { text: "See the schedule".into(), view: View::Overview, anchor: None }],
+            ));
+        }
+        for (p, f) in js::entries(self.cap()) {
             let f = Some(f);
             let t = self.term(&p);
             let pr = get(f, "projection");
@@ -1096,6 +1108,22 @@ impl<'a> Ctx<'a> {
             && at <= self.now && self.now - at < 15.0 * 60000.0 && expires > self.now).then_some(g)
     }
 
+    /// The provider's next announced reset the forecast still counts on.
+    fn known_reset(&self, p: &str) -> Option<&'a Value> {
+        arr(self.f(p)?.get("knownResets")).iter().find(|r| r["status"] == "ahead" && js::date_parse_value(r.get("at")) > self.now)
+    }
+
+    /// Where a recorded reset stands, by the forecast's reading of the accounts.
+    pub fn known_reset_status(&self, r: &pool_core::forecast::known::KnownReset, now: f64) -> &'static str {
+        if r.at <= now { return "past"; }
+        let seen = self.f(&r.provider).and_then(|f| arr(f.get("knownResets")).iter().find(|k| k["id"] == r.id.as_str()));
+        match seen.and_then(|k| k["status"].as_str()) {
+            Some("landed") => "landed early",
+            Some(_) => "ahead, counted in the forecast",
+            None => "ahead, in the forecast after the next refresh",
+        }
+    }
+
     /// The reset dispatch signal: its title, its detail, and whether it asks for routing now.
     fn reset_dispatch(&self, p: &str) -> Option<(&'static str, String, bool)> {
         let d = self.f(p)?.get("resetDispatch")?;
@@ -1125,13 +1153,19 @@ impl<'a> Ctx<'a> {
             row("Additional work in schedule", aw(n(g.get("extraWorkNeededUnits"))), format!("by {}; not a minimum workload claim", self.dt(g.get("until"))), false),
         ];
         let steady = get(g.get("bestFound"), "steadyUnitsPerHour").and_then(Value::as_f64);
+        if let Some(r) = self.known_reset(p) {
+            let note = r["note"].as_str().map_or_else(String::new, |s| format!(" ({s})"));
+            rows.insert(0, row("Known reset", self.dt(r.get("at")), format!("everyone's usage is reset by then; what is left is lost{note}"), true));
+        }
         if let Some((title, detail, now)) = self.reset_dispatch(p) {
             rows.insert(0, row(if now { "Dispatch now" } else { "Reset dispatch" }, title.into(), detail, now));
         }
         rows.push(row("Tested steady alternative", steady.map_or_else(|| "Front-load work now".into(), wk), "lowest tested steady pace near the best-found result; may need different account priorities; feasibility unverified".into(), false));
         for segment in arr(get(best, "segments")) {
             let span = format!("{} to {}", self.dt(segment.get("from")), self.dt(segment.get("until")));
-            let (value, note) = if segment["uncapped"] == true {
+            let (value, note) = if segment["uncapped"] == true && self.known_reset(p).is_some_and(|r| r["at"] == segment["until"]) {
+                ("Uncapped".into(), format!("as fast as useful work allows, until the known reset; {span}"))
+            } else if segment["uncapped"] == true {
                 ("Uncapped".into(), format!("as fast as possible until the banked {}s are used; modeled {span} at the search ceiling", self.term(p)))
             } else if n(segment.get("unitsPerHour")) == 0.0 {
                 ("Pause".into(), format!("{span}; no window renews in this span"))

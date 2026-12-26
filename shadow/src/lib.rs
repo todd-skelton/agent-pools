@@ -20,6 +20,7 @@ mod client_release;
 pub mod codex_catalog;
 mod dash;
 mod design;
+mod known_resets;
 mod live;
 mod parity;
 mod served;
