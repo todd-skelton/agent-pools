@@ -156,4 +156,4 @@ try {
   throw 'Native cutover failed; backed-up settings/task definitions were restored. Check local task state before continuing.'
 }
 [pscustomobject]@{ clientRoot = $ClientRoot; nativeExe = $native; task = $TaskName; defaultClaudeProfile = $ClaudeProfile; backup = $backup; nodeRuntimeRequired = $false } | ConvertTo-Json
-Write-Warning 'Desktop must use signed-in local Code mode, not an applied gateway entry or cloud environment. Sign into Claude.ai and enable Remote Control in Claude when needed; this installer does not change gateway-library entries or consent.'
+Write-Warning 'To use Claude: Desktop must use signed-in local Code mode, not an applied gateway entry or cloud environment. Sign into Claude.ai and enable Remote Control in Claude when needed; this installer does not change gateway-library entries or consent.'

@@ -10,6 +10,7 @@ What it sets up:
 
 | Client | Inference goes to | Your own sign-in |
 |---|---|---|
+| Splitter (every Windows machine, with or without the apps below) | the pool, for Claude Code; it also carries messages between machines and shows the pool's alerts | none |
 | Codex (CLI and desktop app) | the pool, as provider `agent_pools` | a ChatGPT sign-in of your choice is required (it enables tools such as image generation); the gateway drops it before the pool |
 | Claude Code (Windows) | the pool, through a local splitter | a first-party Claude.ai login of your choice is still required |
 
@@ -55,7 +56,8 @@ can still ask for it, including an agent; rule 1 below is what keeps it out of t
    `git clone https://github.com/todd-skelton/agent-pools` (run every command below from its root).
 3. Windows: PowerShell 7.2 or later (`pwsh`). macOS/Linux: `bash`, `curl`, `openssl` and `python3`,
    and on Linux either `secret-tool` with a running Secret Service, or accept the file store (step 1).
-4. Codex installed (`codex --version`). Claude Code too if it should use the pool (Windows).
+4. Codex, Claude Code (Windows), both or neither. On Windows, do step 3 whichever is installed; do steps
+   4 and 5 for the apps this machine has. For an app installed later, come back to its step.
 
 Confirm the gateway is reachable. A 401 is the expected answer here, because no key was sent:
 
@@ -119,7 +121,52 @@ pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Check     # Wi
 Expect `registered` (HTTP 200). `not registered` (401) means the owner has not run the command yet
 or used a different hash; do not retry in a loop (see the lockout above).
 
-## 3. Codex
+## 3. Splitter (every Windows machine)
+
+Install it whether or not Codex or Claude Code is on this machine:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\remote-client\Bootstrap-SignedInCode.ps1   # expect: Client running with the model picker loaded.
+```
+
+The bootstrap takes the pool URL and key from step 1 (`~/.agent-pools/machine.json` and
+`machine-key.dpapi`), checks the key with the pool, downloads the `pools-rs.exe` release the pool
+approved (the latest when it approved none), refuses it unless its published SHA-256 matches,
+installs the at-logon splitter task (`Agent Pools - Claude split`), points Claude Code's settings at
+the local splitter, and adds the pool's models to its picker. It writes those settings in `~/.claude`
+even when Claude Code is not installed, so Claude uses the pool from its first start. No admin rights
+are needed. Only Messages, token counting and model discovery go to the pool; sign-in, sessions,
+policy and Remote Control stay with the first-party Claude.ai login. Details: the `Signed-in Claude
+Code` section of the [README](../README.md#signed-in-claude-code).
+
+To update later, when the pool approves a newer build (a notification says so), run this while no
+Claude session is working, because it restarts the splitter:
+
+```powershell
+& "$HOME\.agent-pools\claude-split\update.cmd" --check   # what is offered
+& "$HOME\.agent-pools\claude-split\update.cmd"
+```
+
+It checks the build's signature, keeps the machine's key and settings, and returns to the previous
+build if the new one does not answer. A client installed before `update.cmd` existed needs one
+more run of the bootstrap above.
+
+With the splitter, agents in the Claude and Codex apps can message each other's conversations, on this
+machine and between all the pool's machines. At each start (sign-in, or an update) the splitter adds the
+messaging tools to the apps it finds, once per app; restart the app to load them. An app installed later
+gets them at the splitter's next start. It needs the app's command (`claude` or `codex`) on `PATH`: a
+machine with only the desktop app does not get the tools, and messages to that app fail. Tell
+the user that agents on the pool's other machines can then start work here and see its conversation
+titles, and that `"bridge": { "acceptFrom": [] }` in `splitter.json` turns that off. See
+`Messages between conversations` in the [README](../README.md#messages-between-conversations). The
+Codex hook described there is optional, and runs only after the user trusts it (**Settings > Hooks**, or
+`/hooks`).
+
+macOS and Linux: not supported yet (the splitter uses DPAPI and Task Scheduler). Go on to step 4.
+
+## 4. Codex
+
+Skip this step when Codex is not installed (`codex --version`).
 
 ```powershell
 pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Codex
@@ -173,52 +220,25 @@ Notes:
    the thread's tools, which reads nothing from Claude's prompt cache and writes the whole history
    again. A machine connected before 2026-12-25 needs `Codex` rerun once, then Codex restarted.
 
-## 4. Claude Code (Windows)
+## 5. Claude Code (Windows)
+
+Skip this step when Claude Code is not installed (`claude --version`). Step 3 has already pointed it at
+the pool.
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\remote-client\Bootstrap-SignedInCode.ps1
 claude auth login --claudeai    # the user signs in; skip if Claude Code is already signed in
 claude -p "Reply with exactly: gateway-ok"
 ```
 
-The bootstrap takes the pool URL and key from step 1 (`~/.agent-pools/machine.json` and
-`machine-key.dpapi`), checks the key with the pool, downloads the `pools-rs.exe` release the pool
-approved (the latest when it approved none), refuses it unless its published SHA-256 matches,
-installs the at-logon splitter task
-(`Agent Pools - Claude split`), points Claude Code's settings at the local splitter, and adds the
-pool's models to the picker. No admin rights are needed. Only Messages, token counting and model
-discovery go to the pool; sign-in, sessions, policy and Remote Control stay with the first-party
-Claude.ai login. Signing in, switching Claude Desktop to `Sign in with Claude.ai` and Remote
-Control consent are the user's steps. Details: the `Signed-in Claude Code` section of the
-[README](../README.md#signed-in-claude-code).
+Signing in, switching Claude Desktop to `Sign in with Claude.ai` and Remote Control consent are the
+user's steps.
 
-macOS and Linux: not supported yet (the splitter uses DPAPI and Task Scheduler).
-
-To update later, when the pool approves a newer build (a notification says so), run this while no
-Claude session is working, because it restarts the splitter:
-
-```powershell
-& "$HOME\.agent-pools\claude-split\update.cmd" --check   # what is offered
-& "$HOME\.agent-pools\claude-split\update.cmd"
-```
-
-It checks the build's signature, keeps the machine's key and settings, and returns to the previous
-build if the new one does not answer. A client installed before `update.cmd` existed needs one
-more run of the bootstrap above.
-
-With the splitter, agents in the Claude and Codex apps can message each other's conversations, on this
-machine and between all the pool's machines. The splitter sets this up; restart both apps once. Tell
-the user that agents on the pool's other machines can then start work here and see its conversation
-titles, and that `"bridge": { "acceptFrom": [] }` in `splitter.json` turns that off. See
-`Messages between conversations` in the [README](../README.md#messages-between-conversations). The
-Codex hook described there is optional, and runs only after the user trusts it (**Settings > Hooks**, or
-`/hooks`).
-
-## 5. Report
+## 6. Report
 
 The agent's final report contains: machine name, the first 12 characters of the key's hash, the
-`Check` result, the `Smoke` result, and for Claude Code the bootstrap's last lines and the
-`gateway-ok` reply. No key, no full config files.
+`Check` result, on Windows the bootstrap's last lines, and for each installed app its `gateway-ok`
+reply (`Smoke` for Codex). Name the app steps skipped because the app is not installed. No key, no full
+config files.
 
 ## Rotate, revoke, uninstall
 
@@ -227,7 +247,7 @@ The agent's final report contains: machine name, the first 12 characters of the 
 | New key for this machine | `Init -Rotate` / `init --rotate`, then the owner runs `add <name> <sha256> --replace` |
 | Revoke a machine (owner) | `ssh <pool-host> 'bash -s' -- remove <name> < ops/remote-client.sh` (`list` shows all; `disable`/`enable` suspend one) |
 | Undo the Codex change | `-Action Uninstall` / `uninstall` (restores `model_provider`, removes the skill; add `-RemoveKey` / `--remove-key` to delete the key) |
-| Undo Claude Code | `.\remote-client\Connect-AgentPools.ps1 -SignedInCode -Uninstall` |
+| Remove the splitter and undo Claude Code (Windows) | `.\remote-client\Connect-AgentPools.ps1 -SignedInCode -Uninstall` |
 
 ## Troubleshooting
 

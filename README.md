@@ -1235,7 +1235,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\agent-pools\remote-client\Bootst
 [Client updates](#client-updates) covers upgrades. It needs no admin rights; signing in to Claude.ai, switching
 Desktop out of gateway mode and Remote Control consent stay with the user.
 
-On a machine that reaches the pool over the tailnet instead, create its key first with
+The splitter does not need Claude Code or Codex: install it on every Windows machine of the pool, and an app
+added later finds it. On a machine that reaches the pool over the tailnet instead, create its key first with
 `remote-client/Connect-Machine.ps1 -Action Init` ([remote-client/CONNECT.md](remote-client/CONNECT.md));
 the bootstrap then takes the pool URL and key from `~/.agent-pools` and runs unattended.
 
@@ -1667,8 +1668,9 @@ message, on its own machine or on another machine of the pool. Both apps run the
 pool, and at startup the splitter adds the MCP server to Claude and Codex. Restart both apps once to
 load it. It does this once for each app, keeps an entry that was already there, and records it in
 `bridge-tools.json`, so an entry you remove stays removed; `claude-models disable` takes out what it
-added. A Claude profile other than `~/.claude` needs the commands by hand, as does an app that was not
-on `PATH` (the splitter tries again at its next start):
+added. An app installed after the splitter gets the entry at the splitter's next start. The app's command,
+`claude` or `codex`, must be on `PATH`; the desktop app alone is not enough. A Claude profile other than
+`~/.claude` needs the commands by hand:
 
 ```powershell
 $bridge = "$HOME\.agent-pools\claude-split\bridge.cmd"

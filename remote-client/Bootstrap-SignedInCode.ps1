@@ -1,12 +1,15 @@
 #Requires -Version 7.2
 <#
 .SYNOPSIS
-Installs signed-in Claude Code routing from this repository's latest client release. No admin
-rights and no local build.
+Installs the pool's local client (the splitter) from this repository's latest client release. No
+admin rights and no local build. Neither Claude Code nor Codex has to be installed.
 
 .DESCRIPTION
-Meant for a machine that already reaches the pool through Claude Desktop's 'Agent Pools'
-gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone of this repo:
+The splitter carries messages between conversations and machines, shows the pool's alerts and
+routes Claude Code to the pool. Claude's settings are written even where Claude is not installed
+yet, so it uses the pool from its first start. Run from a clone of this repo, on a machine set up
+with Connect-Machine.ps1 or one that reaches the pool through Claude Desktop's 'Agent Pools'
+gateway entry (Connect-AgentPools.ps1 without -SignedInCode):
 
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\remote-client\Bootstrap-SignedInCode.ps1
 
@@ -23,7 +26,7 @@ gateway entry (Connect-AgentPools.ps1 without -SignedInCode), run from a clone o
    checks, Claude settings), then Register-ClaudeModels.ps1 (OpenAI and Claude picker entries
    and pool subagents) and restarts the client so it serves them.
 
-The gateway entry is left in place. Afterwards sign in to Claude.ai (claude auth login
+The gateway entry is left in place. Afterwards, to use Claude, sign in to Claude.ai (claude auth login
 --claudeai), switch Claude Desktop to 'Sign in with Claude.ai' and local Code, and turn on
 Remote Control. -StageOnly downloads and stages the client without changing Claude or tasks.
 Later releases install with <client directory>\update.cmd, which needs no clone; rerunning this
@@ -151,13 +154,23 @@ $key = $null
 
 # 2. The release binary, checked against its published hash.
 $base = if ($Release -eq 'latest') { "https://github.com/$Repo/releases/latest/download" } else { "https://github.com/$Repo/releases/download/$Release" }
+# From PowerShell 7.4 -TimeoutSec limits only the connection: a transfer that stops part way would
+# wait for ever, so limit the silence between reads too, and try again.
+function Save-Download([string]$uri, [string]$file) {
+  $limits = @{ TimeoutSec = 300 }
+  if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds')) { $limits = @{ ConnectionTimeoutSeconds = 30; OperationTimeoutSeconds = 30 } }
+  for ($try = 1; ; $try++) {
+    try { Invoke-WebRequest -Uri $uri -OutFile $file @limits; return }
+    catch { if ($try -ge 4) { throw }; "Download stopped ($($_.Exception.Message)); trying again." | Out-Host; Start-Sleep -Seconds $try }
+  }
+}
 $download = Join-Path ([IO.Path]::GetTempPath()) ('agent-pools-client-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($download) | Out-Null
 try {
   $exe = Join-Path $download 'pools-rs.exe'
   try {
-    Invoke-WebRequest -Uri "$base/pools-rs.exe" -OutFile $exe -TimeoutSec 300
-    Invoke-WebRequest -Uri "$base/pools-rs.exe.sha256" -OutFile "$exe.sha256" -TimeoutSec 60
+    Save-Download "$base/pools-rs.exe" $exe
+    Save-Download "$base/pools-rs.exe.sha256" "$exe.sha256"
     $published = (Get-Content -LiteralPath "$exe.sha256" -Raw).Trim().Split(' ')[0].ToLowerInvariant()
   } catch { throw "Could not download the client release from $base ($($_.Exception.Message))." }
   $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -169,18 +182,29 @@ try {
   $native = Join-Path $ClientRoot "bin\$actual\pools-rs.exe"
   if ($StageOnly -or $SkipModels) { return }
   & (Join-Path $PSScriptRoot 'Register-ClaudeModels.ps1') -Exe $native -ClientRoot $ClientRoot -ClaudeProfile $ClaudeProfile
-  Stop-ScheduledTask -TaskName $taskName
-  Start-ScheduledTask -TaskName $taskName
   $port = [int](Get-Content -LiteralPath $existing -Raw | ConvertFrom-Json).port
   $localKey = [IO.File]::ReadAllText((Join-Path $ClientRoot 'proxy-key.txt'))
   $headers = @{ 'Proxy-Authorization' = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('probe:' + $localKey)) }
+  function Get-Instance {
+    try { $h = Invoke-RestMethod "http://127.0.0.1:$port/health" -Headers $headers -NoProxy -TimeoutSec 1 } catch { return $null }
+    if ($h.service -eq 'agent-pools-claude-split') { $h.instanceId }
+  }
+  # Stopping a task only asks for it. A start before the old process is gone does nothing, and
+  # that process may still answer: wait for it to go, then for another instance.
+  $before = Get-Instance
+  Stop-ScheduledTask -TaskName $taskName
+  for ($i = 0; $i -lt 60 -and ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running' -or (Get-Instance)); $i++) { Start-Sleep -Milliseconds 250 }
+  Start-ScheduledTask -TaskName $taskName
   $healthy = $false
   for ($i = 0; $i -lt 60 -and -not $healthy; $i++) {
-    try { $healthy = (Invoke-RestMethod "http://127.0.0.1:$port/health" -Headers $headers -NoProxy -TimeoutSec 1).service -eq 'agent-pools-claude-split' } catch { Start-Sleep -Milliseconds 250 }
+    $now = Get-Instance
+    $healthy = $now -and $now -ne $before
+    if (-not $healthy) { Start-Sleep -Milliseconds 250 }
   }
   if (-not $healthy) { throw "The client did not come back after loading the model picker; check the '$taskName' task." }
   'Client running with the model picker loaded.'
-  'Next, as yourself: claude auth login --claudeai; switch Claude Desktop to "Sign in with Claude.ai" and local Code (quit and reopen it); turn on Remote Control.'
+  'Restart Claude and Codex, where installed, to load the messaging tools.'
+  'To use Claude, as yourself: claude auth login --claudeai; switch Claude Desktop to "Sign in with Claude.ai" and local Code (quit and reopen it); turn on Remote Control.'
 } finally {
   Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
 }
