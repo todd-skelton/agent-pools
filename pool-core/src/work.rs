@@ -263,11 +263,13 @@ struct Advice {
     state: Value,
     /// The provider's next announced reset: quota left then is lost.
     known_reset: Option<f64>,
+    /// The usage promotion that runs now: `{ until, factor }`.
+    promotion: Value,
 }
 
 impl Advice {
     fn unknown(reason: &'static str) -> Advice {
-        Advice { mode: "unknown", source: None, reason: Some(reason), target: None, ceiling: None, observed: None, from: None, until: None, next: Value::Null, state: Value::Null, known_reset: None }
+        Advice { mode: "unknown", source: None, reason: Some(reason), target: None, ceiling: None, observed: None, from: None, until: None, next: Value::Null, state: Value::Null, known_reset: None, promotion: Value::Null }
     }
 }
 
@@ -300,6 +302,7 @@ fn advise(forecast: Option<&Value>, provider: &str, now: f64) -> Advice {
     let mut a = Advice { observed: Some(observed), state: f.get("state").cloned().unwrap_or(Value::Null), ..Advice::unknown("NO_TARGET") };
     a.reason = None;
     a.known_reset = crate::forecast::known::next(forecast, provider, now);
+    a.promotion = crate::forecast::promo::current(f, now).map_or(Value::Null, |p| json!({ "until": p["until"], "factor": p["factor"] }));
     let segments = js::values(js::get(js::get(f.get("guidance"), "recommended"), "segments"));
     let current = segments.iter().position(|s| {
         js::date_parse_value(s.get("from")) <= now && now < js::date_parse_value(s.get("until"))
@@ -324,7 +327,7 @@ fn advise(forecast: Option<&Value>, provider: &str, now: f64) -> Advice {
     let computed = js::date_parse_value(js::get(pace, "computedAt"));
     // The steady pace that gets the most out of quota which loses worth when a promotion ends is
     // far above what the provider can keep up; without guidance, what renews now is the target.
-    let promoted = crate::forecast::promo::running(f, now);
+    let promoted = !a.promotion.is_null();
     if !promoted && computed.is_finite() && computed <= now && now - computed <= PACE_FRESH_MS {
         let then = js::get(pace, "then");
         let rate = if then.is_some_and(|t| js::date_parse_value(t.get("from")) <= now) {
@@ -536,6 +539,7 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
                 "pendingEstimatedUnitsPerHour": number(pending_estimated), "pendingUnestimated": pending_unestimated,
                 "conservativeSpareUnitsPerHour": conservative.map_or(Value::Null, number),
                 "next": a.next, "knownResetAt": a.known_reset.map_or(Value::Null, iso_or_null),
+                "promotion": a.promotion,
             },
             "running": running,
             "costs": cost_rows,
