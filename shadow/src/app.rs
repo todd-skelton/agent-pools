@@ -7,9 +7,10 @@
 //! | `GET /summary` | `/api/summary` as a page: per provider cost, credits, forecast and scenarios; per account plan, windows and value |
 //! | `GET /parity` | the parity checks: counts per kind, the last difference, the recent checks |
 //! | `GET /api/summary` | `agent-pools-summary/v1`, as `JSON.stringify` writes it |
-//! | `GET /api/status`, `/api/capacity`, `/api/ladders`, `/api/value` | the service's documents, from the files |
+//! | `GET /api/status`, `/api/capacity`, `/api/value` | the service's documents, from the files |
 //! | `GET /api/work` | `work-advice/v1`: capacity advice per provider and declared work's measured cost (`pool_core::work`) |
 //! | `POST /api/work` | on a copy only: records a declaration (same-origin JSON); never refused for capacity |
+//! | `GET /api/model-guide` | `model-guide/v1`: the model and effort to use for each task ([`crate::model_guide`]) |
 //! | `GET /api/known-resets` | the resets a provider announced, as the owner recorded them |
 //! | `POST /api/known-resets` | on a copy only: `{ provider, at, note? }` records one, `{ id, remove: true }` takes it off |
 //! | `GET /api/promotions` | usage promotions, as the owner recorded them |
@@ -215,9 +216,6 @@ pub mod url {
     #[route("/api/claude/projects", get = claude_projects_json)]
     pub struct ClaudeProjects;
 
-    #[route("/api/ladders", get = ladders_json)]
-    pub struct Ladders;
-
     #[route("/api/parity", get = parity_json)]
     pub struct ParityJson;
 
@@ -226,6 +224,9 @@ pub mod url {
 
     #[route("/api/work", get = work_json, post = work_declare)]
     pub struct Work;
+
+    #[route("/api/model-guide", get = model_guide_json)]
+    pub struct ModelGuide;
 
     #[route("/api/known-resets", get = known_resets_json, post = known_resets_write)]
     pub struct KnownResetsJson;
@@ -288,16 +289,39 @@ fn data_root(shadow: &Shared) -> std::path::PathBuf {
 async fn work_json(State(shadow): State<Shared>) -> JsonStatus {
     let forecast = current_forecast(&shadow).await;
     let root = data_root(&shadow);
+    match tokio::task::spawn_blocking(move || work_advice(&root, forecast.as_deref())).await {
+        Ok(Ok(doc)) => send(StatusCode::OK, doc),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+fn file(root: &std::path::Path, rel: &str) -> Option<Value> {
+    std::fs::read(root.join(rel)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn work_advice(root: &std::path::Path, forecast: Option<&Value>) -> Result<Value, String> {
+    let (sessions, registry) = (file(root, "state/session-usage.json"), file(root, "state/model-registry.json"));
+    let events = crate::work_log::read(root)?;
+    let declared = pool_core::work::declarations(&events);
+    Ok(pool_core::work::build_advice_with(forecast, sessions.as_ref(), registry.as_ref(), &declared, now_ms()))
+}
+
+/// `GET /api/model-guide`: `model-guide/v1` ([`crate::model_guide`]), 503 before one is recorded.
+/// Without work advice the first choices stand.
+async fn model_guide_json(State(shadow): State<Shared>) -> JsonStatus {
+    let forecast = current_forecast(&shadow).await;
+    let root = data_root(&shadow);
     let built = tokio::task::spawn_blocking(move || {
-        let doc = |rel: &str| std::fs::read(root.join(rel)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let (sessions, registry) = (doc("state/session-usage.json"), doc("state/model-registry.json"));
-        let events = crate::work_log::read(&root)?;
-        let declared = pool_core::work::declarations(&events);
-        Ok::<Value, String>(pool_core::work::build_advice_with(forecast.as_deref(), sessions.as_ref(), registry.as_ref(), &declared, now_ms()))
+        let Some(guide) = crate::model_guide::read(&root)? else { return Ok(None) };
+        let need = |rel: &str| file(&root, rel).ok_or_else(|| format!("{rel} is missing or unreadable"));
+        let work = work_advice(&root, forecast.as_deref()).unwrap_or(Value::Null);
+        Ok::<_, String>(Some(crate::model_guide::answer(&guide, &need("state/model-registry.json")?, &need("state/install.json")?, &work, now_ms())))
     })
     .await;
     match built {
-        Ok(Ok(doc)) => send(StatusCode::OK, doc),
+        Ok(Ok(Some(doc))) => send(StatusCode::OK, doc),
+        Ok(Ok(None)) => error(StatusCode::SERVICE_UNAVAILABLE, "No model guide recorded"),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -621,27 +645,6 @@ async fn refresh_now(req: Req, State(shadow): State<Shared>, _owner: Caller<Owne
     match open {
         Some(id) => req.redirect(&url::Accounts { filter: None, open: Some(id) }.at(crate::dash::views::AcctId(id))),
         None => req.redirect(&url::Overview),
-    }
-}
-
-/// `/api/ladders`: the routing ladders last published, as the service keeps them (the file it
-/// wrote: the live install's for the read-only shadow, the copy's own on `run-copy`), or 503
-/// with the live service's body before there are any.
-async fn ladders_json(State(shadow): State<Shared>) -> RawJson {
-    let doc = match shadow.copy.get() {
-        Some(c) => c.io.memory.ladders(),
-        None => {
-            let s = shadow.clone();
-            tokio::task::spawn_blocking(move || s.install.doc("state/routing-ladders.json"))
-                .await
-                .ok()
-                .flatten()
-                .filter(|d| d.get("format").and_then(Value::as_str) == Some("routing-ladders/v1"))
-        }
-    };
-    match doc {
-        Some(doc) => RawJson(StatusCode::OK, shadow.ladders_bytes.bytes(&doc)),
-        None => RawJson::error(StatusCode::SERVICE_UNAVAILABLE, "No routing ladders yet"),
     }
 }
 

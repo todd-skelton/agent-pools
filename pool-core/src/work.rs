@@ -46,8 +46,7 @@ pub struct Declaration {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub root_sid: Option<String>,
-    /// The routing-table row (`calibration-rules.json` `rows`) the work was routed by; it puts the
-    /// work's measured cost on that row's routing ladder.
+    /// The kind of task, as the dispatcher numbers them; kept with the work's measured cost.
     pub row: Option<String>,
     /// A short name for the work in routing attempts; the id when absent.
     pub label: Option<String>,

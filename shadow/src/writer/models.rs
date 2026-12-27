@@ -527,7 +527,7 @@ async fn refresh_with<P: Prober>(
         };
         if probe {
             let reg = build(&probes)?["registry"].clone();
-            let policy = read_json(&root.join("state/routing-policy.json"), Some(Value::Null))?;
+            let guide = crate::model_guide::wanted(crate::model_guide::read(root)?.as_ref(), &reg);
             let pointer = read_json(&root.join("state/calibration/latest.json"), Some(Value::Null))?;
             let preview = match pointer.get("file").map(|f| js::to_string(Some(f))) {
                 Some(f) if js::truthy(Some(&pointer)) => {
@@ -536,7 +536,7 @@ async fn refresh_with<P: Prober>(
                 }
                 _ => None,
             };
-            let plan = registry::probe_plan(&reg, &families, &Value::Array(probes.clone()), &harness, now_ms(), &registry::wanted_efforts(Some(&policy), preview.as_ref()));
+            let plan = registry::probe_plan(&reg, &families, &Value::Array(probes.clone()), &harness, now_ms(), &registry::wanted_efforts(Some(&guide), preview.as_ref()));
             if !plan.is_empty() {
                 if prober.deferred() {
                     log("admission deferred: controller battery running");

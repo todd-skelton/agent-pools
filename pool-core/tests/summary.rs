@@ -1,4 +1,5 @@
-//! `GET /api/summary` against `golden/outputs/summary` (recorded from the retired JavaScript).
+//! `GET /api/summary` against `golden/outputs/summary` (recorded from the retired JavaScript,
+//! except the wording of the first note).
 
 mod common;
 

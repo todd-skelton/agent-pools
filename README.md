@@ -5,7 +5,7 @@ that install and operate it (`deploy/`, `ops/`, `proxy-build/`, `remote-client/`
 it does what the Node version did (`golden/`: outputs recorded from the retired JavaScript). The
 live install is `/home/toddskelton/AgentPools` on the mini PC (moved from Windows on 2026-12-06, below);
 it holds only the pool's data (`auth/`, `state/`, `logs/`, `proxy.yaml`, `model-*.json`,
-`calibration-rules.json`) and the installed builds (`pool-rs/`, `proxy/`). Only the port and the proxy
+`model-guide.json`) and the installed builds (`pool-rs/`, `proxy/`). Only the port and the proxy
 run there. The Node code left the install on 2026-11-01, and its copy here (`reference/`, the
 `golden/*.mjs` recorders) on 2026-12-09; both are in git history before then.
 
@@ -32,7 +32,7 @@ Plan:
    Agent Pools' own cycle on 46 scripted scenarios (65 cycles): every result, proxy call, event,
    sample, toast, save, hook call and final state (`golden/outputs/refresh/traces.json`,
    `cargo test -p pool-core --test refresh`). `pools-shadow run-copy` runs that cycle, the
-   capacity publisher, the routing ladders and a manual refresh on a copied state directory
+   capacity publisher and a manual refresh on a copied state directory
    (below). The public gateway is ported (`gateway/`, below) on Corten's `Relay`.
    Agent Pools' inference relay and desktop (backend) relay were ported too, and removed on
    2026-12-25: Codex reaches the pool through the local splitter or the public gateway.
@@ -398,8 +398,8 @@ follow once the worker's session id is known (the Codex thread id, or the id giv
 update or usage for two hours stops counting as running. Events are appended to
 `state/work.jsonl`.
 
-Two optional fields place the work on the routing ladders: `row`, the `calibration-rules.json`
-row the work was routed by (`"11"`), and `label`, a short name for it (the id otherwise). Each
+Two optional fields say what the work was: `row`, the dispatcher's own number for that kind of task
+(`"11"`), and `label`, a short name for it (the id otherwise). Each
 declared root session is a routing attempt in `state/routing-attempts.json` with its measured
 quota units, list-price dollars and hours, whatever project sent it; one with a `row` is a
 measured configuration on that row's ladder.
@@ -464,7 +464,7 @@ priced in the first provider's units, so a handed-off thread charged GPT spend a
 quota). A declared routing attempt names its model only when that model is at least 90% of the
 root's spend (`declaredModelShare`; Claude Code's small side calls stay under the rest), and
 its effort only when the root ran at that one effort (`efforts`; spend is not recorded per
-effort). Otherwise the field is null and the ladders leave the attempt out. `/api/work` costs
+effort). Otherwise the field is null. `/api/work` costs
 stay keyed by the declared configuration: what dispatching it cost, switches included. `attribution` divides the usage window between
 declared projects and undeclared use (interactive threads, orchestrators, projects that do
 not declare). Units are the forecast's baseline weekly allowances.
@@ -582,10 +582,7 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
   before it is sent, and the stand-in refuses it (`no_credit` for Codex, `ineligible` for
   Claude), so the credit is backed off for 30 minutes and the next one is tried; nothing is
   spent (`an_exhausted_pool_claims_a_reset_on_the_copy_and_the_refusal_backs_that_credit_off`);
-- the capacity publisher after each save: the forecast rebuilt and published, then the routing
-  ladders (`pool-core::ladder`, routing-ladder.mjs with model-calibrate.mjs's scores) from it,
-  their file inputs read again after an hour, published to `state/routing-ladders.json` and
-  served at `/api/ladders` (503 before there are any, as the live service answers);
+- the capacity publisher after each save: the forecast rebuilt and published;
 - On the writable local dashboard (or as the tailnet owner), expand a Claude row under
   **Accounts** and choose **Review refill**. The confirmation names the account and the full or
   model-only grant. Confirming spends only that grant, after another provider check. It does not
@@ -691,7 +688,7 @@ claim, logs each call to `logs/fake-proxy.jsonl`), and then runs:
 #### Answering from memory
 
 A copy answers as pool-service.mjs does, from what it holds (`writer::memory`): the pool state as
-the refresh cycle last saved it, the forecast and routing ladders as last published, the value
+the refresh cycle last saved it, the forecast as last published, the value
 report as last written, and install.json as read at the start (reset policies as the last cycle
 loaded them). No request reads a file. Each change tells open dashboard pages to redraw
 (`notice-memory`), so a copy no longer looks at file times.
@@ -699,7 +696,7 @@ loaded them). No request reads a file. Each change tells open dashboard pages to
 `/api/status` and `/api/summary` depend on the moment only through each account's three readings
 (usage, routing, credits: fresh for five minutes), so they are built once per change and kept
 (`served::Answers`) until an input changes or a reading turns stale; `/api/summary`'s
-`generatedAt` is set into the kept bytes per request. `/api/capacity` and `/api/ladders` are
+`generatedAt` is set into the kept bytes per request. `/api/capacity` is
 written out once per publication, and `/api/value` sends the bytes the report task wrote. The
 read-only shadow keeps the same answers over the live install's files, each parsed once per save
 (`sources::Install::doc`). Measured on 2026-10-28 (release build, 300 sequential requests, server
@@ -711,7 +708,6 @@ CPU per request, the copy before and after, then live `pool-service.mjs`):
 | `/api/status` | 2.14 ms | 0.16 ms | 0.57 ms |
 | `/` | 2.24 ms | 0.63 ms | 0.78 ms (a static file) |
 | `/api/capacity` | 0.68 ms | 0.10 ms | 0.16 ms |
-| `/api/ladders` | 3.70 ms | 0.10 ms | 0.63 ms |
 | `/api/value` | 0.42 ms | 0.10 ms | 0.78 ms |
 
 #### Compression
@@ -1194,18 +1190,11 @@ Not ported from pool-service.mjs, and why:
 
 Measured on 2026-10-27: a POST at 13:11:12.40Z started a cycle at 13:11:12.58Z; cycles saved the
 copy's pool state and forecast, and appended usage samples only for windows whose use changed.
-The ladders the copy published at 14:01:41.935Z were byte for byte what Agent Pools' own
-`buildLadders` made from the copy's files at that moment.
 
 Ledger rows are held to Agent Pools' own functions over 230 queue records, 18 configs and 7 user
 agents (`golden/outputs/ledger/cases.json`, `cargo test -p pool-core --test ledger_rows`); the drain
 to usage-ledger.test.mjs's three drain tests (`writer::ledger::tests`). A drain's write error
 text is Rust's, not Node's.
-
-The ladders are held to every `buildLadders` call in Agent Pools' routing-ladder.test.mjs (36,
-recorded in `golden/outputs/ladders/cases.json`; 12 of its 13 tests passed there, the other read
-pool-service.mjs and made no `buildLadders` call), and were once checked against the live
-install's own inputs (398 rungs): `cargo test -p pool-core --test ladder`.
 
 ### The public gateway
 
@@ -1738,6 +1727,34 @@ Codex (`skills/agent-pools`), when it is configured and at each start, so an upd
 dashboard's address, and leave a skill of that name alone when it lacks their marker line.
 
 Current models, quotas and prices do not belong in it: it says where to read them.
+
+### Which model for which task
+
+`model-guide.json` in the install is the only place this is written down, so there is nothing for it to
+disagree with. Agents on every machine read `GET /api/model-guide` when the choice of model is theirs,
+and a change reaches them all at once, without an update of any machine.
+
+```json
+{
+  "format": "model-guide/v1",
+  "default": "claude-opus/medium",
+  "tasks": [
+    { "task": "Hard features", "first": "claude-opus/high", "backup": "gpt-astra/high" },
+    { "task": "Routine code", "first": "claude-opus/medium", "backup": "gpt-astra/high", "backupWhenShort": true }
+  ],
+  "onlyWhenAsked": ["claude-fable"]
+}
+```
+
+- Families are named as in `visibleModelFamilies`. The answer names each family's current version, so a new
+  version needs no edit, and the model refresh keeps the efforts the guide names admitted.
+- `use` is the first choice. With `backupWhenShort` it is the backup while `/api/work` shows nothing to spare at
+  the first choice's provider and something at the other's.
+- What the pool stops offering is left out of the answer and named in `problems`.
+- Record a change with `pools-rs model-guide set <root> <file> <approved by> --live` on the pool host. It refuses
+  a family the picker hides, an effort that is not admitted, a task listed twice, and a model that is both a
+  choice and `onlyWhenAsked`. The one before is kept in `state/model-guide-history`. `model-guide check <root>
+  --live` checks the recorded one.
 
 ### Messages between conversations
 

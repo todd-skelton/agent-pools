@@ -92,9 +92,8 @@ pub struct Shadow {
     pub service: std::sync::OnceLock<()>,
     /// `/api/status` and `/api/summary` as last built, kept while they hold.
     pub answers: crate::served::Answers,
-    /// `/api/capacity` and `/api/ladders` as last written out.
+    /// `/api/capacity` as last written out.
     pub capacity_bytes: crate::served::Serialized,
-    pub ladders_bytes: crate::served::Serialized,
     http: reqwest::Client,
 }
 
@@ -130,7 +129,6 @@ impl Shadow {
             service: std::sync::OnceLock::new(),
             answers: Default::default(),
             capacity_bytes: Default::default(),
-            ladders_bytes: Default::default(),
             http,
         })
     }

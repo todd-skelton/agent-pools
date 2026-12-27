@@ -1,6 +1,5 @@
 //! The write side's memory, as pool-service.mjs holds it: the pool state (`state`, as last
-//! saved), the forecast and routing ladders as last published (`capacity.current()`,
-//! `capacity.ladders()`), the usage value report as last written, and the settings read at the
+//! saved), the forecast as last published (`capacity.current()`), the usage value report as last written, and the settings read at the
 //! start (`install.expectedAccounts`) or each refresh (`resetPolicies`). The
 //! routes answer from it; nothing is read from disk to answer a request. Each change bumps
 //! [`Memory::version`], which open pages watch.
@@ -16,7 +15,6 @@ use serde_json::Value;
 pub struct Memory {
     pool: Mutex<Arc<Value>>,
     forecast: Mutex<Option<Arc<Value>>>,
-    ladders: Mutex<Option<Arc<Value>>>,
     /// The report and the bytes written for it (`/api/value` sends the file's bytes).
     value: Mutex<Option<(Arc<Value>, Bytes)>>,
     policies: Mutex<Vec<ResetPolicy>>,
@@ -37,7 +35,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Memory {
     /// What the service starts with: the saved state as [`super::load_state`] gives it, the last
-    /// published forecast and ladders (when they are those formats), the value report on disk,
+    /// published forecast (when it is that format), the value report on disk,
     /// and install.json.
     pub fn load(root: &Path) -> Memory {
         let install = read(&root.join("state/install.json")).map_or(Value::Null, |(d, _)| d);
@@ -47,7 +45,6 @@ impl Memory {
         Memory {
             pool: Mutex::new(Arc::new(super::load_state(root))),
             forecast: Mutex::new(of_format("state/capacity-forecast.json", FORECAST_FORMAT)),
-            ladders: Mutex::new(of_format("state/routing-ladders.json", "routing-ladders/v1")),
             value: Mutex::new(read(&root.join("state/usage-value.json")).map(|(d, t)| (Arc::new(d), Bytes::from(t)))),
             policies: Mutex::new(reset_policies(&install)),
             install: Arc::new(install),
@@ -75,15 +72,6 @@ impl Memory {
 
     pub fn set_forecast(&self, doc: Arc<Value>) {
         *lock(&self.forecast) = Some(doc);
-        self.bump();
-    }
-
-    pub fn ladders(&self) -> Option<Arc<Value>> {
-        lock(&self.ladders).clone()
-    }
-
-    pub fn set_ladders(&self, doc: Arc<Value>) {
-        *lock(&self.ladders) = Some(doc);
         self.bump();
     }
 

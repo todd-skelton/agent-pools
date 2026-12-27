@@ -114,18 +114,15 @@ pub fn make_copy(live: &Install, dest: &Path) -> std::io::Result<Vec<PathBuf>> {
             put(rel, &text)?;
         }
     }
-    // The routing ladders' inputs (capacity-publisher.mjs readLadderInputs, model-calibrate.mjs
-    // loadInputs) and the last ladders published.
-    let mut ladder_inputs: Vec<String> = [
-        "calibration-rules.json",
-        "state/routing-policy.json",
+    // What the model guide, the value report and the model refresh read.
+    let mut inputs: Vec<String> = [
+        crate::model_guide::FILE,
         "state/model-registry.json",
         "state/benchmarks/latest.json",
         "state/benchmarks/latest-arena.json",
         "state/benchmarks/manual-scores.json",
         "state/routing-attempts.json",
         "state/session-usage.json",
-        "state/routing-ladders.json",
         // The model refresh's inputs (model-refresh.mjs): the families, the proxy's live model
         // lists, the lineage, the admission evidence and the calibration preview's pointer.
         "model-families.json",
@@ -139,10 +136,10 @@ pub fn make_copy(live: &Install, dest: &Path) -> std::io::Result<Vec<PathBuf>> {
     for (pointer, dir) in [("state/benchmarks/latest.json", "state/benchmarks"), ("state/benchmarks/latest-arena.json", "state/benchmarks"), ("state/calibration/latest.json", "state/calibration")] {
         let file = live.json(pointer).and_then(|p| p.get("file").and_then(Value::as_str).map(String::from));
         if let Some(name) = file.as_deref().and_then(|f| Path::new(f).file_name()).and_then(|n| n.to_str()) {
-            ladder_inputs.push(format!("{dir}/{name}"));
+            inputs.push(format!("{dir}/{name}"));
         }
     }
-    for rel in &ladder_inputs {
+    for rel in &inputs {
         if let Ok(text) = std::fs::read_to_string(live.root().join(rel)) {
             put(rel, &text)?;
         }

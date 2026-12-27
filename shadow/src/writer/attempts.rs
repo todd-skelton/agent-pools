@@ -1,9 +1,8 @@
 //! Routing attempts: each body of work joined to the pool's own record of its root session, with
-//! that root's totals: quota units, list-price dollars and hours. The routing ladders take their
-//! measured costs from these.
+//! that root's totals: quota units, list-price dollars and hours.
 //!
 //! Work declared through `POST /api/work` ([`pool_core::work`]) with a `rootSid` is an attempt
-//! of any project; its `row` and `label` place it on a routing ladder. Without a declaration
+//! of any project; its `row` and `label` say what kind it was. Without a declaration
 //! source outside the install, nothing here depends on how a project dispatches.
 //!
 //! usage-value.mjs's `buildRoutingAttempts(sessionUsage, orchestratorRoot)` is kept while an
@@ -101,14 +100,14 @@ const MODEL_SHARE: f64 = 0.9;
 
 /// One attempt per root session that declared work names, in the order first declared. Several
 /// declarations under one root (a thread reused for follow-up work) are one attempt: its row,
-/// model, effort, project and kind are those they agree on, else null, so a ladder never takes a
-/// shared root's cost for one configuration. A root with no recorded usage yet, or declared
+/// model, effort, project and kind are those they agree on, else null, so a shared
+/// root's cost is never taken for one configuration. A root with no recorded usage yet, or declared
 /// outside the report's window, is left out.
 ///
-/// Threads change provider, model and effort as they run. A ladder compares configurations, so
-/// an attempt names its declared model only when that model is at least [`MODEL_SHARE`] of the
+/// Threads change provider, model and effort as they run. To keep configurations
+/// apart, an attempt names its declared model only when that model is at least [`MODEL_SHARE`] of the
 /// root's spend, and its effort only when that is the one effort the root ran at (spend is not
-/// recorded per effort); otherwise the field is null and the ladder leaves the attempt out.
+/// recorded per effort); otherwise the field is null.
 fn declared_attempts(attempts: &mut Vec<Value>, declared: &[Declaration], roots: &Roots, ran: &HashMap<String, Ran>, from: f64, until: f64) {
     let covered: HashSet<String> = attempts.iter().filter_map(|a| a.get("rootSid").and_then(Value::as_str).map(str::to_string)).collect();
     // A lane may run under either provider's client whatever it declares, so its root is looked

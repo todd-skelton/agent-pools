@@ -1291,6 +1291,26 @@ fn a_document_is_kept_parsed_until_its_file_changes() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// `/api/model-guide`: 503 before a guide is recorded, then its choices as the registry's current
+/// models. The ladders and their table are gone.
+#[tokio::test]
+async fn the_model_guide_names_current_models() {
+    let t = snapshot("model-guide", false);
+    assert_eq!(get(router(&t), "/api/model-guide").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let guide = r#"{"format":"model-guide/v1","revision":3,"default":"claude-opus/medium","onlyWhenAsked":[],
+        "tasks":[{"task":"Hard features","first":"claude-opus/high","backup":"claude-none/high"}]}"#;
+    std::fs::write(t.dir.join(crate::model_guide::FILE), guide).unwrap();
+    let (status, text) = get(router(&t), "/api/model-guide").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(t.dir.join("state/model-registry.json")).unwrap()).unwrap();
+    assert_eq!((&doc["revision"], &doc["tasks"][0]["use"]["model"]), (&serde_json::json!(3), &registry["families"]["opus"]["current"]));
+    assert_eq!((&doc["tasks"][0]["backup"], &doc["problems"][0]), (&Value::Null, &serde_json::json!("Hard features: claude-none has no current model")));
+    std::fs::write(t.dir.join(crate::model_guide::FILE), "{").unwrap();
+    assert_eq!(get(router(&t), "/api/model-guide").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(get(router(&t), "/api/ladders").await.0, StatusCode::NOT_FOUND);
+}
+
 /// `/api/work` on a copy: a same-origin declaration is recorded and read back in the advice; an
 /// undeclared id without its fields is 400 and a cross-origin write 403. The read-only shadow
 /// answers the advice but has no write.
