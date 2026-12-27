@@ -125,9 +125,11 @@ fn without_guidance_the_target_is_what_renews_now() {
     let a = advice(&doc);
     assert_eq!((&a["mode"], &a["source"]), (&json!("pace"), &json!("natural")), "{a}");
     assert!((n(&a["targetUnitsPerHour"]) - 8.0 / 168.0).abs() < 1e-4, "{a}");
+    assert_eq!(a["promotion"], json!({ "until": js::iso(until), "factor": 2.0 }), "{a}");
     assert!(n(&f["pace"]["fullUse"]["unitsPerHour"]) > n(&a["targetUnitsPerHour"]), "{}", f["pace"]["fullUse"]);
     let usual = build(&accounts, &history(0.4, 0.0, 0.0), vec![]);
     assert_eq!(advice(&usual)["source"], "pace", "as before without one");
+    assert!(advice(&usual)["promotion"].is_null());
 }
 
 /// Demand that only the promotion can cover: saving starts when it ends, not before.

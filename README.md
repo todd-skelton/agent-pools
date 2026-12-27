@@ -1702,6 +1702,26 @@ after its first answer, keeps its place in `alerts.json` in the client directory
 absence shows the newest 10. Alerts name accounts, so any other machine gets a 404 and asks again an
 hour later, which is also how long a newly named machine can take to start.
 
+### Quota news in running conversations
+
+Agents read the pool's advice before large work ([the agents' guide](#the-agents-guide)), so one that is
+hours into a run would not hear of a reset announced meanwhile. The splitter reads the dashboard's
+`/api/work` every five minutes and keeps the part worth interrupting for in `quota-notice.json` in the
+client directory: whether to use quota up, keep pace or save, a reset the plan uses quota up before, and
+a running promotion. The apps' hook, `bridge-hook.cmd`, gives each conversation one line for each provider
+whose part changed since it was last told.
+
+- It informs only. It starts no turn and no work, and says that the user's request comes first.
+- A conversation hears at most one note an hour, and none while nothing is out of the ordinary. Changes
+  of the target are not told, subagents are not told, and advice over an hour old is not told.
+- The splitter writes the text itself. The pool sends modes, times and numbers.
+- **Claude:** the splitter adds the hook to `~/.claude/settings.json` (`PostToolUse` and
+  `UserPromptSubmit`) once, with the file from before in `backups`. Running sessions pick it up. One you
+  remove stays removed, and `claude-models disable` takes it out.
+- **Codex:** the hook for [messages](#messages-between-conversations) brings the news too. Without
+  that hook, Codex threads only hear of it when they read the advice.
+- A machine that reaches the pool by a public name has no dashboard address, and gets no news.
+
 ### The agents' guide
 
 Agents learn how to use the pool from three places, so that no user has to write it down:

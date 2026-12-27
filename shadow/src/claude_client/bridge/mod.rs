@@ -8,7 +8,7 @@
 //! | [`local`] | either | lists, messages and starts the conversations on this machine |
 //! | [`local::hold`] | a process of its own (`bridge hold`) | runs a Codex thread the bridge started until its turn ends |
 //! | [`programs`] | either | finds the apps' commands |
-//! | [`hook`] | Codex, after each tool call (`bridge hook`) | gives a running turn the messages queued for it |
+//! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
 //! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
 //!
 //! Every machine registered with the pool may send, unless `splitter.json` says otherwise: the
@@ -334,18 +334,27 @@ fn note(profile: &Path, last: &mut Option<String>, state: String) {
     }
 }
 
-/// Codex's `PostToolUse` hook: the event on stdin, what the turn should read on stdout. An error is
-/// logged and not returned: Codex would show a failed hook after every tool call.
+/// The apps' hook: the event on stdin, what the turn should read on stdout: the messages queued for
+/// a Codex thread and, in either app, news of the quota ([`super::notice`]). An error is logged and
+/// not returned: the app would show a failed hook after every tool call.
 async fn hook(profile: &Path) {
+    let fail = |error: String| super::log(profile, json!({"route":"bridge-hook","error":error}));
+    let event: Value = match serde_json::from_reader(std::io::stdin().lock()) {
+        Ok(event) => event,
+        Err(e) => return fail(format!("hook input: {e}")),
+    };
     let steered = async {
-        let event = serde_json::from_reader(std::io::stdin().lock()).map_err(|e| format!("hook input: {e}"))?;
         let settings = Settings::read(profile).map_err(|e| e.to_string())?;
         Local::new(profile, &settings).steer(&event).await
     };
-    match steered.await {
-        Ok(Some(text)) => println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": text } })),
-        Ok(None) => {}
-        Err(error) => super::log(profile, json!({"route":"bridge-hook","error":error})),
+    let messages = steered.await.unwrap_or_else(|error| {
+        fail(error);
+        None
+    });
+    let texts: Vec<String> = messages.into_iter().chain(super::notice::tell(profile, &event)).collect();
+    if !texts.is_empty() {
+        let name = event["hook_event_name"].as_str().unwrap_or("PostToolUse");
+        println!("{}", json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": texts.join("\n\n") } }));
     }
 }
 

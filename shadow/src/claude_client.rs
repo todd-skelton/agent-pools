@@ -5,6 +5,7 @@ mod alerts;
 pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
+mod notice;
 mod private;
 mod skill;
 pub mod projects;
@@ -236,6 +237,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
                     }
                 };
                 tokio::join!(tools, bridge::receive(bridge_profile.clone()))
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
+    let notice_profile = profile.to_path_buf();
+    let app = app.task("quota-notice", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if cfg!(windows) && update::standalone() {
+                    notice::provide(&notice_profile);
+                }
+                notice::watch(notice_profile).await
             } => {}
             _ = signal.aborted() => {}
         }

@@ -20,7 +20,7 @@ const MARKER: &str = "<!-- Installed by Agent Pools; an update replaces changes 
 
 /// Where the pool's dashboard answers, from the address this machine reaches the pool at: on the
 /// tailnet name's port 8443, or the service's own port on the pool host.
-fn dashboard(origin: &str) -> Option<String> {
+pub(super) fn dashboard(origin: &str) -> Option<String> {
     let url = reqwest::Url::parse(origin).ok()?;
     match url.host_str()? {
         host if host.ends_with(".ts.net") => Some(format!("https://{host}:8443")),

@@ -47,6 +47,9 @@ Before starting several agents, a batch or a run of hours, read `GET {{dashboard
 | `idle` | Start nothing new that can wait for `next`; let running work finish. |
 | `unknown` | No evidence. Not a sign of free quota, nor of none. |
 
+A note headed "Agent Pools quota news" in a running conversation means the advice changed, such as an
+announced reset. Read it again before the next large piece of work; it asks for nothing by itself.
+
 The user's request comes first: tell them what the advice says rather than refusing. Never invent
 work to use up quota. To declare work, and to report on cost, forecasts or resets, read
 [capacity.md](capacity.md).
