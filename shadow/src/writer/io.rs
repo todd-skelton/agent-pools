@@ -29,7 +29,7 @@ pub struct FileIo {
     http: reqwest::Client,
     claude_callback_port: u16,
     pub publisher: Arc<Publisher>,
-    /// What the routes answer from: the state as last saved, the forecast and ladders as last
+    /// What the routes answer from: the state as last saved, the forecast as last
     /// published, the value report as last written.
     pub memory: Arc<super::memory::Memory>,
     zone: Zone,

@@ -58,7 +58,7 @@ fn agents(catalog: &Catalog) -> BTreeMap<String, String> {
             let name = format!("pool-{}-{effort}", names[model.id.as_str()]);
             let window = model.auto_compact_window.map(|n| format!("autoCompactWindow: {n}\n")).unwrap_or_default();
             let text = format!(
-                "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named.\nmodel: {}\neffort: {effort}\n{window}---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
+                "---\nname: {name}\ndescription: Agent Pools {}/{}, {effort} effort. Only when named or picked from the pool's model guide.\nmodel: {}\neffort: {effort}\n{window}---\n\nYou are a delegated coding agent hosted by Claude Code. Your configured inference provider is {}, model {}, reasoning effort {effort}. Follow the runtime identity supplied with each request if the caller explicitly overrides this selection. Preserve inherited permission rules. Inspect and verify the assigned work, stay within its scope, and report results and changed files to the parent. Do not infer your provider from the Claude Code host name.\n",
                 model.provider, model.id, model.id, model.provider, model.id
             );
             files.insert(format!("{name}.md"), text);
@@ -569,7 +569,7 @@ mod tests {
             .unwrap();
         assert!(
             description.starts_with("Agent Pools ")
-                && description.ends_with("/gpt-test, high effort. Only when named.")
+                && description.ends_with("/gpt-test, high effort. Only when named or picked from the pool's model guide.")
         );
         assert!(!text.contains("permissionMode:") && !text.contains("allowedTools:"));
         assert!(!owned_file("pool-../escape.md"));

@@ -12,7 +12,7 @@
 //! | `/v1/agent-pools/bridge`, `/requests`, `/inbox`, `/inbox/{id}` | a machine key | messages between the agents on two registered machines ([`bridge`]) |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
-//! | `GET /`, `/api/status`, `/api/capacity`, `/api/ladders`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
+//! | `GET /`, `/api/status`, `/api/capacity`, `/api/model-guide`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
 //! | `GET /accounts`, `/usage`, `/policy`, `/signin`, `/live` | a session (else to `/login`) | the dashboard's other pages and its live updates, from the service |
 //! | `GET /assets/..`, `/corten/..` the gateway does not have | a session | the dashboard's stylesheets and scripts, from the service |
 //! | `POST /refresh`, `/signin`, `/signin/finish`, `/signin/cancel` | a session, from the public origin, a form | the dashboard's own forms, to the service as a write from its own origin |
@@ -388,8 +388,8 @@ pub mod url {
     #[route("/api/promotions", get = dashboard_read)]
     pub struct PromotionsJson;
 
-    #[route("/api/ladders", get = dashboard_read)]
-    pub struct Ladders;
+    #[route("/api/model-guide", get = dashboard_read)]
+    pub struct ModelGuide;
 
     #[route("/api/value", get = dashboard_read)]
     pub struct ValueReport;

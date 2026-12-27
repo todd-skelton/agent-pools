@@ -2,8 +2,8 @@
 //! from it, kept until something they depend on changes ([`Answers`]).
 //!
 //! On a copy (`run-copy`) the inputs are the write side's memory, as pool-service.mjs answers
-//! from its `state` and `capacity.current()`: the pool state as last saved, the forecast and
-//! ladders as last published, and the value report as last written. Nothing is read from disk
+//! from its `state` and `capacity.current()`: the pool state as last saved, the forecast
+//! as last published, and the value report as last written. Nothing is read from disk
 //! to answer a request. On the read-only shadow they are the live install's files, parsed once
 //! per save ([`crate::sources::Install::doc`]).
 //!

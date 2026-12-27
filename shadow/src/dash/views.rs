@@ -832,6 +832,7 @@ pub fn PolicyTab<'a>(p: &'a PolicyView) -> impl Render {
                                     <thead><tr><th class={Path}>"Endpoint"</th><th>"What it returns"</th></tr></thead>
                                     <tbody>
                                         <Endpoint path="GET /api/work" what="Capacity advice for anything that starts model work: each provider's mode (burn, pace, idle) and spare rate. Read it before sizing new work; POST declares a body of work." file={None} />
+                                        <Endpoint path="GET /api/model-guide" what="Which model and effort to use for which task, with a backup, by today's quota. Agents on every machine read it when the choice is theirs." file={None} />
                                         <Endpoint path="GET /api/summary" what="One compact document: per provider cost, credits, forecast with three scenarios (resets only, banked credits, +1 credit/week) and per-account plan, price, windows and credit expiries. Start here for reports." file={None} />
                                         <Endpoint path="GET /api/status" what="Full live pool state: accounts, windows, routing, reset journal, policies." file={None} />
                                         <Endpoint path="GET /api/capacity" what="capacity-forecast/v1 (also " file={Some(("state/capacity-forecast.json", "): states, balance signal, projections, scenarios."))} />

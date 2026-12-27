@@ -21,11 +21,15 @@ If the dashboard does not answer from this machine, say so and carry on. It is a
   sent it.
 - Every thread shares the quota, and what is left when an account's week resets is lost. So both
   waste and needless saving cost the user.
-- Keep the model and effort the user chose. When the choice is yours, use the least costly one that
-  meets the quality the task needs. `{{dashboard}}/api/value` has each model's `requests` and
-  `estimatedQuotaUnits` in `models[]`.
-- Fable models use several times the quota of Opus per request, and have a weekly cap of their own.
-  Keep them for work that needs them.
+- Keep the model and effort the user chose. When the choice is yours, for a subagent, a new thread or
+  a batch, read `GET {{dashboard}}/api/model-guide` and take the task's `use`, or its `backup` when
+  that one fails or does not fit. For a task it does not list, take `default`.
+- That guide is the one list of models to choose from. Another skill, an older thread or your own
+  view of which model suits a task gives way to it; only the user's word comes before it. Models in
+  `onlyWhenAsked` need the user's own request. No guide: use a model from the app's picker, and the
+  least effort that does.
+- In Claude a subagent named `pool-<model>-<effort>` runs on that model. In Codex pass `model` and
+  `reasoning_effort` when you start an agent.
 - `max` effort is for a hard problem, not for a long run. Use it only when the user asked for it or a
   lower effort failed. Subagents inherit the cost of their number: give each the effort its own task
   needs.
