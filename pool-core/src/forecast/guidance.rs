@@ -570,6 +570,19 @@ fn guidance(supply: &[Supply], f: &Value, replay: &Replay, now: f64, config: &Fo
     })
 }
 
+/// How old the last reading of a stale account may be.
+const LAST_READING: f64 = 24.0 * HOUR;
+
+/// Whether the supply is known well enough to plan with. A provider can refuse one account's usage
+/// for hours, and that must not hide the plan for all the others: its last reading stands in while
+/// it is recent and most of the quota is read as usual. The plan spends none of its credits.
+fn readable(supply: &[Supply], accounts: &[Value], now: f64) -> bool {
+    let read_at = |id: &str| accounts.iter().find(|a| a["id"] == id).map_or(f64::NAN, |a| js::date_parse_value(a.get("usageUpdatedAt")));
+    let units = |stale: bool| supply.iter().filter(|a| !stale || a.stale).map(|a| a.weight).sum::<f64>();
+    let recent = supply.iter().filter(|a| a.stale).all(|a| now - read_at(&a.id) <= LAST_READING);
+    recent && (!supply.iter().any(|a| a.stale) || units(true) * 2.0 < units(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], config: &ForecastConfig, now: f64, previous: Option<&Value>, policies: &[ResetPolicy], automation: bool) {
     let replay = config.replay(samples, accounts);
@@ -577,7 +590,7 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
     for (provider, f) in providers {
         let mut supply = supply_for(accounts, provider, weekly_window_id(provider).unwrap(), &config.weights, true);
         config.announce(&mut supply, provider, now);
-        if supply.is_empty() || f["state"] == "unknown" || f["stale"] == true || supply.iter().any(|a| a.stale)
+        if supply.is_empty() || f["state"] == "unknown" || f["stale"] == true || !readable(&supply, accounts, now)
             || !(natural_units_per_hour(&supply) * PACE.burst).is_finite() { continue; }
         let policy = policies.iter().find(|p| p.provider == *provider);
         let enabled = automation && policy.is_none_or(|p| p.enabled);
@@ -600,6 +613,10 @@ pub(super) fn enrich(doc: &mut Value, accounts: &[Value], samples: &[Value], con
             "modelScopedCreditsExcluded": accounts.iter().filter(|a| a["provider"] == *provider && !js::truthy(js::get(Some(*a), "disabled"))).map(|a| a["modelCreditCount"].as_u64().unwrap_or(0)).sum::<u64>(),
             "reason": "model-scoped grants are not full refills; the forecast excludes partial refunds",
         });
+        let stale = supply.iter().filter(|a| a.stale).count();
+        if let Some(assumptions) = g["assumptions"].as_array_mut().filter(|_| stale > 0) {
+            assumptions.push(json!(format!("{stale} of {} accounts could not be read lately and count as last read; none of their credits are spent", supply.len())));
+        }
         g["key"] = json!(key);
         f["guidance"] = g;
     }
