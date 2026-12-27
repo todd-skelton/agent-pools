@@ -85,7 +85,7 @@ pub fn validate(guide: &Value, registry: &Value, settings: &Value) -> Result<(),
     let mut seen = std::collections::HashSet::new();
     for t in tasks {
         let name = t["task"].as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("a task has no name")?;
-        let check = || {
+        let mut check = || {
             known(t.as_object().ok_or("not an object")?, &["task", "first", "backup", "backupWhenShort"])?;
             if !seen.insert(name.to_lowercase()) {
                 return Err("listed twice".to_string());
@@ -103,7 +103,6 @@ pub fn validate(guide: &Value, registry: &Value, settings: &Value) -> Result<(),
                 Some(_) => Err("backupWhenShort is true or false, and needs a backup".into()),
             }
         };
-        let mut check = check;
         check().map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(())
@@ -145,11 +144,12 @@ pub fn answer(guide: &Value, registry: &Value, settings: &Value, work: &Value, n
             (None, b) => (b, None),
             both => both,
         };
-        if let (true, Some(f), Some(s)) = (t["backupWhenShort"] == true, &a, &b) {
-            if room(work, &f["provider"]).0 && room(work, &s["provider"]).1 {
-                row["reason"] = json!(format!("{} has no quota to spare now", f["provider"].as_str().unwrap_or_default()));
-                std::mem::swap(&mut a, &mut b);
-            }
+        if let (true, Some(f), Some(s)) = (t["backupWhenShort"] == true, &a, &b)
+            && room(work, &f["provider"]).0
+            && room(work, &s["provider"]).1
+        {
+            row["reason"] = json!(format!("{} has no quota to spare now", f["provider"].as_str().unwrap_or_default()));
+            std::mem::swap(&mut a, &mut b);
         }
         row["use"] = a.unwrap_or(Value::Null);
         row["backup"] = b.unwrap_or(Value::Null);
