@@ -263,8 +263,11 @@ until the first window renews, then the recurring pace. Those segmented schedule
 first-use window starts in the hour it renews, as routing across the roster does; the legacy
 baseline still leaves it idle until its drain turn. `feasibility: "unverified"` explicitly
 avoids treating the quota model as a measured throughput limit. More useful work and a different account schedule may be required. Guidance never
-records hypothetical work as actual demand or redeems a real credit. Unknown/stale account
-readings suppress guidance, and disabled automation prevents credit use in candidate runs.
+records hypothetical work as actual demand or redeems a real credit. An account whose
+usage cannot be read counts as last read for up to 24 hours while such accounts hold under half of
+the provider's quota; past that there is no guidance. No plan spends a stale account's credits, and
+no work is steered to a credit about to lapse while any Codex reading is stale. Disabled automation
+prevents credit use in candidate runs.
 
 #### Known resets
 
@@ -324,7 +327,7 @@ long as the usage measured under it is read (the value report's `analysisDays`).
 - Running short after the end does not put the provider in `conserve` before it: what is saved is worth
   less by then, and demand is measured anew.
 - `providers.<provider>.promotions` in `/api/capacity` lists those running or ahead. While one runs and
-  there is no guidance (an account's reading is stale), `/api/work` targets `naturalUnitsPerHour`.
+  there is no guidance (too many stale readings), `/api/work` targets `naturalUnitsPerHour`.
 
 `shadow/src/dash/` is `dashboard.html` on Corten: `model.rs` ports its pure functions of `S`
 (`/api/status`), `V` (`/api/value`) and `NOW` (names kept, so the two read side by side),

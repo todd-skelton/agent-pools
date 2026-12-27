@@ -20,7 +20,10 @@ pub(super) fn apply(doc: &mut Value, accounts: &[Value], now: f64) {
                 && s["unitsPerHour"].as_f64().is_some_and(|r| r > 0.0)
         });
     let horizon = now + doc["config"]["planWindowDays"].as_f64().unwrap_or(0.0) * 24.0 * HOUR;
-    let choice = active_segment.and_then(|segment| {
+    // Guidance plans on with a stale account's last reading; this can spend a credit, so it waits
+    // until every account is read again.
+    let all_read = !accounts.iter().any(|a| a["provider"] == "codex" && a["disabled"] != true && (a["usageStale"] == true || a["status"] == "unknown"));
+    let choice = active_segment.filter(|_| all_read).and_then(|segment| {
         let segment_end = js::date_parse_value(segment.get("until"));
         js::values(g.get("accounts"))
             .into_iter()
@@ -167,6 +170,7 @@ mod tests {
             "unknown credits",
             "out",
             "stale",
+            "another stale",
             "expired",
             "hold",
             "pause",
@@ -180,6 +184,7 @@ mod tests {
                 "unknown credits" => accounts[1]["creditsKnown"] = json!(false),
                 "out" => accounts[1]["remaining"] = json!(0),
                 "stale" => accounts[1]["usageStale"] = json!(true),
+                "another stale" => accounts[0]["usageStale"] = json!(true),
                 "expired" => accounts[1]["credits"][0]["expiresAt"] = json!(js::iso(NOW - 1.0)),
                 "hold" => g["accounts"][0]["action"] = json!("hold-until-reset"),
                 "pause" => g["recommended"]["segments"][0]["unitsPerHour"] = json!(0),

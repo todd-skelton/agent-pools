@@ -266,15 +266,38 @@ fn expiring_resets_and_a_later_shortage_drive_different_decisions() {
     assert_eq!(next["balance"], baseline["balance"], "a prior override is not ordinary ramp history");
 }
 
-#[test]
-fn one_stale_account_suppresses_the_otherwise_known_provider() {
-    let (mut accounts, mut config, now) = inputs();
+/// Claude's forecast for four equal accounts, `stale` of them last read `hours` ago.
+fn with_stale(stale: usize, hours: Option<f64>) -> (Value, usize) {
+    let (accounts, mut config, now) = inputs();
     config.min_observed_hours = 0.0;
-    let provider = accounts[0]["provider"].as_str().unwrap().to_owned();
-    accounts[0]["usageStale"] = json!(true);
-    let doc = forecast::build_guided_forecast(&accounts, &[], &config, now, None, &[], true);
-    assert_ne!(doc["providers"][&provider]["state"], "unknown");
-    assert!(doc["providers"][&provider].get("guidance").is_none());
+    let one = accounts.iter().find(|a| a["provider"] == "claude").unwrap();
+    let roster: Vec<Value> = (0..4).map(|i| {
+        let mut a = one.clone();
+        a["id"] = json!(format!("equal-{i}-max.json"));
+        a["usageStale"] = json!(i < stale);
+        a["usageUpdatedAt"] = hours.filter(|_| i < stale).map_or(Value::Null, |h| json!(js::iso(now - h * HOUR)));
+        a
+    }).collect();
+    let doc = forecast::build_guided_forecast(&roster, &[], &config, now, None, &[], true);
+    assert_ne!(doc["providers"]["claude"]["state"], "unknown");
+    (doc["providers"]["claude"].clone(), roster.len())
+}
+
+#[test]
+fn a_few_stale_accounts_count_as_last_read() {
+    let (f, all) = with_stale(1, Some(23.0));
+    let g = &f["guidance"];
+    assert!(g["assumptions"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().starts_with(&format!("1 of {all} accounts could not be read"))), "{g}");
+    let (fresh, _) = with_stale(0, None);
+    assert_eq!(g["recommended"]["usableUnits"], fresh["guidance"]["recommended"]["usableUnits"], "the last reading is the same here");
+    assert!(!fresh["guidance"]["assumptions"].to_string().contains("could not be read"));
+}
+
+#[test]
+fn old_unknown_or_too_many_stale_readings_suppress_guidance() {
+    for (stale, hours, why) in [(1, Some(25.0), "too old"), (1, None, "never read"), (2, Some(1.0), "half of the quota"), (3, Some(1.0), "most of it")] {
+        assert!(with_stale(stale, hours).0.get("guidance").is_none(), "{why}");
+    }
 }
 
 #[test]
