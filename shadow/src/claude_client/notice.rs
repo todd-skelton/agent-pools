@@ -110,8 +110,14 @@ fn command(profile: &Path) -> String {
     if path.contains(' ') { format!("\"{path}\"") } else { path }
 }
 
-fn entry(profile: &Path) -> Value {
-    json!({ "hooks": [{ "type": "command", "command": command(profile), "timeout": 30 }] })
+/// After a tool call it runs in the background: the call does not wait for it, and the news comes
+/// with the next one. A prompt waits, so that its turn begins with the news.
+fn entry(profile: &Path, event: &str) -> Value {
+    let mut hook = json!({ "type": "command", "command": command(profile), "timeout": 30 });
+    if event == "PostToolUse" {
+        hook["async"] = json!(true);
+    }
+    json!({ "hooks": [hook] })
 }
 
 /// Adds the hook to the user's Claude settings, once: one the user removes stays removed. Codex's
@@ -135,7 +141,7 @@ fn add(profile: &Path, claude: &Path) -> std::io::Result<()> {
         for event in EVENTS {
             let hooks = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut();
             let list = hooks.and_then(|h| h.entry(event).or_insert_with(|| json!([])).as_array_mut());
-            list.ok_or_else(|| std::io::Error::other("Claude's hooks are not in the usual form; left untouched"))?.push(entry(profile));
+            list.ok_or_else(|| std::io::Error::other("Claude's hooks are not in the usual form; left untouched"))?.push(entry(profile, event));
         }
         state = "added";
         Ok(true)
@@ -148,7 +154,6 @@ fn add(profile: &Path, claude: &Path) -> std::io::Result<()> {
 /// Takes out what [`provide`] added.
 pub(super) fn remove(profile: &Path, claude: &Path) {
     let done = crate::live::read_json(&profile.join(HOOK)).unwrap_or(Value::Null);
-    let ours = entry(profile);
     let taken = if done["state"] != "added" {
         Ok(())
     } else {
@@ -156,7 +161,7 @@ pub(super) fn remove(profile: &Path, claude: &Path) {
             let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(false) };
             for event in EVENTS {
                 let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) else { continue };
-                list.retain(|e| *e != ours);
+                list.retain(|e| *e != entry(profile, event));
                 if list.is_empty() {
                     hooks.shift_remove(event);
                 }
