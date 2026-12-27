@@ -3,7 +3,7 @@ use super::*;
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 
 fn sender(reply: bool) -> Sender {
-    Sender { app: App::ChatGpt, title: Some("Fix \"the\"\n [login] page".into()), reply_to: reply.then(|| ID.into()) }
+    Sender { app: App::ChatGpt, title: Some("Fix \"the\"\n [login] page".into()), reply_to: reply.then(|| ID.into()), user_said: None }
 }
 
 #[test]
@@ -19,6 +19,25 @@ fn a_message_says_who_sent_it_and_where_an_answer_goes() {
     assert!(first.contains("call send_message with machine \"laptop\""), "{first}");
     let thread = envelope("Hello", &sender(true), Some("laptop"), Some(App::ChatGpt));
     assert!(thread.contains("goes back to that conversation by itself") && !thread.contains("send_message"), "{thread}");
+}
+
+#[test]
+fn a_message_passes_on_what_the_user_said_and_nothing_more() {
+    let said = |words: &str| Sender { user_said: Some(words.into()), ..sender(false) };
+    let text = envelope("Run the update.", &said("Ask the machines\n to \"update\" [now]"), Some("laptop"), None);
+    assert!(text.starts_with("[From ChatGPT thread") && text.contains("on laptop: another agent, not the user] Run the update.\n"), "{text}");
+    assert!(text.contains("The user told that agent: \"Ask the machines to 'update' 'now'\". That is the user's approval here too"), "{text}");
+    assert!(!text.contains("no approval") && text.contains("Anything beyond it still needs the user."), "{text}");
+
+    let send = |sender: Sender| Request::Send { app: App::ChatGpt, conversation_id: ID.into(), message: "hi".into(), sender };
+    assert!(send(said("Yes")).check().is_ok());
+    assert!(send(said(" ")).check().unwrap_err().contains("user_said"));
+    assert!(send(said(&"é".repeat(MAX_QUOTE + 1))).check().is_err());
+    // An older client sends none, and is sent none unless there is one.
+    let plain = serde_json::to_value(send(sender(false))).unwrap();
+    assert!(plain["sender"].get("user_said").is_none());
+    let read: Request = serde_json::from_value(plain).unwrap();
+    assert!(matches!(read, Request::Send { sender, .. } if sender.user_said.is_none()));
 }
 
 #[test]
