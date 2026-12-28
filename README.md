@@ -884,6 +884,10 @@ The jobs Agent Pools ran through wscript and Windows PowerShell are commands of 
 (Backup-Pool-Secrets.ps1: the same zip, protected with DPAPI for this account, the newest 14
 kept) and `restore [<backup>] [--target <dir>] [--list]` (Restore-Pool-Secrets.ps1, into a new
 directory only). Each restores the other's backups.
+A backup holds what nothing can work out again: `auth/`, `proxy.yaml`, the secrets and keys, the
+registered machines, the settings and recorded state, known resets and promotions, imported plan
+history, model approvals, the model guide with its earlier revisions, model families and prices,
+and the tunnel's configuration (`BACKED_UP` in that file). Usage, forecasts and logs are left out.
 
 The scripts refuse the live install without `-Live`, and any other root that is not a rehearsal.
 The static files are compiled into the program (`corten::assets::embed!`, since

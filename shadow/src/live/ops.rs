@@ -68,8 +68,26 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     o.open(path)?.write_all(data)
 }
-/// What a backup holds, under the install (each when it is there; `auth` and `proxy.yaml` must be).
-const BACKED_UP: [&str; 4] = ["state/secrets.json", "state/compaction-keys.json", "state/install.json", "state/pool-state.json"];
+/// The files a backup holds, under the install, each when it is there: what someone entered or
+/// approved, which nothing can work out again. Caches, usage and logs are left out. `auth` and
+/// `proxy.yaml` are always in it, and must be there.
+const BACKED_UP: [&str; 12] = [
+    "state/secrets.json",
+    "state/compaction-keys.json",
+    "state/install.json",
+    "state/pool-state.json",
+    "state/remote-clients.json",
+    "state/known-resets.json",
+    "state/promotions.json",
+    "state/weekly-plan-history.json",
+    "state/model-admission.jsonl",
+    "model-guide.json",
+    "model-families.json",
+    "model-prices.json",
+];
+/// The directories a backup holds with all that is in them, each when it is there: the tunnel's
+/// configuration and credentials, and the model guide's earlier revisions.
+const BACKED_UP_DIRS: [&str; 2] = ["state/cloudflared", "state/model-guide-history"];
 
 fn other(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
@@ -153,7 +171,8 @@ pub fn backup(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The entries a backup of `root` holds: `auth/...`, the state files that are there, `proxy.yaml`.
+/// The entries a backup of `root` holds: `auth/...`, the files of [`BACKED_UP`] and
+/// [`BACKED_UP_DIRS`] that are there, `proxy.yaml`.
 fn entries(root: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, Vec<u8>)>) -> std::io::Result<()> {
         let mut items: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -175,6 +194,11 @@ fn entries(root: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
             Ok(b) => out.push((rel.to_string(), b)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
+        }
+    }
+    for rel in BACKED_UP_DIRS {
+        if root.join(rel).is_dir() {
+            walk(&root.join(rel), rel, &mut out)?;
         }
     }
     out.push(("proxy.yaml".into(), std::fs::read(root.join("proxy.yaml"))?));
@@ -241,7 +265,7 @@ pub fn restore(args: &[String]) -> std::io::Result<()> {
         write_private(&p, data)?;
     }
     println!("Restored {} to {}", backup.display(), target.display());
-    println!("Review the contents, then restore auth/, state/secrets.json, state/compaction-keys.json (when present), state/install.json, state/pool-state.json and proxy.yaml into the pool root.");
+    println!("Review the contents, then copy auth/, state/, proxy.yaml and the model-*.json files into the pool root. The files in state/ replace those of the same name only.");
     Ok(())
 }
 
@@ -436,6 +460,12 @@ mod tests {
         std::fs::write(root.join("auth/nested/two.json"), "made up 2").unwrap();
         std::fs::write(root.join("state/secrets.json"), "{\"managementKey\":\"made-up\"}").unwrap();
         std::fs::write(root.join("state/install.json"), "{}").unwrap();
+        std::fs::write(root.join("state/remote-clients.json"), "{}").unwrap();
+        std::fs::write(root.join("model-guide.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("state/cloudflared")).unwrap();
+        std::fs::write(root.join("state/cloudflared/config.yml"), "tunnel: made-up\n").unwrap();
+        // Worked out again by the service, so not in it.
+        std::fs::write(root.join("state/session-usage.json"), "{}").unwrap();
         std::fs::write(root.join("proxy.yaml"), "port: 1\n").unwrap();
         // Not there yet: the backup makes it.
         let dest = scratch("dest").join("backups");
@@ -458,7 +488,19 @@ mod tests {
             assert!(made[3].to_string_lossy().ends_with(".zip"));
         }
         let names: Vec<String> = zip::read(&unseal(sealed).unwrap()).unwrap().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["auth/nested/two.json", "auth/one.json", "state/secrets.json", "state/install.json", "proxy.yaml"]);
+        assert_eq!(
+            names,
+            [
+                "auth/nested/two.json",
+                "auth/one.json",
+                "state/secrets.json",
+                "state/install.json",
+                "state/remote-clients.json",
+                "model-guide.json",
+                "state/cloudflared/config.yml",
+                "proxy.yaml"
+            ]
+        );
         let target = dest.join("restored");
         restore(&[made[3].to_string_lossy().into(), "--target".into(), target.to_string_lossy().into()]).unwrap();
         assert_eq!(std::fs::read_to_string(target.join("auth/nested/two.json")).unwrap(), "made up 2");
