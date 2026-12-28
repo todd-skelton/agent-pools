@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 pub(super) fn find(app: &str) -> String {
     let file = format!("{app}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if !cfg!(windows) || std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()) {
+    if std::env::split_paths(&path).any(|dir| dir.join(&file).is_file()) {
         return app.into();
     }
     let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    if !cfg!(windows) {
+        // Where both apps' own installers put it.
+        let own = folder("HOME").join(".local/bin").join(app);
+        return if own.is_file() { own.to_string_lossy().into_owned() } else { app.into() };
+    }
     copy(app, &folder("USERPROFILE"), &folder("APPDATA"), &folder("LOCALAPPDATA")).map_or_else(|| app.into(), |p| p.to_string_lossy().into_owned())
 }
 

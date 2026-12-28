@@ -82,6 +82,10 @@ pub fn run() -> std::io::Result<()> {
         Some("model-guide") => return model_guide::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("shared-instructions") => return shared_instructions::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-settings") => return claude_client::settings::command(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("client-service") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::service::command(&args));
+        }
         Some("instructions") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::instructions::command(&args));

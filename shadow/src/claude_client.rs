@@ -9,6 +9,7 @@ pub mod instructions;
 mod key;
 mod notice;
 mod private;
+pub mod service;
 pub mod settings;
 mod skill;
 pub mod projects;
@@ -240,7 +241,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         tokio::select! {
             _ = async {
                 let tools = async {
-                    if cfg!(windows) && update::standalone() {
+                    if update::standalone() {
                         bridge::tools::provide(&bridge_profile).await;
                     }
                 };
@@ -253,7 +254,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let app = app.task("quota-notice", move |signal| async move {
         tokio::select! {
             _ = async {
-                if cfg!(windows) && update::standalone() {
+                if update::standalone() {
                     notice::provide(&notice_profile);
                 }
                 notice::watch(notice_profile).await
@@ -300,15 +301,13 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let state_path = profile.join("probe-proxy.json");
     private::write(&state_path, json!({"schema":"claude-splitter/v1","runtime":"pools-rs","port":port,"pid":std::process::id(),"instanceId":handle.instance_id(),"proxyKey":key,"poolOrigin":c["poolOrigin"]}).to_string().as_bytes())?;
     println!("Agent Pools Claude splitter on 127.0.0.1:{port}");
-    if cfg!(windows)
-        && update::standalone()
+    if update::standalone()
         && let Err(error) = update::write_launchers(profile)
     {
         log(profile, json!({"route":"client-update-launcher","error":error.to_string()}));
     }
     // A new build brings its own text of the agents' guide.
-    if cfg!(windows)
-        && update::standalone()
+    if update::standalone()
         && let Some(directory) = models::managed_directory(profile)
     {
         skill::provide(profile, &directory);

@@ -22,8 +22,6 @@ use tokio::{
 
 const REGISTRY: &str = "claude-projects.json";
 const STATUS: &str = "claude-project-status.json";
-/// The registry while Remote Control is turned off.
-const OFF: &str = "claude-projects.off.json";
 const SCHEMA: &str = "agent-pools-claude-projects/v1";
 const MAX_PROJECTS: usize = 16;
 
@@ -290,24 +288,6 @@ fn discover(profile: &Path, root: &Path) -> std::io::Result<()> {
         r.discover_roots.push(root);
     }
     save(profile, &r)
-}
-/// Serves the trusted repositories under `roots`, with a new registry when there is none.
-pub(super) fn serve(profile: &Path, claude: &Path, config: &Path, roots: &[PathBuf]) -> std::io::Result<()> {
-    let file = profile.join(REGISTRY);
-    let off = profile.join(OFF);
-    if !file.exists() && off.exists() {
-        std::fs::rename(off, &file)?;
-    } else if !file.exists() {
-        init(profile, claude, config)?;
-    }
-    roots.iter().try_for_each(|root| discover(profile, root))
-}
-/// Stops serving, with the registry kept for [`serve`]: without one the supervisor ends its servers.
-pub(super) fn stop_serving(profile: &Path) -> std::io::Result<()> {
-    match std::fs::rename(profile.join(REGISTRY), profile.join(OFF)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// Local administration; no keys or changes to Claude's consent/trust files.

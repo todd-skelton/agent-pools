@@ -94,8 +94,7 @@ async fn a_machine_that_is_not_accepted_is_refused_here_too() {
     std::fs::remove_dir_all(profile).unwrap();
 }
 
-/// Two made-up machines and the gateway over real sockets. DPAPI seals their keys, so Windows only.
-#[cfg(windows)]
+/// Two made-up machines and the gateway over real sockets.
 #[tokio::test]
 async fn one_machine_asks_another_through_the_gateway() {
     let root = std::env::temp_dir().join(format!("bridge-pair-{}", uuid::Uuid::new_v4().simple()));
@@ -113,11 +112,12 @@ async fn one_machine_asks_another_through_the_gateway() {
         let profile = root.join(name);
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("splitter.json"), json!({"schema":"claude-splitter/v1","poolOrigin":origin,"port":8319,"bridge":bridge}).to_string()).unwrap();
-        std::fs::write(profile.join("machine.dpapi"), crate::live::ops::dpapi::protect(format!("{name}-key").as_bytes()).unwrap()).unwrap();
-        let settings = Settings { key_file: Some(profile.join("machine.dpapi")), ..Settings::read(&profile).unwrap() };
+        let key_file = profile.join("machine-key");
+        super::super::key::store(&key_file, &format!("{name}-key"));
+        let settings = Settings { key_file: Some(key_file), ..Settings::read(&profile).unwrap() };
         (profile, settings)
     };
-    let key_file = root.join("laptop").join("machine.dpapi");
+    let key_file = root.join("laptop").join("machine-key");
     let (laptop, _) = machine("laptop", json!({"keyFile":key_file,"claude":"no-such-claude","codex":"no-such-codex"}));
     let (desktop, asking) = machine("desktop", json!({}));
 
