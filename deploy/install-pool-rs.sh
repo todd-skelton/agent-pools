@@ -10,8 +10,8 @@
 #    SHA-256 and the commit). A version is never replaced: the same version again must be the same
 #    file.
 # 2. Writes pool-rs.json ("current", "previous"; "tailnet" is kept) and the `current` link.
-# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,gateway,tunnel,backup}
-#    .service and agent-pools-backup.timer, running as the invoking user. A unit written for the
+# 3. With --units (sudo): /etc/systemd/system/agent-pools-{service,gateway,tunnel,backup,client-release}
+#    .service and the timers of the last two, running as the invoking user. A unit written for the
 #    first time is left disabled, as a new task is on Windows (`systemctl enable --now <unit>`).
 #    Each unit starts <root>/pool-rs/current/pools-rs, so a new version needs only a restart
 #    (deploy/restart-pool-rs.sh).
@@ -177,4 +177,20 @@ Persistent=true
 WantedBy=timers.target
 EOF
 echo "unit agent-pools-backup.timer: written (daily 03:30, and at boot when one was missed)"
+
+write_unit client-release 'client-release follow' yes "Type=oneshot
+Nice=10
+TimeoutStartSec=900" 'Agent Pools on Corten: approves a new client release, which the machines then install.'
+sudo tee /etc/systemd/system/agent-pools-client-release.timer > /dev/null <<'EOF'
+[Unit]
+Description=Agent Pools on Corten: looks for a new client release.
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+EOF
+echo "unit agent-pools-client-release.timer: written (every 10 minutes)"
 sudo systemctl daemon-reload

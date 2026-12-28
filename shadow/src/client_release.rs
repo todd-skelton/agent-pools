@@ -171,11 +171,30 @@ pub fn offered(root: &Path, settings: &Value) -> pools_gateway::client_release::
     pools_gateway::client_release::Releases { dir: Some(root.join(DIRECTORY)), approved: settings.get(SETTING).and_then(Value::as_str).map(str::to_string) }
 }
 
-const USAGE: &str = "usage: client-release fetch|approve <root> <version|latest> [--live], or client-release list <root> [--live]";
+const USAGE: &str = "usage: client-release fetch|approve <root> <version|latest> [--live], or client-release follow|list <root> [--live]";
+
+/// The releases mirrored under `root`.
+fn versions(root: &Path) -> Vec<String> {
+    let mut versions: Vec<String> = match std::fs::read_dir(root.join(DIRECTORY)) {
+        Ok(dir) => dir.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| name_ok(n)).collect(),
+        Err(_) => Vec::new(),
+    };
+    versions.sort();
+    versions
+}
+
+/// Approves the release `latest` unless it was among `before`: one mirrored earlier was fetched to be
+/// tried, or approved and rolled back, and stays as it was left.
+fn follow(root: &Path, before: &[String], latest: &str) -> std::io::Result<bool> {
+    if before.iter().any(|v| v == latest) {
+        return Ok(false);
+    }
+    approve(root, latest).map(|_| true)
+}
 
 /// `client-release`: `fetch` mirrors a release so one machine can try it (`update --version`),
 /// `approve` offers it to every machine (fetching it first when needed; an older one is a
-/// rollback), `list` prints what is mirrored.
+/// rollback), `follow` approves the latest release once it is out, `list` prints what is mirrored.
 pub async fn command(args: &[String]) -> std::io::Result<()> {
     let live = args.iter().any(|a| a == "--live");
     let plain: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--")).collect();
@@ -185,16 +204,21 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             let install = open(root)?;
             let settings = install.settings();
             let approved = settings.get(SETTING).and_then(Value::as_str);
-            let mut versions: Vec<String> = match std::fs::read_dir(install.root.join(DIRECTORY)) {
-                Ok(dir) => dir.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| name_ok(n)).collect(),
-                Err(_) => Vec::new(),
-            };
-            versions.sort();
+            let versions = versions(&install.root);
             for v in &versions {
                 println!("{v}{}", if approved == Some(v) { " (approved)" } else { "" });
             }
             if approved.is_none_or(|a| !versions.iter().any(|v| v == a)) {
                 println!("approved: {}", approved.map_or("none".to_string(), |a| format!("{a}, which is not mirrored")));
+            }
+            Ok(())
+        }
+        ["follow", root] => {
+            let install = open(root)?;
+            let before = versions(&install.root);
+            let m = mirror(&install.root, "latest").await?;
+            if follow(&install.root, &before, &m.version)? {
+                println!("approved: {}", m.version);
             }
             Ok(())
         }
@@ -266,6 +290,12 @@ mod tests {
         let settings = crate::live::read_json(&file).unwrap();
         assert_eq!(settings, json!({"z":1.5,"publicGateway":{"port":8330},"a":[1],"clientRelease":"client-b"}));
         assert_eq!(offered(&root, &settings).approved.as_deref(), Some("client-b"));
+        // A new release is taken over by itself; one that was here already is not, so a rollback stays.
+        let approved = || crate::live::read_json(&file).unwrap()["clientRelease"].clone();
+        assert!(!follow(&root, &["client-a".into(), "client-c".into()], "client-c").unwrap());
+        assert_eq!(approved(), "client-b");
+        assert!(follow(&root, &["client-a".into(), "client-c".into()], "client-d").unwrap());
+        assert_eq!(approved(), "client-d");
         assert_eq!(std::fs::read_dir(root.join("state")).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -39,6 +39,9 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     if c.get("codexCatalog").is_some_and(|o| o.as_str().is_none_or(|p| !Path::new(p).is_absolute())) {
         return Err(std::io::Error::other("Invalid splitter.json codexCatalog; it must be an absolute path"));
     }
+    if c.get("autoUpdate").is_some_and(|o| !o.is_boolean()) {
+        return Err(std::io::Error::other("Invalid splitter.json autoUpdate; it must be true or false"));
+    }
     Ok(c)
 }
 
@@ -319,16 +322,17 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     // Code (generated agents, picker and the live catalog) without a manual configure. Shortly
     // after startup, then hourly after the pool's :15 registry refresh.
     let refresh_models = async {
-        // The file is read once: a build is never replaced in place.
-        let running = update::standalone().then(|| std::env::current_exe().and_then(std::fs::read).ok()).flatten().map(|b| crate::client_release::sha256(&b));
         tokio::time::sleep(CATALOG_FIRST).await;
         loop {
             refresh_catalog(profile, &handle, picker_handle.as_ref()).await;
-            if let Some(running) = &running {
-                update::notice(profile, running).await;
-            }
             tokio::time::sleep(crate::writer::models::until_minute(CATALOG_MINUTE)).await;
         }
+    };
+    let keep_updated = async {
+        if !update::standalone() {
+            return std::future::pending().await;
+        }
+        update::keep(profile, || handle.quiet()).await
     };
     let result = tokio::select! {
         r = corten::serve_on(vec![listener], app) => r,
@@ -336,6 +340,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         _ = renew => Ok(()),
         _ = refresh_rules => Ok(()),
         _ = refresh_models => Ok(()),
+        _ = keep_updated => Ok(()),
     };
     handle.shutdown();
     if crate::live::read_json(&state_path).is_ok_and(|s| s["instanceId"] == handle.instance_id()) {
@@ -386,14 +391,15 @@ async fn refresh_catalog(profile: &Path, handle: &claude_split::Handle, picker: 
     }
 }
 
-async fn check(profile: &Path, port: u16, key: &str) -> std::io::Result<()> {
+/// What the splitter on `port` says of itself.
+async fn health(port: u16, key: &str) -> std::io::Result<Value> {
     let health_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|_| std::io::Error::other("Could not initialize local health check"))?;
     let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("probe:{key}")));
-    let health: Value = health_client
+    health_client
         .get(format!("http://127.0.0.1:{port}/health"))
         .header("proxy-authorization", auth)
         .send()
@@ -401,7 +407,11 @@ async fn check(profile: &Path, port: u16, key: &str) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("Native splitter health unavailable"))?
         .json()
         .await
-        .map_err(|_| std::io::Error::other("Invalid native splitter health"))?;
+        .map_err(|_| std::io::Error::other("Invalid native splitter health"))
+}
+
+async fn check(profile: &Path, port: u16, key: &str) -> std::io::Result<()> {
+    let health = health(port, key).await?;
     if health["service"] != "agent-pools-claude-split" || health["certificateValid"] != true {
         return Err(std::io::Error::other("Not a healthy native Agent Pools Claude splitter"));
     }

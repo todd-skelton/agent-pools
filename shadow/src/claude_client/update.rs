@@ -2,11 +2,12 @@
 //! signature and the build's hash are checked before anything changes; the running build stays
 //! on disk, and comes back when the new one does not answer.
 //!
-//! The splitter only tells the user about an approved build ([`notice`]). Installing restarts
-//! it, which cuts the Claude sessions running through it, so that is the user's to start.
+//! The splitter installs an approved build by itself ([`keep`]). That restarts it, which cuts the
+//! model requests running through it, so it waits until there are none. With `"autoUpdate": false`
+//! in `splitter.json` it only tells the user.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -16,7 +17,21 @@ use crate::live::machine;
 
 const PLATFORM: &str = "windows-x64";
 const STATUS: &str = "client-update.json";
-const USAGE: &str = "usage: update [<client-dir>] [--check] [--version <release>]";
+/// The approved release that a build installed with `--version` stands in for: it is not installed by itself.
+const HELD: &str = "client-update-held.json";
+const USAGE: &str = "usage: update [<client-dir>] [--check | --auto | --version <release>]";
+/// The first look for a new build after a start, how often there is one, and how soon it tries again
+/// while a build waits or the pool does not answer.
+const FIRST: Duration = Duration::from_secs(60);
+const EVERY: Duration = Duration::from_secs(15 * 60);
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long there must have been no model request, and how long that is asked for: after it,
+/// `SHORT` is enough, so that a machine that is never idle gets its updates too.
+const QUIET: Duration = Duration::from_secs(10 * 60);
+const PATIENCE: Duration = Duration::from_secs(24 * 3600);
+const SHORT: Duration = Duration::from_secs(60);
+/// A build that did not start is tried again after this.
+const RETRY_MS: f64 = 24.0 * 3_600_000.0;
 
 fn invalid(message: impl Into<String>) -> std::io::Error {
     std::io::Error::other(message.into())
@@ -207,6 +222,8 @@ impl Machine for Task {
 struct Options {
     profile: Option<PathBuf>,
     check: bool,
+    /// Started by the splitter: only while no model request runs, and with a notification of a failure.
+    auto: bool,
     version: Option<String>,
 }
 
@@ -216,10 +233,14 @@ fn options(args: &[String]) -> std::io::Result<Options> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--check" => o.check = true,
+            "--auto" => o.auto = true,
             "--version" => o.version = Some(args.next().filter(|v| pools_gateway::client_release::name_ok(v)).ok_or_else(|| invalid(USAGE))?.clone()),
             a if !a.starts_with('-') && o.profile.is_none() => o.profile = Some(a.into()),
             _ => return Err(invalid(USAGE)),
         }
+    }
+    if o.auto && (o.check || o.version.is_some()) {
+        return Err(invalid(USAGE));
     }
     Ok(o)
 }
@@ -243,6 +264,9 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     let running = task.listening().await;
     if hash_of(&task.exe).as_ref() == Some(wanted) && running.is_some_and(|p| same_file(&p, &task.exe)) {
         println!("Up to date: {}", manifest.version);
+        if !o.check {
+            hold(&profile, o.version.is_some()).await;
+        }
         return Ok(());
     }
     println!("{} is offered; '{}' runs {}", manifest.version, task.name, task.exe.display());
@@ -251,11 +275,25 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     let exe = stage(&profile, &manifest).await?;
+    if o.auto {
+        // One may have begun since the splitter looked.
+        if super::health(port, &super::proxy_key(&profile, false)?).await?["inferring"] != false {
+            return Ok(());
+        }
+        // Written first: a build that takes this process down with it is not tried again at once either.
+        private::write(&profile.join(STATUS), json!({"available":manifest.version,"sha256":wanted,"attemptedAt":pool_core::js::iso(crate::watch::now_ms())}).to_string().as_bytes())?;
+    }
     println!("Signature and hash verified; restarting the splitter on {}", exe.display());
     let result = switch(&task, &task.exe, &exe).await;
-    super::log(&profile, json!({"route":"client-update","version":manifest.version,"error":result.as_ref().err().map(ToString::to_string)}));
+    let error = result.as_ref().err().map(ToString::to_string);
+    super::log(&profile, json!({"route":"client-update","version":manifest.version,"auto":o.auto,"error":error}));
+    if let Some(error) = error.filter(|_| o.auto) {
+        let _ = crate::live::notify::toast("Agent Pools client update failed", &format!("{}: {error}", manifest.version)).await;
+    }
     result?;
     println!("Updated to {}", manifest.version);
+    hold(&profile, o.version.is_some()).await;
+    prune(&profile.join("bin"), &[&task.exe, &exe]);
     // The new build writes its own idea of the picker and agents, where they are managed.
     if let Some(directory) = super::models::managed_directory(&profile) {
         let mut cmd = tokio::process::Command::new(&exe);
@@ -268,6 +306,28 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         println!("Model picker and agents refreshed; restart Claude Code to see them.");
     }
     Ok(())
+}
+
+/// After `update --version`, keeps that build until the pool approves another release than it does
+/// now; after any other update, ends that.
+async fn hold(profile: &Path, chosen: bool) {
+    let file = profile.join(HELD);
+    if !chosen {
+        let _ = std::fs::remove_file(file);
+    } else if let Ok(Some(approved)) = offered(profile, None).await {
+        let _ = private::write(&file, json!({"instead":approved.version}).to_string().as_bytes());
+    }
+}
+
+/// Removes the builds in `bin` other than `keep`'s. Windows refuses for one that still runs.
+fn prune(bin: &Path, keep: &[&Path]) {
+    for dir in std::fs::read_dir(bin).into_iter().flatten().flatten() {
+        let name = dir.file_name().to_string_lossy().into_owned();
+        let build = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if build && !keep.iter().any(|exe| exe.parent().is_some_and(|p| same_file(p, &dir.path()))) {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
 }
 
 /// Whether this process is a splitter with its own task, not one the pool service hosts.
@@ -300,29 +360,90 @@ fn launcher(profile: &Path, exe: &Path, command: &str) -> String {
     format!("@\"{exe}\" {command} \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n")
 }
 
-/// Once per approved release that is not the running build (`running`, its hash): a line in the
-/// splitter's log, `client-update.json` and a toast.
-pub(super) async fn notice(profile: &Path, running: &str) {
-    let status = profile.join(STATUS);
-    let manifest = match offered(profile, None).await {
-        Ok(Some(m)) => m,
-        Ok(None) => return,
-        Err(e) => return super::log(profile, json!({"route":"client-update-check","error":e.to_string()})),
-    };
-    let Ok(build) = build(&manifest) else { return };
-    if build.sha256 == running {
-        let _ = std::fs::remove_file(status);
-        return;
+/// Installs each release the pool approves, for as long as the splitter runs. `quiet` is how long no
+/// model request has been in flight, `None` while one is.
+pub(super) async fn keep(profile: &Path, quiet: impl Fn() -> Option<Duration>) {
+    // The file is read once: a build is never replaced in place.
+    let Some(running) = std::env::current_exe().ok().and_then(|exe| hash_of(&exe)) else { return std::future::pending().await };
+    let (mut waiting, mut last): (Option<(String, Instant)>, Option<String>) = (None, None);
+    tokio::time::sleep(FIRST).await;
+    loop {
+        let (state, pause) = match look(profile, &running, &quiet, &mut waiting).await {
+            Ok(step) => step,
+            Err(e) => (format!("error: {e}"), AGAIN),
+        };
+        // A change of state once, not every pass.
+        if last.as_ref() != Some(&state) {
+            super::log(profile, json!({"route":"client-update-check","state":state}));
+            last = Some(state);
+        }
+        tokio::time::sleep(pause).await;
     }
-    if crate::live::read_json(&status).is_ok_and(|s| s["available"] == manifest.version.as_str()) {
-        return;
-    }
-    let _ = private::write(&status, json!({"available":manifest.version,"sha256":build.sha256,"running":running}).to_string().as_bytes());
-    let command = profile.join("update.cmd");
-    let toast = crate::live::notify::toast("Agent Pools client update", &format!("{} is approved. Run {} when Claude is idle.", manifest.version, command.display())).await;
-    super::log(profile, json!({"route":"client-update-available","version":manifest.version,"toastError":toast.err()}));
 }
 
+/// One pass of [`keep`]: what it found, and how long until the next.
+async fn look(profile: &Path, running: &str, quiet: &impl Fn() -> Option<Duration>, waiting: &mut Option<(String, Instant)>) -> std::io::Result<(String, Duration)> {
+    let status = profile.join(STATUS);
+    let Some(manifest) = offered(profile, None).await? else { return Ok(("nothing approved".into(), EVERY)) };
+    let version = &manifest.version;
+    let sha256 = &build(&manifest)?.sha256;
+    if sha256 == running {
+        let _ = std::fs::remove_file(status);
+        *waiting = None;
+        return Ok((format!("{version} runs"), EVERY));
+    }
+    let known = crate::live::read_json(&status).ok().filter(|s| s["available"] == version.as_str());
+    if known.is_none() {
+        private::write(&status, json!({"available":version,"sha256":sha256,"running":running}).to_string().as_bytes())?;
+    }
+    if super::config(profile)?["autoUpdate"] == false {
+        if known.is_none() {
+            let command = profile.join("update.cmd");
+            let toast = crate::live::notify::toast("Agent Pools client update", &format!("{version} is approved. Run {} when Claude is idle.", command.display())).await;
+            super::log(profile, json!({"route":"client-update-available","version":version,"toastError":toast.err()}));
+        }
+        return Ok((format!("{version} is the user's to install"), EVERY));
+    }
+    if crate::live::read_json(&profile.join(HELD)).is_ok_and(|h| h["instead"] == version.as_str()) {
+        return Ok((format!("a build chosen by hand runs instead of {version}"), EVERY));
+    }
+    if known.is_some_and(|s| tried(&s, crate::watch::now_ms())) {
+        return Ok((format!("{version} did not start; tried again after a day"), EVERY));
+    }
+    stage(profile, &manifest).await?;
+    if waiting.as_ref().is_none_or(|(v, _)| v != version) {
+        *waiting = Some((version.clone(), Instant::now()));
+    }
+    let since = waiting.as_ref().map_or(Duration::ZERO, |(_, at)| at.elapsed());
+    if calm(quiet(), since) {
+        super::log(profile, json!({"route":"client-update-start","version":version}));
+        install(profile).await?;
+    }
+    Ok((format!("{version} waits until no model request runs"), AGAIN))
+}
+
+/// Whether the build in `status` was tried within the last day.
+fn tried(status: &Value, now: f64) -> bool {
+    let at = pool_core::js::date_parse_value(status.get("attemptedAt"));
+    at.is_finite() && now - at < RETRY_MS
+}
+
+/// Whether a restart is in nobody's way: no request for `quiet`, after `waiting` for such a moment.
+fn calm(quiet: Option<Duration>, waiting: Duration) -> bool {
+    quiet.is_some_and(|q| q >= if waiting < PATIENCE { QUIET } else { SHORT })
+}
+
+/// Runs `update --auto` in a process of its own, in no job of the splitter's: it restarts the
+/// splitter and outlives it. This returns only when it left the splitter running.
+async fn install(profile: &Path) -> std::io::Result<()> {
+    let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+    cmd.arg("update").arg(profile).arg("--auto").kill_on_drop(false);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(machine::CREATE_NO_WINDOW | machine::CREATE_NEW_PROCESS_GROUP);
+    let status = cmd.spawn()?.wait().await?;
+    if status.success() { Ok(()) } else { Err(invalid("the installer failed")) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,10 +496,42 @@ mod tests {
     fn arguments() {
         let parse = |a: &[&str]| options(&a.iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(parse(&[]).unwrap(), Options::default());
-        assert_eq!(parse(&["dir", "--check", "--version", "client-a"]).unwrap(), Options { profile: Some("dir".into()), check: true, version: Some("client-a".into()) });
-        for bad in [&["--version"][..], &["--version", "../x"], &["a", "b"], &["--force"]] {
+        assert_eq!(parse(&["dir", "--check", "--version", "client-a"]).unwrap(), Options { profile: Some("dir".into()), check: true, version: Some("client-a".into()), ..Default::default() });
+        assert_eq!(parse(&["dir", "--auto"]).unwrap(), Options { profile: Some("dir".into()), auto: true, ..Default::default() });
+        for bad in [&["--version"][..], &["--version", "../x"], &["a", "b"], &["--force"], &["--auto", "--check"], &["--auto", "--version", "client-a"]] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_pause_and_settles_for_a_shorter_one_after_a_day() {
+        let (minute, day) = (Duration::from_secs(60), PATIENCE);
+        assert!(calm(Some(Duration::MAX), Duration::ZERO), "nothing ran since the start");
+        assert!(!calm(None, Duration::ZERO) && !calm(None, day * 9), "never into a request");
+        assert!(calm(Some(10 * minute), Duration::ZERO) && !calm(Some(9 * minute), Duration::ZERO));
+        assert!(calm(Some(minute), day) && !calm(Some(minute / 2), day));
+    }
+
+    #[test]
+    fn a_build_that_did_not_start_is_left_alone_for_a_day() {
+        let now = 1_798_380_000_000.0;
+        let status = json!({"available":"client-a","attemptedAt":pool_core::js::iso(now)});
+        assert!(tried(&status, now + 60_000.0));
+        assert!(!tried(&status, now + RETRY_MS));
+        assert!(!tried(&json!({"available":"client-a"}), now));
+    }
+
+    #[test]
+    fn only_other_builds_are_removed() {
+        let bin = std::env::temp_dir().join(format!("client-prune-{}", uuid::Uuid::new_v4().simple()));
+        let exe = |c: &str| bin.join(c.repeat(64)).join("pools-rs.exe");
+        for file in [exe("a"), exe("b"), exe("c"), bin.join("mine").join("notes.txt")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        prune(&bin, &[&exe("b"), &exe("c")]);
+        assert_eq!((exe("a").exists(), exe("b").exists(), exe("c").exists(), bin.join("mine").join("notes.txt").exists()), (false, true, true, true));
+        std::fs::remove_dir_all(bin).unwrap();
     }
 
     #[cfg(windows)]
