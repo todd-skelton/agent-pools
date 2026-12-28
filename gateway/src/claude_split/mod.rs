@@ -9,7 +9,7 @@ pub mod policy;
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -93,6 +93,8 @@ struct Shared {
     stop: watch::Sender<bool>,
     connections: Arc<Semaphore>,
     active: AtomicUsize,
+    /// Model requests: how many are in flight, and when the last one ended.
+    inference: Mutex<(usize, Option<Instant>)>,
     instance: String,
     reviewer_threads: classifier::Threads,
 }
@@ -110,6 +112,11 @@ impl Handle {
     pub async fn stopped(&self) {
         stopped(self.0.stop.subscribe()).await;
     }
+    /// How long no model request has been in flight: `None` while one is, the longest there is when
+    /// none came since the start.
+    pub fn quiet(&self) -> Option<Duration> {
+        self.0.quiet()
+    }
     pub fn replace_tls(&self, tls: TlsAcceptor, expires_at: i64) {
         *self.0.tls.write().unwrap_or_else(|e| e.into_inner()) = (tls, expires_at);
     }
@@ -123,6 +130,10 @@ impl Handle {
 }
 
 impl Shared {
+    fn quiet(&self) -> Option<Duration> {
+        let (active, ended) = *self.inference.lock().unwrap_or_else(|e| e.into_inner());
+        (active == 0).then(|| ended.map_or(Duration::MAX, |at| at.elapsed()))
+    }
     fn catalog(&self) -> Option<Arc<crate::model_catalog::Catalog>> {
         self.catalog.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -189,6 +200,7 @@ pub fn app(cfg: Config) -> Result<(App<Proxy>, Handle), String> {
         stop,
         connections: Arc::new(Semaphore::new(128)),
         active: AtomicUsize::new(0),
+        inference: Mutex::default(),
         reviewer_threads: classifier::Threads::default(),
         instance: format!("{:x}", Sha256::digest(format!("{}:{}", std::process::id(), crate::now_ms()).as_bytes())),
     });
@@ -252,7 +264,7 @@ impl Middleware for Proxy {
         if req.method() == Method::GET && req.uri().path() == "/health" {
             let exp = self.shared.tls.read().unwrap_or_else(|e| e.into_inner()).1;
             let mut res = Response::new(Body::from(json!({"schema":"claude-splitter/v1","service":"agent-pools-claude-split","instanceId":self.shared.instance,
-                "poolOrigin":self.shared.pool,"certificateExpiresAt":exp,"certificateValid":exp > (crate::now_ms()/1000.0) as i64,"activeRequests":self.shared.active.load(Ordering::Relaxed)}).to_string()));
+                "poolOrigin":self.shared.pool,"certificateExpiresAt":exp,"certificateValid":exp > (crate::now_ms()/1000.0) as i64,"activeRequests":self.shared.active.load(Ordering::Relaxed),"inferring":self.shared.quiet().is_none()}).to_string()));
             res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
             res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return res;
@@ -449,7 +461,8 @@ impl Middleware for Decrypted {
             headers.insert(header::AUTHORIZATION, auth);
             headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         }
-        let mut tracker = Tracker::new(s.clone(), route, policy::control_endpoint(&parts.method, parts.uri.path()));
+        let inference = route == Route::Pool && parts.method == Method::POST;
+        let mut tracker = Tracker::new(s.clone(), route, policy::control_endpoint(&parts.method, parts.uri.path()), inference);
         tracker.identity = identity;
         let side = review.map(|request| (request, target.clone(), headers.clone()));
         // Exactly one upstream attempt. Account failover is the pool's responsibility.
@@ -577,6 +590,7 @@ struct Tracker {
     shared: Arc<Shared>,
     route: Route,
     endpoint: Option<&'static str>,
+    inference: bool,
     started: Instant,
     status: u16,
     sse: bool,
@@ -587,12 +601,16 @@ struct Tracker {
     identity: Option<Value>,
 }
 impl Tracker {
-    fn new(shared: Arc<Shared>, route: Route, endpoint: Option<&'static str>) -> Self {
+    fn new(shared: Arc<Shared>, route: Route, endpoint: Option<&'static str>, inference: bool) -> Self {
         shared.active.fetch_add(1, Ordering::Relaxed);
+        if inference {
+            shared.inference.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        }
         Self {
             shared,
             route,
             endpoint,
+            inference,
             started: Instant::now(),
             status: 502,
             sse: false,
@@ -650,6 +668,10 @@ impl Drop for Tracker {
     fn drop(&mut self) {
         self.finish(false, Some("CLIENT_CANCELLED"));
         self.shared.active.fetch_sub(1, Ordering::Relaxed);
+        if self.inference {
+            let mut inference = self.shared.inference.lock().unwrap_or_else(|e| e.into_inner());
+            *inference = (inference.0 - 1, Some(Instant::now()));
+        }
     }
 }
 

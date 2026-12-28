@@ -530,6 +530,28 @@ async fn compressed_inline_attachments_are_forwarded_byte_for_byte() {
     }
 }
 
+/// An update restarts the splitter only while no model request runs through it.
+#[tokio::test]
+async fn it_is_quiet_only_while_no_model_request_is_in_flight() {
+    let f = fixture(|_| {}).await;
+    f.client.get("https://api.anthropic.com/v1/models").send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(f.handle.quiet(), Some(Duration::MAX), "a model list is no work of a session's");
+    let r = f.client.post("https://api.anthropic.com/v1/messages").header("x-fixture-mode", "sse").body("{}").send().await.unwrap();
+    let mut chunks = r.bytes_stream();
+    chunks.next().await.unwrap().unwrap();
+    assert_eq!(f.handle.quiet(), None, "its answer still streams");
+    while let Some(c) = chunks.next().await {
+        c.unwrap();
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(quiet) = f.handle.quiet() { return quiet }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(ended.await.unwrap() < Duration::from_secs(2));
+}
+
 #[tokio::test]
 async fn sse_streams_incrementally_and_rejects_truncation_without_replay() {
     let f = fixture(|_| {}).await;

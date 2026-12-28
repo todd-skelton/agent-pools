@@ -4,7 +4,7 @@
 {"kind":"dispatch","ts":null,"at":"2026-10-18T00:10:00.000Z","transcript":"transcripts/claude-other.jsonl","label":"c-other"}
 {"kind":"dispatch","ts":"2026-10-17T08:45:00.000-05:00","transcript":"transcripts/claude-unknown.jsonl","label":"c-unknown","row":{"n":1}}
 {"kind":"dispatch","ts":"2026-10-16T09:00:00.000Z","transcript":"transcripts/nested/../nested/bad-time.jsonl","label":"bad-time"}
-{"kind":"dispatch","ts":"2026-10-19T10:08:00.000Z","transcript":"D:\\Users\\ToddS\\Source\\Repos\\agent-pools-corten\\golden\\inputs\\routing-attempts\\orchestrator\\transcripts\\codex-root.jsonl","label":"absolute"}
+{"kind":"dispatch","ts":"2026-10-19T10:08:00.000Z","transcript":"<dir>/orchestrator/transcripts/codex-root.jsonl","label":"absolute"}
 {"kind":"dispatch","ts":"2026-10-05T00:00:00.000Z","transcript":"transcripts/codex-root.jsonl","label":"before-from"}
 {"kind":"dispatch","ts":"2026-10-21T00:00:00.000Z","transcript":"transcripts/codex-root.jsonl","label":"after-generated"}
 {"kind":"dispatch","ts":"2026-10-06T12:00:00.000Z","transcript":"transcripts/codex-root.jsonl","label":"at-from"}

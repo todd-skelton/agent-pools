@@ -139,8 +139,8 @@ are needed. Only Messages, token counting and model discovery go to the pool; si
 policy and Remote Control stay with the first-party Claude.ai login. Details: the `Signed-in Claude
 Code` section of the [README](../README.md#signed-in-claude-code).
 
-To update later, when the pool approves a newer build (a notification says so), run this while no
-Claude session is working, because it restarts the splitter:
+It then updates itself: it installs each build the pool approves when no Claude session is working. To
+update at once, which interrupts Claude sessions, run:
 
 ```powershell
 & "$HOME\.agent-pools\claude-split\update.cmd" --check   # what is offered

@@ -1640,15 +1640,19 @@ served as before.
 
 ### Client updates
 
-The pool offers its machines one approved client build, and a machine installs it with one command.
+Client updates need nobody: a push to `main` that passes the tests becomes a signed release, the pool
+host approves it within about 10 minutes, and each machine installs the approved build within about 15
+minutes of being online, once no Claude request runs through its splitter. By hand:
 
 | Step | Where | Command |
 |---|---|---|
 | Mirror a release to try it | pool host | `pools-rs client-release fetch <root> latest --live` |
 | Try it on one machine | that machine | `update.cmd --version client-<sha>` |
 | Offer it to every machine | pool host | `pools-rs client-release approve <root> client-<sha> --live` |
-| Install the approved build | each machine | `update.cmd` (`--check` only reports) |
-| Roll back | pool host, then each machine | `approve` the older release, then `update.cmd` |
+| Install the approved build now | a machine | `update.cmd` (`--check` only reports) |
+| Roll back every machine | pool host | `approve` the older release; it stays until a newer one is out |
+| Approve by hand only | pool host | `sudo systemctl disable --now agent-pools-client-release.timer` |
+| Install by hand only | a machine | `"autoUpdate": false` in `splitter.json`, then restart the splitter |
 
 On a Linux pool host, `pools-rs` is `<root>/pool-rs/current/pools-rs`, and these commands need
 `AGENT_POOLS_ROOT=<root>` in the environment, as the systemd units set it; without it `--live`
@@ -1665,15 +1669,31 @@ platform's file, size and SHA-256) with an Ed25519 key held only as the reposito
 `CLIENT_SIGNING_KEY`. The public half, `shadow/src/client_release/release-key.pem`, is compiled
 into the client, which refuses a manifest without a valid signature and a file that does not match
 it. A compromised gateway can therefore withhold an update or offer an older signed release, but
-cannot supply its own build. A compromised repository or its CI can. To rotate the key, publish and
+cannot supply its own build. A compromised repository or its CI can, and with automatic updates its
+build reaches every machine without anyone's approval. To rotate the key, publish and
 install a release signed with the old key that carries the new public key, then replace the secret.
 
 **Installing.** `update` downloads the build into `bin/<sha256>/`, points the splitter's scheduled
 task at it, restarts the task, and checks that the new program is the one listening and that it
 reaches the pool. If not, the task goes back to the previous build, which stays on disk. It then
-reruns `claude-models configure` where that is managed. The restart cuts Claude sessions using the
-splitter, so nothing installs by itself: the splitter's hourly check shows one notification per
-approved build, writes `client-update.json` and logs `client-update-available`.
+reruns `claude-models configure` where that is managed, and removes older builds that no process runs.
+
+**By itself.** On the pool host, `agent-pools-client-release.timer` runs `client-release follow` every 10
+minutes: it approves GitHub's latest release unless it was mirrored before, so one that was only tried, or
+rolled back, is not approved again. `install-pool-rs.sh --units` writes the timer; enable it once with
+`sudo systemctl enable --now agent-pools-client-release.timer`. A Windows pool host has no such task.
+
+The splitter looks for an approved build a minute after it starts and every 15 minutes. It downloads and
+checks it, then waits for a moment when a restart cuts no model request: none for 10 minutes, or for one
+minute once it has waited a day. It then starts `update --auto` as a process of its own. A Claude session
+that is open but idle reconnects by itself; a download or push that a session's tool runs through the
+splitter for longer than that can be cut. Codex does not use the splitter.
+
+- A build that does not start gives way to the previous one, with a notification, and is tried again after
+  a day or when another is approved.
+- After `update.cmd --version`, that build stays until the pool approves another release than it did then.
+- `splitter-events.jsonl` has each change under `client-update-check` and `client-update`.
+- Builds before this feature do not update themselves: run `update.cmd` once.
 
 Windows clients only. The manifest lists builds by platform (`windows-x64`), so others can be added.
 This does not update the pool host's own services, which still install with `deploy/`.

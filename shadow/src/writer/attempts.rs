@@ -485,8 +485,21 @@ mod tests {
     /// unreadable and unnamed transcripts, and a directory with no dispatch log.
     #[test]
     fn each_case_is_agent_pools_report() {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let (from, to) = (entry.path(), to.join(entry.file_name()));
+                if from.is_dir() {
+                    copy(&from, &to);
+                } else {
+                    std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+                }
+            }
+        }
         let golden = crate::testing::golden();
-        let dir = golden.join("inputs/routing-attempts");
+        let dir = std::env::temp_dir().join(format!("attempts-golden-{}", std::process::id()));
+        copy(&golden.join("inputs/routing-attempts"), &dir);
         let session_usage: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session-usage.json")).unwrap()).unwrap();
         let cases: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(golden.join("outputs/attempts/cases.json")).unwrap()).unwrap();
         assert_eq!(cases.len(), 4);
@@ -494,6 +507,12 @@ mod tests {
         // compared with their slashes turned.
         let sep = std::path::MAIN_SEPARATOR;
         let shown = if cfg!(windows) { dir.to_string_lossy().replace('/', "\\") } else { dir.to_string_lossy().into_owned() };
+        let escaped = js::stringify(&json!(shown)).trim_matches('"').to_string();
+        // The fixture's "absolute" dispatch names its transcript by the full path it has here.
+        let log = dir.join("orchestrator/dispatch-log.jsonl");
+        let dispatches = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(dispatches.matches("<dir>").count(), 1);
+        std::fs::write(&log, dispatches.replace("<dir>", &escaped)).unwrap();
         fn windows_paths(v: &mut Value) {
             match v {
                 Value::String(s) if s.starts_with("<dir>") => *s = s.replace('/', "\\"),
@@ -505,17 +524,10 @@ mod tests {
         for c in &cases {
             let root = c["root"].as_str().map(|r| if r.is_empty() { String::new() } else { format!("{shown}{sep}{r}") });
             let out = build(&session_usage, root.as_deref(), &[]).unwrap();
-            let mut out: Value = serde_json::from_str(&js::stringify(&out).replace(&js::stringify(&json!(shown)).trim_matches('"').to_string(), "<dir>")).unwrap();
+            let mut out: Value = serde_json::from_str(&js::stringify(&out).replace(&escaped, "<dir>")).unwrap();
             windows_paths(&mut out);
-            let mut want = c["output"].clone();
-            if !cfg!(windows) {
-                // The fixture's "absolute" dispatch names its transcript by a Windows drive path,
-                // which no Unix machine has.
-                if let Some(a) = want.get_mut("attempts").and_then(Value::as_array_mut) {
-                    a.retain(|e| e.get("label") != Some(&json!("absolute")));
-                }
-            }
-            assert_eq!(js::stringify(&out), js::stringify(&want), "{}", c["name"]);
+            assert_eq!(js::stringify(&out), js::stringify(&c["output"]), "{}", c["name"]);
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
