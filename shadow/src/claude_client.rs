@@ -332,7 +332,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         if !update::standalone() {
             return std::future::pending().await;
         }
-        update::keep(profile, || handle.quiet()).await
+        update::keep(profile).await
     };
     let result = tokio::select! {
         r = corten::serve_on(vec![listener], app) => r,
