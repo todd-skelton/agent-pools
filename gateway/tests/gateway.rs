@@ -1116,3 +1116,25 @@ async fn alerts_go_only_to_the_machines_that_show_them_and_only_the_new_ones() {
     assert_eq!(f.call("GET", ALERTS, &[], None).await.status, 401);
     std::fs::remove_file(file).unwrap();
 }
+
+#[tokio::test]
+async fn shared_instructions_go_only_to_the_machines_named_for_them() {
+    const INSTRUCTIONS: &str = "/v1/agent-pools/instructions";
+    let file = std::env::temp_dir().join(format!("gateway-instructions-{}.json", uuid::Uuid::new_v4().simple()));
+    let recorded = file.clone();
+    let f = fixture_with(sse_pool(), json_service(), |c| {
+        c.instructions = Arc::new(move || pools_gateway::instructions::Instructions { file: Some(recorded.clone()), machines: vec!["Work-PC".into()] });
+    })
+    .await;
+    f.clients.lock().unwrap().push(Client { name: "Laptop".into(), key_sha256: sha256(LAPTOP_KEY) });
+    assert_eq!(f.call("GET", INSTRUCTIONS, &[("x-api-key", MACHINE_KEY)], None).await.status, 404, "none recorded");
+    std::fs::write(&file, json!({ "revision": 1, "files": { "AGENTS.md": "the owner's rules" } }).to_string()).unwrap();
+    let named = f.call("GET", INSTRUCTIONS, &[("x-api-key", MACHINE_KEY)], None).await;
+    assert_eq!((named.status, serde_json::from_str::<Value>(&named.body).unwrap()["files"]["AGENTS.md"].clone()), (200, json!("the owner's rules")));
+    let other = f.call("GET", INSTRUCTIONS, &[("x-api-key", LAPTOP_KEY)], None).await;
+    assert!(other.status == 404 && !other.body.contains("rules"), "{}", other.body);
+    assert_eq!(f.call("GET", INSTRUCTIONS, &[], None).await.status, 401);
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(f.call("GET", INSTRUCTIONS, &[("x-api-key", MACHINE_KEY)], None).await.status, 500);
+    std::fs::remove_file(file).unwrap();
+}

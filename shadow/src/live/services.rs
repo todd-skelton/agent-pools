@@ -220,6 +220,12 @@ pub async fn serve_gateway(install: Install) -> std::io::Result<()> {
         file: Some(alerts.root.join("logs/toasts.jsonl")),
         machines: alerts.settings().get("alertMachines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
     });
+    // `instructionMachines` (`["my-desktop", ...]`), read again on each request.
+    let shared = install.clone();
+    config.instructions = Arc::new(move || pools_gateway::instructions::Instructions {
+        file: Some(shared.root.join(crate::shared_instructions::FILE)),
+        machines: shared.settings().get(crate::shared_instructions::SETTING).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+    });
     config.session_secret = Arc::new(move || match secrets.get().get("publicGatewaySessionSecret").and_then(Value::as_str) {
         Some(s) if s.chars().count() >= 32 => Ok(s.to_string()),
         _ => Err("publicGatewaySessionSecret missing".into()),

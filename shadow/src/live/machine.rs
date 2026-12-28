@@ -309,6 +309,34 @@ mod win {
         std::fs::read_dir("/proc").into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
     }
 
+    /// What tells a process from a later one with its id, in any run of this program: the boot it
+    /// started in and its start tick. `CreationDate` is worked out from the clock, which moves.
+    pub fn identity(pid: u32) -> Option<serde_json::Value> {
+        let fields = stat_fields(pid).filter(|f| !zombie(f))?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(serde_json::json!(format!("{}/{}", boot.trim(), fields.get(19)?)))
+    }
+
+    /// The running processes under `root`, not itself.
+    pub fn descendants(root: u32) -> Vec<u32> {
+        // The parent's id is the second field after the name.
+        let parents: Vec<(u32, u32)> = pids().filter_map(|pid| Some((pid, stat_fields(pid).filter(|f| !zombie(f))?.get(1)?.parse().ok()?))).collect();
+        let mut found = vec![root];
+        let mut next = 0;
+        while let Some(&parent) = found.get(next) {
+            found.extend(parents.iter().filter(|(_, p)| *p == parent).map(|(pid, _)| *pid));
+            next += 1;
+        }
+        found.split_off(1)
+    }
+
+    pub fn kill_now(pid: u32) {
+        if let Some(p) = pid_t(pid) {
+            // SAFETY: a plain signal to a checked process id.
+            let _ = unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+    }
+
     /// The image name a process runs: its executable's file name, else its first argument's.
     fn image(pid: u32) -> Option<String> {
         let from = |p: PathBuf| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
@@ -366,6 +394,17 @@ mod win {
     pub fn processes_named(_: &str) -> Vec<u32> {
         Vec::new()
     }
+}
+
+#[cfg(target_os = "linux")]
+pub use win::{descendants, kill_now};
+
+/// What tells the process `pid` from a later one given the same id, or null when none runs.
+pub fn identity(pid: u32) -> Value {
+    #[cfg(target_os = "linux")]
+    return win::identity(pid).unwrap_or(Value::Null);
+    #[cfg(not(target_os = "linux"))]
+    win::process_info(pid).map_or(Value::Null, |i| i["CreationDate"].clone())
 }
 
 /// `process.kill(pid, 0)` succeeds: the process is running and this one may see it.

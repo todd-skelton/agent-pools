@@ -22,6 +22,8 @@ use tokio::{
 
 const REGISTRY: &str = "claude-projects.json";
 const STATUS: &str = "claude-project-status.json";
+/// The registry while Remote Control is turned off.
+const OFF: &str = "claude-projects.off.json";
 const SCHEMA: &str = "agent-pools-claude-projects/v1";
 const MAX_PROJECTS: usize = 16;
 
@@ -231,6 +233,8 @@ fn settings_safe(r: &Registry, p: &Project, expected: &BTreeMap<String, String>)
     if let Some(dir) = std::env::var_os("ProgramFiles") {
         paths.push(PathBuf::from(dir).join("ClaudeCode/managed-settings.json"));
     }
+    #[cfg(target_os = "linux")]
+    paths.push("/etc/claude-code/managed-settings.json".into());
     paths.into_iter().all(|path| {
         if !path.exists() {
             return true;
@@ -270,6 +274,42 @@ fn settings_safe(r: &Registry, p: &Project, expected: &BTreeMap<String, String>)
     })
 }
 
+fn init(profile: &Path, claude: &Path, config: &Path) -> std::io::Result<()> {
+    // Other than on Windows the command is a link to the version installed now, so the link is kept.
+    let claude_binary = if cfg!(windows) { canonical(claude)? } else { claude.to_path_buf() };
+    if !claude_binary.is_file() {
+        return Err(invalid("The Claude program is missing"));
+    }
+    let claude_config_dir = canonical(config)?;
+    save(profile, &Registry { schema: SCHEMA.into(), claude_binary, claude_config_dir, discover_roots: vec![], projects: vec![] })
+}
+fn discover(profile: &Path, root: &Path) -> std::io::Result<()> {
+    let mut r = load(profile)?;
+    let root = canonical(root)?;
+    if !r.discover_roots.contains(&root) {
+        r.discover_roots.push(root);
+    }
+    save(profile, &r)
+}
+/// Serves the trusted repositories under `roots`, with a new registry when there is none.
+pub(super) fn serve(profile: &Path, claude: &Path, config: &Path, roots: &[PathBuf]) -> std::io::Result<()> {
+    let file = profile.join(REGISTRY);
+    let off = profile.join(OFF);
+    if !file.exists() && off.exists() {
+        std::fs::rename(off, &file)?;
+    } else if !file.exists() {
+        init(profile, claude, config)?;
+    }
+    roots.iter().try_for_each(|root| discover(profile, root))
+}
+/// Stops serving, with the registry kept for [`serve`]: without one the supervisor ends its servers.
+pub(super) fn stop_serving(profile: &Path) -> std::io::Result<()> {
+    match std::fs::rename(profile.join(REGISTRY), profile.join(OFF)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Local administration; no keys or changes to Claude's consent/trust files.
 pub fn command(args: &[String]) -> std::io::Result<()> {
     if args.len() < 2 {
@@ -292,14 +332,7 @@ pub fn command(args: &[String]) -> std::io::Result<()> {
                 "init needs executable/config directory and a new registry",
             ));
         }
-        let r = Registry {
-            schema: SCHEMA.into(),
-            claude_binary: canonical(Path::new(&args[2]))?,
-            claude_config_dir: canonical(Path::new(&args[3]))?,
-            discover_roots: vec![],
-            projects: vec![],
-        };
-        save(profile, &r)?;
+        init(profile, Path::new(&args[2]), Path::new(&args[3]))?;
         println!("Initialized opt-in Claude project registry; no trust or consent changed.");
         return Ok(());
     }
@@ -316,11 +349,8 @@ pub fn command(args: &[String]) -> std::io::Result<()> {
             save(profile, &r)?;
         }
         "discover-root" if args.len() == 3 => {
-            let root = canonical(Path::new(&args[2]))?;
-            if !r.discover_roots.contains(&root) {
-                r.discover_roots.push(root);
-            }
-            save(profile, &r)?;
+            discover(profile, Path::new(&args[2]))?;
+            r = load(profile)?;
         }
         "disable" | "remove" if args.len() == 3 => {
             if let Some(p) = r.projects.iter_mut().find(|p| p.id == args[2]) {
@@ -429,7 +459,7 @@ async fn observe(mut pipe: impl AsyncRead + Unpin, tx: mpsc::Sender<State>) {
     }
 }
 
-fn removed_environment() -> &'static [&'static str] {
+pub(super) fn removed_environment() -> &'static [&'static str] {
     &[
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -452,7 +482,7 @@ fn removed_environment() -> &'static [&'static str] {
         "no_proxy",
     ]
 }
-fn routing_environment(profile: &Path, config: &Path) -> std::io::Result<BTreeMap<String, String>> {
+pub(super) fn routing_environment(profile: &Path, config: &Path) -> std::io::Result<BTreeMap<String, String>> {
     let c = super::config(profile)?;
     let port = c["port"].as_u64().unwrap();
     let key = proxy_key(profile, false)?;
@@ -533,6 +563,17 @@ fn read_report(profile: &Path, id: &str, worker: u32) -> Option<(State, Option<u
     Some((state, v["pid"].as_u64().and_then(|n| u32::try_from(n).ok())))
 }
 
+/// The supervisor asked this worker to end. On Windows it ends the process itself, and the job its
+/// descendants.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        signal.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Private process entry point, started detached by the supervisor so a service restart leaves
 /// it (and the sessions it hosts) running. Before launching Claude it puts itself in its own
 /// kill-on-close job, so Claude and every session end with the worker, never orphaned.
@@ -556,9 +597,13 @@ pub async fn worker(args: &[String]) -> std::io::Result<()> {
         emit(State::NeedsConfiguration, None);
         return Ok(());
     }
-    let mut child = child_command(&r, &p, profile)?.spawn()?;
+    let mut cmd = child_command(&r, &p, profile)?;
+    tree::end_with_parent(&mut cmd);
+    let mut child = cmd.spawn()?;
     let pid = child.id();
     emit(State::Starting, pid);
+    let ended = terminated();
+    tokio::pin!(ended);
     let (tx, mut rx) = mpsc::channel(8);
     let a = tokio::spawn(observe(child.stdout.take().unwrap(), tx.clone()));
     let b = tokio::spawn(observe(child.stderr.take().unwrap(), tx));
@@ -566,6 +611,7 @@ pub async fn worker(args: &[String]) -> std::io::Result<()> {
     let mut ready = false;
     let outcome = loop {
         tokio::select! {
+            _ = &mut ended => break Ok(()),
             code = child.wait() => { break code.and_then(|code| if code.success() { Ok(()) } else { Err(invalid("Claude RC process exited unsuccessfully")) }); },
             Some(state) = rx.recv() => {
                 emit(state, pid);
@@ -599,7 +645,7 @@ const WORKERS: &str = "claude-rc-workers.json";
 /// A running worker: spawned by this supervisor, or adopted from the one before it.
 struct Worker {
     pid: u32,
-    /// Its CreationDate, which tells it apart from a later process given the same id.
+    /// What tells it apart from a later process given the same id (`machine::identity`).
     created: Value,
     /// What it was launched for; a worker for another configuration is replaced, not adopted.
     launch: String,
@@ -612,10 +658,9 @@ impl Worker {
     /// Still the worker the record names: the same process start, running this project's worker.
     fn running(&self, id: &str) -> bool {
         !self.created.is_null()
-            && crate::live::machine::win_process_info(self.pid).is_some_and(|i| {
-                i["CreationDate"] == self.created
-                    && i["CommandLine"].as_str().is_some_and(|c| c.contains("claude-rc-worker") && c.contains(id))
-            })
+            && crate::live::machine::identity(self.pid) == self.created
+            && crate::live::machine::win_process_info(self.pid)
+                .is_some_and(|i| i["CommandLine"].as_str().is_some_and(|c| c.contains("claude-rc-worker") && c.contains(id)))
     }
     fn exited(&mut self, id: &str) -> Option<Option<i32>> {
         match &mut self.child {
@@ -653,11 +698,11 @@ fn spawn(mut cmd: Command, launch: String) -> std::io::Result<Worker> {
         .kill_on_drop(false);
     #[cfg(windows)]
     cmd.creation_flags(crate::live::machine::CREATE_NO_WINDOW | crate::live::machine::CREATE_NEW_PROCESS_GROUP);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let child = cmd.spawn()?;
     let pid = child.id().ok_or_else(|| invalid("Worker exited at once"))?;
-    let created = crate::live::machine::win_process_info(pid)
-        .map(|i| i["CreationDate"].clone())
-        .unwrap_or(Value::Null);
+    let created = crate::live::machine::identity(pid);
     Ok(Worker {
         pid,
         created,

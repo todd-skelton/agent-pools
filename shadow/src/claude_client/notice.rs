@@ -224,7 +224,7 @@ pub(super) fn remove(profile: &Path, claude: &Path) {
 }
 
 /// Changes Claude's `settings.json`, with the text from before in `backups`.
-fn change(profile: &Path, claude: &Path, with: impl FnOnce(&mut Map<String, Value>) -> std::io::Result<bool>) -> std::io::Result<()> {
+pub(super) fn change(profile: &Path, claude: &Path, with: impl FnOnce(&mut Map<String, Value>) -> std::io::Result<bool>) -> std::io::Result<()> {
     let file = claude.join("settings.json");
     let original = std::fs::read(&file)?;
     let mut settings: Map<String, Value> = serde_json::from_slice(original.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&original))

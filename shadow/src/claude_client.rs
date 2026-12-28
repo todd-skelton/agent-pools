@@ -5,8 +5,11 @@ mod alerts;
 pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
+pub mod instructions;
+mod key;
 mod notice;
 mod private;
+pub mod settings;
 mod skill;
 pub mod projects;
 pub mod models;
@@ -41,6 +44,9 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     }
     if c.get("autoUpdate").is_some_and(|o| !o.is_boolean()) {
         return Err(std::io::Error::other("Invalid splitter.json autoUpdate; it must be true or false"));
+    }
+    if c.get("instructions").is_some_and(|o| !o.is_boolean()) {
+        return Err(std::io::Error::other("Invalid splitter.json instructions; it must be true or false"));
     }
     Ok(c)
 }
@@ -145,9 +151,8 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     if command == "check-claude-split" {
         return check(profile, port, &key).await;
     }
-    // The DPAPI blob has no plaintext key or command-line/environment counterpart.
-    let sealed = std::fs::read(profile.join("pool-key.dpapi"))?;
-    let pool_key = String::from_utf8(crate::live::ops::dpapi::unprotect(&sealed)?).map_err(|_| std::io::Error::other("Invalid DPAPI pool key"))?;
+    // The key has no command-line or environment counterpart.
+    let pool_key = key::read(&key::default_file(profile))?;
     // Bind before touching certificates/state. An existing proxy is never adopted or killed.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     private::directory(profile)?;
@@ -252,6 +257,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
                     notice::provide(&notice_profile);
                 }
                 notice::watch(notice_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
+    let instructions_profile = profile.to_path_buf();
+    let app = app.task("instructions", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                instructions::keep(instructions_profile).await
             } => {}
             _ = signal.aborted() => {}
         }
