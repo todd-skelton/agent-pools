@@ -26,9 +26,9 @@ const FIRST: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(15 * 60);
 const AGAIN: Duration = Duration::from_secs(60);
 /// How long there must have been no model request, and how long that is asked for: after it,
-/// `SHORT` is enough, so that a machine that is never idle gets its updates too.
+/// `SHORT` is enough, so that a machine whose agents work for hours gets its updates too.
 const QUIET: Duration = Duration::from_secs(10 * 60);
-const PATIENCE: Duration = Duration::from_secs(24 * 3600);
+const PATIENCE: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(60);
 /// A build that did not start is tried again after this.
 const RETRY_MS: f64 = 24.0 * 3_600_000.0;
@@ -504,12 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_waits_for_a_pause_and_settles_for_a_shorter_one_after_a_day() {
-        let (minute, day) = (Duration::from_secs(60), PATIENCE);
+    fn a_restart_waits_for_a_pause_and_settles_for_a_shorter_one_after_an_hour() {
+        let (minute, hour) = (Duration::from_secs(60), Duration::from_secs(3600));
         assert!(calm(Some(Duration::MAX), Duration::ZERO), "nothing ran since the start");
-        assert!(!calm(None, Duration::ZERO) && !calm(None, day * 9), "never into a request");
+        assert!(!calm(None, Duration::ZERO) && !calm(None, hour * 99), "never into a request");
         assert!(calm(Some(10 * minute), Duration::ZERO) && !calm(Some(9 * minute), Duration::ZERO));
-        assert!(calm(Some(minute), day) && !calm(Some(minute / 2), day));
+        assert!(!calm(Some(minute), 59 * minute));
+        assert!(calm(Some(minute), hour) && !calm(Some(minute / 2), hour));
     }
 
     #[test]

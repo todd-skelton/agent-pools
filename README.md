@@ -1685,7 +1685,7 @@ rolled back, is not approved again. `install-pool-rs.sh --units` writes the time
 
 The splitter looks for an approved build a minute after it starts and every 15 minutes. It downloads and
 checks it, then waits for a moment when a restart cuts no model request: none for 10 minutes, or for one
-minute once it has waited a day. It then starts `update --auto` as a process of its own. A Claude session
+minute once it has waited an hour. It then starts `update --auto` as a process of its own. A Claude session
 that is open but idle reconnects by itself; a download or push that a session's tool runs through the
 splitter for longer than that can be cut. Codex does not use the splitter.
 
