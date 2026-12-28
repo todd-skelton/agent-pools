@@ -250,6 +250,9 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     if !cfg!(windows) {
         return Err(invalid("update supports the Windows client only"));
     }
+    // Started by the splitter, this has its task's priority, below normal, and so does each PowerShell
+    // it starts. On a busy machine one then took 107 s, not 4, which is past its limit.
+    crate::live::normal_priority();
     let profile = match o.profile {
         Some(p) => std::path::absolute(p)?,
         None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| invalid(USAGE))?).join(".agent-pools").join("claude-split"),
