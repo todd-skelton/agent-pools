@@ -1642,7 +1642,7 @@ served as before.
 
 Client updates need nobody: a push to `main` that passes the tests becomes a signed release, the pool
 host approves it within about 10 minutes, and each machine installs the approved build within about 15
-minutes of being online, once no Claude request runs through its splitter. By hand:
+minutes of being online, also while Claude sessions work. By hand:
 
 | Step | Where | Command |
 |---|---|---|
@@ -1684,10 +1684,10 @@ rolled back, is not approved again. `install-pool-rs.sh --units` writes the time
 `sudo systemctl enable --now agent-pools-client-release.timer`. A Windows pool host has no such task.
 
 The splitter looks for an approved build a minute after it starts and every 15 minutes. It downloads and
-checks it, then waits for a moment when a restart cuts no model request: none for 10 minutes, or for one
-minute once it has waited an hour. It then starts `update --auto` as a process of its own. A Claude session
-that is open but idle reconnects by itself; a download or push that a session's tool runs through the
-splitter for longer than that can be cut. Codex does not use the splitter.
+checks it, then starts `update --auto` as a process of its own. That waits up to 5 minutes for a moment
+without a model request and then restarts the splitter in any case. Claude sessions reconnect by
+themselves and send a request that was cut again; a download or push that a session's tool runs through
+the splitter at that moment is cut. Codex does not use the splitter.
 
 - A build that does not start gives way to the previous one, with a notification, and is tried again after
   a day or when another is approved.

@@ -2,12 +2,12 @@
 //! signature and the build's hash are checked before anything changes; the running build stays
 //! on disk, and comes back when the new one does not answer.
 //!
-//! The splitter installs an approved build by itself ([`keep`]). That restarts it, which cuts the
-//! model requests running through it, so it waits until there are none. With `"autoUpdate": false`
-//! in `splitter.json` it only tells the user.
+//! The splitter installs an approved build by itself ([`keep`]), also while sessions work: they
+//! reconnect. The restart waits a few minutes at most for a moment between model requests ([`gap`]).
+//! With `"autoUpdate": false` in `splitter.json` the splitter only tells the user.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -21,15 +21,14 @@ const STATUS: &str = "client-update.json";
 const HELD: &str = "client-update-held.json";
 const USAGE: &str = "usage: update [<client-dir>] [--check | --auto | --version <release>]";
 /// The first look for a new build after a start, how often there is one, and how soon it tries again
-/// while a build waits or the pool does not answer.
+/// after an error.
 const FIRST: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(15 * 60);
 const AGAIN: Duration = Duration::from_secs(60);
-/// How long there must have been no model request, and how long that is asked for: after it,
-/// `SHORT` is enough, so that a machine whose agents work for hours gets its updates too.
-const QUIET: Duration = Duration::from_secs(10 * 60);
-const PATIENCE: Duration = Duration::from_secs(3600);
-const SHORT: Duration = Duration::from_secs(60);
+/// How long a restart waits for a moment without a model request, and how often it asks. A session
+/// whose request is cut sends it again, so this only saves the work of the first try.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
+const ASK: Duration = Duration::from_millis(250);
 /// A build that did not start is tried again after this.
 const RETRY_MS: f64 = 24.0 * 3_600_000.0;
 
@@ -222,7 +221,7 @@ impl Machine for Task {
 struct Options {
     profile: Option<PathBuf>,
     check: bool,
-    /// Started by the splitter: only while no model request runs, and with a notification of a failure.
+    /// Started by the splitter: between model requests where possible, and with a notification of a failure.
     auto: bool,
     version: Option<String>,
 }
@@ -279,10 +278,9 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     }
     let exe = stage(&profile, &manifest).await?;
     if o.auto {
-        // One may have begun since the splitter looked.
-        if super::health(port, &super::proxy_key(&profile, false)?).await?["inferring"] != false {
-            return Ok(());
-        }
+        let key = super::proxy_key(&profile, false)?;
+        // A splitter that does not answer has nothing to wait for.
+        gap(async || super::health(port, &key).await.is_ok_and(|h| h["inferring"] == true), PATIENCE).await;
         // Written first: a build that takes this process down with it is not tried again at once either.
         private::write(&profile.join(STATUS), json!({"available":manifest.version,"sha256":wanted,"attemptedAt":pool_core::js::iso(crate::watch::now_ms())}).to_string().as_bytes())?;
     }
@@ -309,6 +307,16 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         println!("Model picker and agents refreshed; restart Claude Code to see them.");
     }
     Ok(())
+}
+
+/// Returns once `busy` says no, or after `patience`.
+async fn gap(busy: impl AsyncFn() -> bool, patience: Duration) {
+    let free = async {
+        while busy().await {
+            tokio::time::sleep(ASK).await;
+        }
+    };
+    let _ = tokio::time::timeout(patience, free).await;
 }
 
 /// After `update --version`, keeps that build until the pool approves another release than it does
@@ -363,15 +371,14 @@ fn launcher(profile: &Path, exe: &Path, command: &str) -> String {
     format!("@\"{exe}\" {command} \"%~dp0.\" %* && exit /b 0 || exit /b 1\r\n")
 }
 
-/// Installs each release the pool approves, for as long as the splitter runs. `quiet` is how long no
-/// model request has been in flight, `None` while one is.
-pub(super) async fn keep(profile: &Path, quiet: impl Fn() -> Option<Duration>) {
+/// Installs each release the pool approves, for as long as the splitter runs.
+pub(super) async fn keep(profile: &Path) {
     // The file is read once: a build is never replaced in place.
     let Some(running) = std::env::current_exe().ok().and_then(|exe| hash_of(&exe)) else { return std::future::pending().await };
-    let (mut waiting, mut last): (Option<(String, Instant)>, Option<String>) = (None, None);
+    let mut last: Option<String> = None;
     tokio::time::sleep(FIRST).await;
     loop {
-        let (state, pause) = match look(profile, &running, &quiet, &mut waiting).await {
+        let (state, pause) = match look(profile, &running).await {
             Ok(step) => step,
             Err(e) => (format!("error: {e}"), AGAIN),
         };
@@ -385,14 +392,13 @@ pub(super) async fn keep(profile: &Path, quiet: impl Fn() -> Option<Duration>) {
 }
 
 /// One pass of [`keep`]: what it found, and how long until the next.
-async fn look(profile: &Path, running: &str, quiet: &impl Fn() -> Option<Duration>, waiting: &mut Option<(String, Instant)>) -> std::io::Result<(String, Duration)> {
+async fn look(profile: &Path, running: &str) -> std::io::Result<(String, Duration)> {
     let status = profile.join(STATUS);
     let Some(manifest) = offered(profile, None).await? else { return Ok(("nothing approved".into(), EVERY)) };
     let version = &manifest.version;
     let sha256 = &build(&manifest)?.sha256;
     if sha256 == running {
         let _ = std::fs::remove_file(status);
-        *waiting = None;
         return Ok((format!("{version} runs"), EVERY));
     }
     let known = crate::live::read_json(&status).ok().filter(|s| s["available"] == version.as_str());
@@ -414,26 +420,15 @@ async fn look(profile: &Path, running: &str, quiet: &impl Fn() -> Option<Duratio
         return Ok((format!("{version} did not start; tried again after a day"), EVERY));
     }
     stage(profile, &manifest).await?;
-    if waiting.as_ref().is_none_or(|(v, _)| v != version) {
-        *waiting = Some((version.clone(), Instant::now()));
-    }
-    let since = waiting.as_ref().map_or(Duration::ZERO, |(_, at)| at.elapsed());
-    if calm(quiet(), since) {
-        super::log(profile, json!({"route":"client-update-start","version":version}));
-        install(profile).await?;
-    }
-    Ok((format!("{version} waits until no model request runs"), AGAIN))
+    super::log(profile, json!({"route":"client-update-start","version":version}));
+    install(profile).await?;
+    Ok((format!("the installer of {version} left this build running"), EVERY))
 }
 
 /// Whether the build in `status` was tried within the last day.
 fn tried(status: &Value, now: f64) -> bool {
     let at = pool_core::js::date_parse_value(status.get("attemptedAt"));
     at.is_finite() && now - at < RETRY_MS
-}
-
-/// Whether a restart is in nobody's way: no request for `quiet`, after `waiting` for such a moment.
-fn calm(quiet: Option<Duration>, waiting: Duration) -> bool {
-    quiet.is_some_and(|q| q >= if waiting < PATIENCE { QUIET } else { SHORT })
 }
 
 /// Runs `update --auto` in a process of its own, in no job of the splitter's: it restarts the
@@ -506,14 +501,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_restart_waits_for_a_pause_and_settles_for_a_shorter_one_after_an_hour() {
-        let (minute, hour) = (Duration::from_secs(60), Duration::from_secs(3600));
-        assert!(calm(Some(Duration::MAX), Duration::ZERO), "nothing ran since the start");
-        assert!(!calm(None, Duration::ZERO) && !calm(None, hour * 99), "never into a request");
-        assert!(calm(Some(10 * minute), Duration::ZERO) && !calm(Some(9 * minute), Duration::ZERO));
-        assert!(!calm(Some(minute), 59 * minute));
-        assert!(calm(Some(minute), hour) && !calm(Some(minute / 2), hour));
+    #[tokio::test]
+    async fn a_restart_waits_for_a_gap_between_requests_but_not_for_long() {
+        let asked = Mutex::new(0);
+        let busy_twice = async || {
+            *asked.lock().unwrap() += 1;
+            *asked.lock().unwrap() <= 2
+        };
+        gap(busy_twice, Duration::from_secs(60)).await;
+        assert_eq!(*asked.lock().unwrap(), 3);
+        // Requests without a gap hold it up only this long.
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, gap(async || true, Duration::from_millis(600))).await.unwrap();
     }
 
     #[test]
