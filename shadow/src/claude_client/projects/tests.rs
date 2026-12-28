@@ -326,6 +326,36 @@ fn child_uses_normal_permissions_and_removes_gateway_auth() {
 }
 
 
+/// Run only by `a_worker_ends_what_its_descendants_left`, in its own process: it ends every process
+/// under the one it runs in.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "helper process for a_worker_ends_what_its_descendants_left"]
+fn helper_tree_owner() {
+    let tree = tree::Tree::current().unwrap();
+    // The shell ends at once and leaves two, one of which takes no SIGTERM.
+    let out = std::process::Command::new("sh")
+        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; sh -c 'trap \"\" TERM; while :; do sleep 1; done' >/dev/null 2>&1 & echo $!"])
+        .output()
+        .unwrap();
+    let left: Vec<u32> = String::from_utf8(out.stdout).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    assert!(left.len() == 2 && left.iter().all(|pid| crate::live::machine::alive(*pid)), "{left:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    drop(tree);
+    assert!(!left.iter().any(|pid| crate::live::machine::alive(*pid)), "{left:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_ends_what_its_descendants_left() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "claude_client::projects::tests::helper_tree_owner", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
 /// Run only by `worker_job_ends_its_descendants`, in its own process: the job it takes would
 /// otherwise end the test runner with it.
 #[cfg(windows)]
@@ -401,7 +431,22 @@ fn fake_worker(profile: &Path, id: &str) -> std::io::Result<Command> {
     Ok(cmd)
 }
 
-#[cfg(windows)]
+/// The same, for a shell. It keeps its own process, whose command line names the project.
+#[cfg(target_os = "linux")]
+fn fake_worker(profile: &Path, id: &str) -> std::io::Result<Command> {
+    let state = state_path(profile, id);
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        &format!(
+            ": claude-rc-worker {id}; printf '{{\"rcState\":\"ready\",\"pid\":%s,\"workerPid\":%s}}' $$ $$ > '{0}.new'; mv '{0}.new' '{0}'; while :; do sleep 1; done",
+            state.display()
+        ),
+    ]);
+    Ok(cmd)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 async fn wait_for_row(profile: &Path, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
     // A replacement waits out its 10 s backoff, then a PowerShell start, which a busy machine
     // running the whole suite can make slow.
@@ -418,7 +463,7 @@ async fn wait_for_row(profile: &Path, what: &str, ok: impl Fn(&Value) -> bool) -
     .unwrap_or_else(|_| panic!("timed out waiting for {what}: {}", status(profile)))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn supervisor_restarts_crashes_hands_workers_over_and_stops_removed_projects() {
     use crate::live::machine::{alive, kill};
@@ -464,7 +509,7 @@ async fn supervisor_restarts_crashes_hands_workers_over_and_stops_removed_projec
 
 /// A record for a worker started for another configuration, or a process that is not that
 /// worker any more, is never adopted.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn reconfigured_or_reused_workers_are_not_adopted() {
     use crate::live::machine::alive;

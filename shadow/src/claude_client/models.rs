@@ -200,13 +200,13 @@ pub(super) fn catalog_origin(config: &Value) -> &str {
 /// `GET <path>` from the pool's gateway with this machine's key: the status and at most `limit`
 /// bytes of the answer.
 pub(super) async fn pool_get(profile: &Path, path: &str, limit: usize, timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
-    pool_call(profile, &profile.join("pool-key.dpapi"), reqwest::Method::GET, path, None, limit, timeout).await
+    pool_call(profile, &super::key::default_file(profile), reqwest::Method::GET, path, None, limit, timeout).await
 }
 
-/// `pool_get` with any method, JSON body and sealed key.
+/// `pool_get` with any method, JSON body and key file.
 pub(super) async fn pool_call(
     profile: &Path,
-    sealed_key: &Path,
+    key_file: &Path,
     method: reqwest::Method,
     path: &str,
     body: Option<&Value>,
@@ -228,9 +228,7 @@ pub(super) async fn pool_call(
     {
         return Err(invalid("Catalog requires HTTPS or loopback HTTP origin"));
     }
-    let sealed = std::fs::read(sealed_key)?;
-    let key = String::from_utf8(crate::live::ops::dpapi::unprotect(&sealed)?)
-        .map_err(|_| invalid("Invalid pool credential"))?;
+    let key = super::key::read(key_file)?;
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

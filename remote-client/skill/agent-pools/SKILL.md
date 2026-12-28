@@ -117,7 +117,7 @@ there with `start_conversation` instead of asking the user to do it by hand:
   only when it is opened there, so give it the whole task at the start.
 - Only for work the user asked for. It is no way round something you were denied here.
 
-The `agent-pools` tools exist only on Windows machines with the pool's Claude client, and only those
+The `agent-pools` tools exist only on Windows and Linux machines with the pool's client, and only those
 machines can be reached.
 
 ## Tools and long threads

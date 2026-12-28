@@ -71,7 +71,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// The files a backup holds, under the install, each when it is there: what someone entered or
 /// approved, which nothing can work out again. Caches, usage and logs are left out. `auth` and
 /// `proxy.yaml` are always in it, and must be there.
-const BACKED_UP: [&str; 12] = [
+const BACKED_UP: [&str; 13] = [
     "state/secrets.json",
     "state/compaction-keys.json",
     "state/install.json",
@@ -84,10 +84,12 @@ const BACKED_UP: [&str; 12] = [
     "model-guide.json",
     "model-families.json",
     "model-prices.json",
+    crate::shared_instructions::FILE,
 ];
 /// The directories a backup holds with all that is in them, each when it is there: the tunnel's
-/// configuration and credentials, and the model guide's earlier revisions.
-const BACKED_UP_DIRS: [&str; 2] = ["state/cloudflared", "state/model-guide-history"];
+/// configuration and credentials, and the earlier revisions of the model guide and of the shared
+/// instructions.
+const BACKED_UP_DIRS: [&str; 3] = ["state/cloudflared", "state/model-guide-history", crate::shared_instructions::HISTORY];
 
 fn other(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())

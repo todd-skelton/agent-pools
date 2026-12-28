@@ -448,7 +448,7 @@ async fn finish(mut cmd: Command, what: String, input: String) -> Result<String,
 
 /// A `codex app-server` of this call's own. No thread is loaded in it but one it started itself, so
 /// it never competes with the app to run one.
-struct Codex {
+pub(in crate::claude_client) struct Codex {
     child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
@@ -459,7 +459,7 @@ struct Codex {
 }
 
 impl Codex {
-    async fn start(program: &str) -> Result<Codex, String> {
+    pub(in crate::claude_client) async fn start(program: &str) -> Result<Codex, String> {
         let mut child = command(program).arg("app-server").stderr(Stdio::null()).spawn().map_err(|e| format!("could not start {program}: {e}"))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         let mut codex = Codex { child, stdin, lines: BufReader::new(stdout).lines(), next: 0, passed: VecDeque::new(), patience: COMMAND };
@@ -524,13 +524,13 @@ impl Codex {
     }
 
     /// Lets it write what it has and end by itself.
-    async fn close(self) {
+    pub(in crate::claude_client) async fn close(self) {
         let Codex { mut child, stdin, .. } = self;
         drop(stdin);
         let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(in crate::claude_client) async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next += 1;
         let id = self.next;
         self.write(&json!({ "id": id, "method": method, "params": params })).await?;

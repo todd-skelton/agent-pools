@@ -10,6 +10,7 @@
 //! | `GET /v1/agent-pools/client`, `/v1/agent-pools/client/{version}` | a machine key | the signed manifest of the client release the pool approved, or of another it mirrors; 404 without one |
 //! | `GET /v1/agent-pools/client/{version}/{file}` | a machine key | a file that manifest names |
 //! | `/v1/agent-pools/bridge`, `/requests`, `/inbox`, `/inbox/{id}` | a machine key | messages between the agents on two registered machines ([`bridge`]) |
+//! | `GET /v1/agent-pools/instructions` | a machine key | the owner's shared instructions, for the machines that get them ([`instructions`]) |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/model-guide`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -56,6 +57,7 @@ use sha2::{Digest, Sha256};
 pub mod alerts;
 pub mod bridge;
 pub mod client_release;
+pub mod instructions;
 pub mod claude_split;
 pub mod desktop_picker;
 pub mod model_catalog;
@@ -99,6 +101,8 @@ pub struct Config {
     pub client_releases: Hook<client_release::Releases>,
     /// The pool's alerts and the machines that show them (`install.json` `alertMachines`).
     pub alerts: Hook<alerts::Alerts>,
+    /// The owner's shared instructions and the machines that get them (`install.json` `instructionMachines`).
+    pub instructions: Hook<instructions::Instructions>,
     /// How long a machine may take to answer another machine's bridge request.
     pub bridge_timeout: std::time::Duration,
     /// The session cookie's signing secret.
@@ -127,6 +131,7 @@ impl Config {
             visibility: Arc::new(model_catalog::Visibility::default),
             client_releases: Arc::new(client_release::Releases::default),
             alerts: Arc::new(alerts::Alerts::default),
+            instructions: Arc::new(instructions::Instructions::default),
             bridge_timeout: std::time::Duration::from_secs(60),
             session_secret: Arc::new(|| Err("no session secret".into())),
             observe: Arc::new(|_, _| {}),
@@ -480,6 +485,9 @@ pub mod v1 {
     #[route("/v1/agent-pools/alerts", get = alerts_after)]
     pub struct AlertsAfter;
 
+    #[route("/v1/agent-pools/instructions", get = shared_instructions)]
+    pub struct SharedInstructions;
+
     #[route("/v1/agent-pools/bridge", get = bridge_peers)]
     pub struct BridgePeers;
 
@@ -554,6 +562,16 @@ async fn alerts_after(State(gw): State<Gw>, corten::Caller(Machine(client)): cor
 
 async fn bridge_body(body: Body) -> Option<Value> {
     serde_json::from_slice(&corten::axum::body::to_bytes(body, bridge::MAX_BODY).await.ok()?).ok()
+}
+
+/// The owner's shared instructions, for a machine that gets them ([`instructions::Instructions::answer`]).
+async fn shared_instructions(State(gw): State<Gw>, corten::Caller(Machine(client)): corten::Caller<Machine>, _: Request) -> Out {
+    let shared = (gw.0.config.instructions)();
+    match tokio::task::spawn_blocking(move || shared.answer(&client.name)).await {
+        Ok(Some(Ok(document))) => json_answer(&document),
+        Ok(None) => error(StatusCode::NOT_FOUND, "This machine gets no shared instructions", "not_found_error"),
+        Ok(Some(Err(_))) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "The shared instructions did not read", "api_error"),
+    }
 }
 
 /// This machine's registered name and the machines that take requests from it now.

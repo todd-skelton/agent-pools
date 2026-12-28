@@ -48,13 +48,62 @@ impl Drop for Tree {
     }
 }
 
-#[cfg(not(windows))]
+/// On Linux the worker adopts every process its descendants leave behind, so it can find and end
+/// all of them when it ends. Killed outright it cannot; Claude, its direct child, then gets
+/// SIGTERM from the kernel ([`end_with_parent`]) and closes its own sessions.
+#[cfg(target_os = "linux")]
 pub struct Tree;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+impl Tree {
+    pub fn current() -> std::io::Result<Self> {
+        // SAFETY: sets one attribute of this process; no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self)
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        use crate::live::machine;
+        // Below the 5 s the supervisor waits for a worker to end.
+        for pass in 0..30 {
+            let left = machine::descendants(std::process::id());
+            if left.is_empty() {
+                return;
+            }
+            for pid in left {
+                match pass {
+                    0 => drop(machine::kill(pid)),
+                    20.. => machine::kill_now(pid),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Has the kernel end `cmd`'s process with this one. The signal comes when the thread that started
+/// it ends, so start it on the main thread.
+pub fn end_with_parent(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: one async-signal-safe call between fork and exec, touching no memory of the parent's.
+    unsafe {
+        cmd.pre_exec(|| if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub struct Tree;
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Tree {
     pub fn current() -> std::io::Result<Self> {
         Err(std::io::Error::other(
-            "Managed Claude RC process trees currently require Windows",
+            "Managed Claude RC process trees require Windows or Linux",
         ))
     }
 }

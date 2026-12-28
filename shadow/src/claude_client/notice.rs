@@ -149,9 +149,9 @@ fn forget(told: &Path) {
 const HOOK: &str = "quota-notice-hook.json";
 const EVENTS: [&str; 2] = ["PostToolUse", "UserPromptSubmit"];
 
-/// The command, for the shell Claude runs hooks with on Windows (Git Bash).
+/// The command, for the shell Claude runs hooks with (Git Bash on Windows).
 fn command(profile: &Path) -> String {
-    let path = profile.join("bridge-hook.cmd").to_string_lossy().replace('\\', "/");
+    let path = super::update::launcher_file(profile, "bridge-hook").to_string_lossy().replace('\\', "/");
     if path.contains(' ') { format!("\"{path}\"") } else { path }
 }
 
@@ -180,7 +180,7 @@ fn add(profile: &Path, claude: &Path) -> std::io::Result<()> {
     }
     let mut state = "kept";
     change(profile, claude, |settings| {
-        if settings.get("hooks").is_some_and(|h| h.to_string().contains("bridge-hook.cmd")) {
+        if settings.get("hooks").is_some_and(|h| h.to_string().contains("bridge-hook.")) {
             return Ok(false);
         }
         for event in EVENTS {
@@ -224,7 +224,7 @@ pub(super) fn remove(profile: &Path, claude: &Path) {
 }
 
 /// Changes Claude's `settings.json`, with the text from before in `backups`.
-fn change(profile: &Path, claude: &Path, with: impl FnOnce(&mut Map<String, Value>) -> std::io::Result<bool>) -> std::io::Result<()> {
+pub(super) fn change(profile: &Path, claude: &Path, with: impl FnOnce(&mut Map<String, Value>) -> std::io::Result<bool>) -> std::io::Result<()> {
     let file = claude.join("settings.json");
     let original = std::fs::read(&file)?;
     let mut settings: Map<String, Value> = serde_json::from_slice(original.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&original))
@@ -483,7 +483,7 @@ mod tests {
         add(&p, &claude).unwrap();
         let now = read();
         assert_eq!(now["hooks"]["PostToolUse"][0], user["hooks"]["PostToolUse"][0]);
-        assert!(now["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap().trim_matches('"').ends_with("/bridge-hook.cmd"), "{now}");
+        assert!(now["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap().contains("/bridge-hook."), "{now}");
         remove(&p, &claude);
         assert_eq!(read(), user);
 

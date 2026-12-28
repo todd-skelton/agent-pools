@@ -5,8 +5,12 @@ mod alerts;
 pub mod bridge;
 mod certificates;
 pub mod desktop_picker;
+pub mod instructions;
+mod key;
 mod notice;
 mod private;
+pub mod service;
+pub mod settings;
 mod skill;
 pub mod projects;
 pub mod models;
@@ -41,6 +45,9 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     }
     if c.get("autoUpdate").is_some_and(|o| !o.is_boolean()) {
         return Err(std::io::Error::other("Invalid splitter.json autoUpdate; it must be true or false"));
+    }
+    if c.get("instructions").is_some_and(|o| !o.is_boolean()) {
+        return Err(std::io::Error::other("Invalid splitter.json instructions; it must be true or false"));
     }
     Ok(c)
 }
@@ -145,9 +152,8 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     if command == "check-claude-split" {
         return check(profile, port, &key).await;
     }
-    // The DPAPI blob has no plaintext key or command-line/environment counterpart.
-    let sealed = std::fs::read(profile.join("pool-key.dpapi"))?;
-    let pool_key = String::from_utf8(crate::live::ops::dpapi::unprotect(&sealed)?).map_err(|_| std::io::Error::other("Invalid DPAPI pool key"))?;
+    // The key has no command-line or environment counterpart.
+    let pool_key = key::read(&key::default_file(profile))?;
     // Bind before touching certificates/state. An existing proxy is never adopted or killed.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     private::directory(profile)?;
@@ -235,7 +241,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
         tokio::select! {
             _ = async {
                 let tools = async {
-                    if cfg!(windows) && update::standalone() {
+                    if update::standalone() {
                         bridge::tools::provide(&bridge_profile).await;
                     }
                 };
@@ -248,10 +254,22 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let app = app.task("quota-notice", move |signal| async move {
         tokio::select! {
             _ = async {
-                if cfg!(windows) && update::standalone() {
+                if update::standalone() {
                     notice::provide(&notice_profile);
                 }
                 notice::watch(notice_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
+    let instructions_profile = profile.to_path_buf();
+    let app = app.task("instructions", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                instructions::keep(instructions_profile).await
             } => {}
             _ = signal.aborted() => {}
         }
@@ -283,15 +301,13 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
     let state_path = profile.join("probe-proxy.json");
     private::write(&state_path, json!({"schema":"claude-splitter/v1","runtime":"pools-rs","port":port,"pid":std::process::id(),"instanceId":handle.instance_id(),"proxyKey":key,"poolOrigin":c["poolOrigin"]}).to_string().as_bytes())?;
     println!("Agent Pools Claude splitter on 127.0.0.1:{port}");
-    if cfg!(windows)
-        && update::standalone()
+    if update::standalone()
         && let Err(error) = update::write_launchers(profile)
     {
         log(profile, json!({"route":"client-update-launcher","error":error.to_string()}));
     }
     // A new build brings its own text of the agents' guide.
-    if cfg!(windows)
-        && update::standalone()
+    if update::standalone()
         && let Some(directory) = models::managed_directory(profile)
     {
         skill::provide(profile, &directory);

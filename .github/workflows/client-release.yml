@@ -1,7 +1,8 @@
-# Builds the Windows client binary (pools-rs.exe) that remote-client\Bootstrap-SignedInCode.ps1
-# downloads. Pull requests only build it; a push to main also publishes it as the latest
-# release (tag client-<short sha>) with its SHA-256 and a signed manifest next to it. The
-# manifest is signed with the CLIENT_SIGNING_KEY secret (Ed25519); clients check it against
+# Builds the client for Windows (pools-rs.exe, which remote-client\Bootstrap-SignedInCode.ps1
+# downloads) and Linux (pools-rs-linux-x64, which remote-client/connect-client.sh gets from the
+# pool). Pull requests only build them; a push to main also publishes them as the latest release
+# (tag client-<short sha>) with a signed manifest next to them. The manifest is signed with the
+# CLIENT_SIGNING_KEY secret (Ed25519); clients check it against
 # shadow/src/client_release/release-key.pem, compiled into the build they already run.
 name: Client release
 
@@ -50,9 +51,29 @@ jobs:
             target/release/pools-rs.exe.sha256
           retention-days: 7
 
+  build-linux:
+    # The oldest supported image: a build runs only where glibc is at least as new as here.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked -p pool-core -p pools-gateway -p pools-shadow
+      - name: Build pools-rs
+        run: |
+          cargo build --release --locked -p pools-shadow --bin pools-rs
+          cp target/release/pools-rs pools-rs-linux-x64
+          sha256sum pools-rs-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pools-rs-linux-x64
+          path: pools-rs-linux-x64
+          retention-days: 7
+
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,15 +85,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: pools-rs-windows-x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: pools-rs-linux-x64
       - name: Sign
         env:
           CLIENT_SIGNING_KEY: ${{ secrets.CLIENT_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          entry() { jq -n --arg file "$1" --arg sha256 "$(sha256sum "$1" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$1")" '$ARGS.named'; }
           jq -n --arg version "client-${GITHUB_SHA::7}" --arg commit "$GITHUB_SHA" \
-            --arg sha256 "$(sha256sum pools-rs.exe | cut -d' ' -f1)" --argjson size "$(stat -c %s pools-rs.exe)" \
+            --argjson windows "$(entry pools-rs.exe)" --argjson linux "$(entry pools-rs-linux-x64)" \
             '{schema: "agent-pools-client/v1", version: $version, commit: $commit,
-              builds: {"windows-x64": {file: "pools-rs.exe", sha256: $sha256, size: $size}}}' > client-manifest.json
+              builds: {"windows-x64": $windows, "linux-x64": $linux}}' > client-manifest.json
           key="$RUNNER_TEMP/signing-key.pem"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s\n' "$CLIENT_SIGNING_KEY" > "$key")
@@ -86,7 +111,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="client-${GITHUB_SHA::7}"
-          gh release create "$tag" pools-rs.exe pools-rs.exe.sha256 client-manifest.json client-manifest.json.sig \
+          gh release create "$tag" pools-rs.exe pools-rs.exe.sha256 pools-rs-linux-x64 client-manifest.json client-manifest.json.sig \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-            --title "Windows client ${GITHUB_SHA::7}" \
-            --notes "pools-rs.exe built from ${GITHUB_SHA}. Install it with remote-client/Bootstrap-SignedInCode.ps1."
+            --title "Client ${GITHUB_SHA::7}" \
+            --notes "Built from ${GITHUB_SHA}. Install it with remote-client/Bootstrap-SignedInCode.ps1 on Windows or remote-client/connect-client.sh on Linux."

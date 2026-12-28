@@ -26,6 +26,7 @@ mod promotions;
 mod live;
 mod parity;
 mod served;
+mod shared_instructions;
 mod sources;
 mod tailnet;
 #[cfg(test)]
@@ -79,6 +80,16 @@ pub fn run() -> std::io::Result<()> {
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::models::command(&args));
         }
         Some("model-guide") => return model_guide::command(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("shared-instructions") => return shared_instructions::command(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("claude-settings") => return claude_client::settings::command(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("client-service") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::service::command(&args));
+        }
+        Some("instructions") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::instructions::command(&args));
+        }
         Some("codex-models") => return codex_catalog::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-projects") => return claude_client::projects::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-rc-worker") => {

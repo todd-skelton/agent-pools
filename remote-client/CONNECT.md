@@ -3,16 +3,16 @@
 This guide is written so that an agent (Codex or Claude Code) on the new machine can follow it
 end to end. Point the agent at this file and give it two values from the owner:
 the **pool host name** on the tailnet (`<host>.<tailnet>.ts.net`) and a **machine name**
-(for example `work-laptop`). Windows is covered fully. macOS and Linux are covered for Codex;
-Claude Code routing is Windows only.
+(for example `work-laptop`). Windows is covered fully, Linux all but notifications and Claude Desktop, and
+macOS for Codex only.
 
 What it sets up:
 
 | Client | Inference goes to | Your own sign-in |
 |---|---|---|
-| Splitter (every Windows machine, with or without the apps below) | the pool, for Claude Code; it also carries messages between machines and shows the pool's alerts | none |
+| Splitter (every Windows and Linux machine, with or without the apps below) | the pool, for Claude Code; it also carries messages between machines and, on Windows, shows the pool's alerts | none |
 | Codex (CLI and desktop app) | the pool, as provider `agent_pools` | a ChatGPT sign-in of your choice is required (it enables tools such as image generation); the gateway drops it before the pool |
-| Claude Code (Windows) | the pool, through a local splitter | a first-party Claude.ai login of your choice is still required |
+| Claude Code (Windows and Linux) | the pool, through a local splitter | a first-party Claude.ai login of your choice is still required |
 
 You do not need to sign in to any of the pool's accounts. The pool decides which of its accounts
 serves each request. A different ChatGPT or Claude account on this machine keeps its chats,
@@ -56,7 +56,7 @@ can still ask for it, including an agent; rule 1 below is what keeps it out of t
    `git clone https://github.com/todd-skelton/agent-pools` (run every command below from its root).
 3. Windows: PowerShell 7.2 or later (`pwsh`). macOS/Linux: `bash`, `curl`, `openssl` and `python3`,
    and on Linux either `secret-tool` with a running Secret Service, or accept the file store (step 1).
-4. Codex, Claude Code (Windows), both or neither. On Windows, do step 3 whichever is installed; do steps
+4. Codex, Claude Code (Windows or Linux), both or neither. On both, do step 3 whichever is installed; do steps
    4 and 5 for the apps this machine has. For an app installed later, come back to its step.
 
 Confirm the gateway is reachable. A 401 is the expected answer here, because no key was sent:
@@ -121,7 +121,7 @@ pwsh -NoProfile -File .\remote-client\Connect-Machine.ps1 -Action Check     # Wi
 Expect `registered` (HTTP 200). `not registered` (401) means the owner has not run the command yet
 or used a different hash; do not retry in a loop (see the lockout above).
 
-## 3. Splitter (every Windows machine)
+## 3. Splitter (every Windows and Linux machine)
 
 Install it whether or not Codex or Claude Code is on this machine:
 
@@ -163,7 +163,19 @@ titles, and that `"bridge": { "acceptFrom": [] }` in `splitter.json` turns that 
 Codex hook described there is optional, and runs only after the user trusts it (**Settings > Hooks**, or
 `/hooks`).
 
-macOS and Linux: not supported yet (the splitter uses DPAPI and Task Scheduler). Go on to step 4.
+**Linux** (x86-64, with a systemd user session, and a key made with `--store file` in step 1):
+
+```bash
+./remote-client/connect-client.sh install     # expect: Client installed.
+./remote-client/connect-client.sh status      # expect: PASS
+```
+
+It installs the release the pool approved, whose signature it checks with the key in this clone, and runs it
+as the systemd user unit `agent-pools-client.service`. It updates itself like the Windows one;
+`~/.agent-pools/claude-split/update.sh` updates at once. On a machine nobody stays signed in to, also run
+`sudo loginctl enable-linger <user>`, as it says.
+
+macOS: not supported yet. Go on to step 4.
 
 ## 4. Codex
 

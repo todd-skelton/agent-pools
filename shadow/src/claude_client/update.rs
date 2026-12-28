@@ -11,11 +11,18 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::private;
+use super::{private, service, skill};
 use crate::client_release::{self, Build, MAX_MANIFEST, Manifest};
 use crate::live::machine;
 
-const PLATFORM: &str = "windows-x64";
+const PLATFORM: &str = if cfg!(windows) {
+    "windows-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x64"
+} else {
+    "unsupported"
+};
+const PROGRAM: &str = if cfg!(windows) { "pools-rs.exe" } else { "pools-rs" };
 const STATUS: &str = "client-update.json";
 /// The approved release that a build installed with `--version` stands in for: it is not installed by itself.
 const HELD: &str = "client-update-held.json";
@@ -80,11 +87,11 @@ fn hash_of(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|b| client_release::sha256(&b))
 }
 
-/// The build in `<client>/bin/<sha256>/pools-rs.exe`, as the installer lays it out.
+/// The build in `<client>/bin/<sha256>/`, as the installer lays it out.
 async fn stage(profile: &Path, manifest: &Manifest) -> std::io::Result<PathBuf> {
     let build = build(manifest)?;
     let dir = profile.join("bin").join(&build.sha256);
-    let exe = dir.join("pools-rs.exe");
+    let exe = dir.join(PROGRAM);
     if hash_of(&exe).as_ref() == Some(&build.sha256) {
         return Ok(exe);
     }
@@ -96,7 +103,7 @@ async fn stage(profile: &Path, manifest: &Manifest) -> std::io::Result<PathBuf> 
     }
     build.check(&bytes)?;
     std::fs::create_dir_all(&dir)?;
-    private::write(&exe, &bytes)?;
+    private::write_program(&exe, &bytes)?;
     Ok(exe)
 }
 
@@ -127,7 +134,8 @@ async fn switch(machine: &impl Machine, old: &Path, new: &Path) -> std::io::Resu
     })
 }
 
-/// The scheduled task that starts the splitter for one client directory.
+/// The scheduled task that starts the splitter for one client directory; on Linux the systemd unit,
+/// with its file as `path`.
 struct Task {
     profile: PathBuf,
     port: u16,
@@ -156,6 +164,10 @@ async fn powershell(script: &str, values: &[(&str, &str)]) -> std::io::Result<St
 
 impl Task {
     async fn find(profile: &Path, port: u16) -> std::io::Result<Task> {
+        if !cfg!(windows) {
+            let unit = service::find(profile)?;
+            return Ok(Task { profile: profile.into(), port, name: unit.name, path: unit.file.to_string_lossy().into_owned(), exe: unit.exe });
+        }
         let found = powershell(
             "$t=@(Get-ScheduledTask | Where-Object { $_.Actions.Count -eq 1 -and $_.Actions[0].Arguments -eq $env:AP_ARGUMENTS }); \
              ConvertTo-Json -Compress -InputObject @($t | ForEach-Object { @{ name=$_.TaskName; path=$_.TaskPath; exe=$_.Actions[0].Execute } })",
@@ -183,6 +195,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 impl Machine for Task {
     async fn run(&self, exe: &Path) -> std::io::Result<()> {
+        if !cfg!(windows) {
+            return service::run(&self.profile, &self.name, Path::new(&self.path), exe).await;
+        }
         let exe = exe.to_string_lossy();
         let values = [("AP_TASK", self.name.as_str()), ("AP_PATH", self.path.as_str()), ("AP_EXE", &*exe)];
         powershell(
@@ -217,6 +232,12 @@ impl Machine for Task {
     }
 }
 
+/// Whether `exe` is the splitter that answers for `profile`, and it reaches the pool.
+pub(super) async fn answers(profile: &Path, exe: &Path) -> std::io::Result<()> {
+    let port = super::config(profile)?["port"].as_u64().unwrap() as u16;
+    Task { profile: profile.into(), port, name: String::new(), path: String::new(), exe: exe.into() }.verify(exe).await
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     profile: Option<PathBuf>,
@@ -246,15 +267,15 @@ fn options(args: &[String]) -> std::io::Result<Options> {
 
 pub async fn command(args: &[String]) -> std::io::Result<()> {
     let o = options(args)?;
-    if !cfg!(windows) {
-        return Err(invalid("update supports the Windows client only"));
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err(invalid("update supports the Windows and Linux clients only"));
     }
     // Started by the splitter, this has its task's priority, below normal, and so does each PowerShell
     // it starts. On a busy machine one then took 107 s, not 4, which is past its limit.
     crate::live::normal_priority();
     let profile = match o.profile {
         Some(p) => std::path::absolute(p)?,
-        None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| invalid(USAGE))?).join(".agent-pools").join("claude-split"),
+        None => skill::home().ok_or_else(|| invalid(USAGE))?.join(".agent-pools").join("claude-split"),
     };
     let config = super::config(&profile).map_err(|e| invalid(format!("{}: {e}", profile.display())))?;
     let port = config["port"].as_u64().unwrap() as u16;
@@ -330,12 +351,20 @@ async fn hold(profile: &Path, chosen: bool) {
     }
 }
 
-/// Removes the builds in `bin` other than `keep`'s. Windows refuses for one that still runs.
+/// Whether a process runs from `dir`: a conversation's tools or a Remote Control server of an earlier
+/// build. Windows refuses to remove such a build by itself.
+fn in_use(dir: &Path) -> bool {
+    let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+    let processes = if cfg!(target_os = "linux") { std::fs::read_dir("/proc").ok() } else { None };
+    processes.into_iter().flatten().flatten().any(|p| std::fs::read_link(p.path().join("exe")).is_ok_and(|exe| exe.starts_with(&dir)))
+}
+
+/// Removes the builds in `bin` other than `keep`'s and those that still run.
 fn prune(bin: &Path, keep: &[&Path]) {
     for dir in std::fs::read_dir(bin).into_iter().flatten().flatten() {
         let name = dir.file_name().to_string_lossy().into_owned();
         let build = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-        if build && !keep.iter().any(|exe| exe.parent().is_some_and(|p| same_file(p, &dir.path()))) {
+        if build && !keep.iter().any(|exe| exe.parent().is_some_and(|p| same_file(p, &dir.path()))) && !in_use(&dir.path()) {
             let _ = std::fs::remove_dir_all(dir.path());
         }
     }
@@ -346,18 +375,28 @@ pub(super) fn standalone() -> bool {
     std::env::args().nth(1).as_deref() == Some("serve-claude-split")
 }
 
-/// `<client>/update.cmd`, `bridge.cmd` for the apps' MCP settings and `bridge-hook.cmd` for Codex's hooks: commands by a name that stays the
-/// same as builds come and go. A batch file also waits for the windowless program, which a prompt does not.
+/// `<client>/update.cmd` (`update.sh` on Linux), `bridge` for the apps' MCP settings and `bridge-hook` for their hooks: commands by a
+/// name that stays the same as builds come and go. A batch file also waits for the windowless program, which a prompt does not.
 pub(super) fn write_launchers(profile: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    for (name, command) in [("update.cmd", "update"), ("bridge.cmd", "bridge mcp"), ("bridge-hook.cmd", "bridge hook")] {
-        let text = launcher(profile, &exe, command);
-        let file = profile.join(name);
+    for (name, command) in [("update", "update"), ("bridge", "bridge mcp"), ("bridge-hook", "bridge hook")] {
+        let text = if cfg!(windows) { launcher(profile, &exe, command) } else { script(profile, &exe, command) };
+        let file = launcher_file(profile, name);
         if !std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
-            private::write(&file, text.as_bytes())?;
+            private::write_program(&file, text.as_bytes())?;
         }
     }
     Ok(())
+}
+
+/// Where [`write_launchers`] puts the command `name`.
+pub(super) fn launcher_file(profile: &Path, name: &str) -> PathBuf {
+    profile.join(format!("{name}.{}", if cfg!(windows) { "cmd" } else { "sh" }))
+}
+
+fn script(profile: &Path, exe: &Path, command: &str) -> String {
+    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
+    format!("#!/bin/sh\nexec {} {command} {} \"$@\"\n", quoted(exe), quoted(profile))
 }
 
 fn launcher(profile: &Path, exe: &Path, command: &str) -> String {
@@ -407,7 +446,7 @@ async fn look(profile: &Path, running: &str) -> std::io::Result<(String, Duratio
     }
     if super::config(profile)?["autoUpdate"] == false {
         if known.is_none() {
-            let command = profile.join("update.cmd");
+            let command = launcher_file(profile, "update");
             let toast = crate::live::notify::toast("Agent Pools client update", &format!("{version} is approved. Run {} when Claude is idle.", command.display())).await;
             super::log(profile, json!({"route":"client-update-available","version":version,"toastError":toast.err()}));
         }
@@ -439,6 +478,8 @@ async fn install(profile: &Path) -> std::io::Result<()> {
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(machine::CREATE_NO_WINDOW | machine::CREATE_NEW_PROCESS_GROUP);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let status = cmd.spawn()?.wait().await?;
     if status.success() { Ok(()) } else { Err(invalid("the installer failed")) }
 }
@@ -535,6 +576,20 @@ mod tests {
         prune(&bin, &[&exe("b"), &exe("c")]);
         assert_eq!((exe("a").exists(), exe("b").exists(), exe("c").exists(), bin.join("mine").join("notes.txt").exists()), (false, true, true, true));
         std::fs::remove_dir_all(bin).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_runs_its_build_with_the_client_directory_and_the_callers_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = std::env::temp_dir().join(format!("client's {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let file = launcher_file(&profile, "update");
+        private::write_program(&file, script(&profile, Path::new("/bin/echo"), "update").as_bytes()).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
+        let out = std::process::Command::new(&file).args(["--check", "a b"]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("update {} --check a b\n", profile.display()));
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[cfg(windows)]

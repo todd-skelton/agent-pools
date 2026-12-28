@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use local::Local;
+pub(super) use local::Codex;
 
 const PATH: &str = "/v1/agent-pools/bridge";
 const USAGE: &str = "usage: bridge mcp|hook|hold|status <client-dir>";
@@ -48,7 +49,7 @@ pub(super) struct Settings {
     /// (the default) for all of them, none for nobody.
     #[serde(default = "every_machine")]
     accept_from: Vec<String>,
-    /// This machine's registered key (DPAPI), when `pool-key.dpapi` is the pool proxy's own.
+    /// This machine's registered key, when the client's own (`super::key`) is the pool proxy's.
     key_file: Option<PathBuf>,
     /// The programs, when they are not where [`programs`] looks.
     claude: Option<String>,
@@ -85,13 +86,13 @@ impl Settings {
     }
 
     /// The command for `app`, `claude` or `codex`.
-    fn program(&self, app: &'static str) -> String {
+    pub(super) fn program(&self, app: &'static str) -> String {
         let set = if app == "claude" { &self.claude } else { &self.codex };
         set.clone().unwrap_or_else(|| programs::find(app))
     }
 
     pub(super) fn key(&self, profile: &Path) -> PathBuf {
-        self.key_file.clone().unwrap_or_else(|| profile.join("pool-key.dpapi"))
+        self.key_file.clone().unwrap_or_else(|| super::key::default_file(profile))
     }
 }
 
