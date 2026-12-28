@@ -1300,6 +1300,13 @@ added later finds it. On a machine that reaches the pool over the tailnet instea
 `remote-client/Connect-Machine.ps1 -Action Init` ([remote-client/CONNECT.md](remote-client/CONNECT.md));
 the bootstrap then takes the pool URL and key from `~/.agent-pools` and runs unattended.
 
+On **Linux** (x86-64, with a systemd user session), `remote-client/connect-client.sh install` does the same
+from a key made with `connect-machine.sh init --store file`. It gets the release the pool approved from the
+pool itself and checks its signature with the public key in the clone. `agent-pools-client.service`, a user
+unit, runs the client; restarting it leaves the managed Claude servers running. The key stays in
+`~/.agent-pools/machine-key`, protected by its file permissions only. `connect-client.sh uninstall` gives
+Claude's settings back and removes the unit. Notifications and Claude Desktop's picker are Windows only.
+
 Provisioning uses PowerShell 7.2+, Windows DPAPI and Task Scheduler. After provisioning, the
 task starts the native executable directly, without Node or a PowerShell watchdog. Each client
 gets its own registered pool machine key, protected client directory, local proxy credential
@@ -1659,7 +1666,7 @@ On a Linux pool host, `pools-rs` is `<root>/pool-rs/current/pools-rs`, and these
 is refused.
 
 `update.cmd` is in the client directory (`~/.agent-pools/claude-split` by default); the splitter
-writes it at startup and it runs `pools-rs update` for that directory. `client-release list` shows
+writes it at startup and it runs `pools-rs update` for that directory. On Linux it is `update.sh`. `client-release list` shows
 what is mirrored under `<root>/client-releases/`. The approved version is `clientRelease` in
 `state/install.json`; the gateway reads it on every request and serves it at
 `GET /v1/agent-pools/client` with a machine key.
@@ -1674,7 +1681,7 @@ build reaches every machine without anyone's approval. To rotate the key, publis
 install a release signed with the old key that carries the new public key, then replace the secret.
 
 **Installing.** `update` downloads the build into `bin/<sha256>/`, points the splitter's scheduled
-task at it, restarts the task, and checks that the new program is the one listening and that it
+task (on Linux its systemd unit) at it, restarts it, and checks that the new program is the one listening and that it
 reaches the pool. If not, the task goes back to the previous build, which stays on disk. It then
 reruns `claude-models configure` where that is managed, and removes older builds that no process runs.
 
@@ -1695,8 +1702,38 @@ the splitter at that moment is cut. Codex does not use the splitter.
 - `splitter-events.jsonl` has each change under `client-update-check` and `client-update`.
 - Builds before this feature do not update themselves: run `update.cmd` once.
 
-Windows clients only. The manifest lists builds by platform (`windows-x64`), so others can be added.
+The manifest lists builds by platform (`windows-x64`, `linux-x64`), so others can be added.
 This does not update the pool host's own services, which still install with `deploy/`.
+
+### Shared instructions
+
+The pool's owner can keep the instructions that hold on all their machines in one place: a new machine gets
+them from the pool, and a change reaches every machine within about 15 minutes. They are the owner's own
+words, so they live only on the pool host, in `shared-instructions.json`, never in this repository or a release.
+Record the files of a directory, any of these, `AGENTS.md` always:
+
+| File | On each machine |
+|---|---|
+| `AGENTS.md`, the working rules (at most 20 KiB) | a marked block at the top of Codex's `AGENTS.md`, which Claude's `CLAUDE.md` then imports |
+| `codex-instructions.md` | Codex's `model_instructions_file`, unless the user has set one |
+| `output-style.md` | a Claude output style, selected unless the user has chosen one |
+
+```
+pools-rs shared-instructions set <root> <directory> "<approved by>" --live
+pools-rs shared-instructions check <root> --live
+```
+
+Only the machines `state/install.json` names get them, since a pool may serve other people's machines too:
+
+```json
+"instructionMachines": ["my-desktop"]
+```
+
+The names are those in `state/remote-clients.json`; `"*"` names all of them. What only one machine needs goes
+below the block in its own `AGENTS.md`, and stays as it is. Each new revision keeps the one before in
+`state/shared-instructions-history`. `"instructions": false` in a machine's `splitter.json` takes everything
+out again; `pools-rs instructions sync <client-dir>` does a pass at once. When the pool does not answer, or
+stops sharing, what is there stays.
 
 ### Alerts
 
@@ -1758,7 +1795,7 @@ Agents learn how to use the pool from three places, so that no user has to write
 | The `agent-pools` skill: models and quota, large work, messages, failures, what to leave to the user | an agent that loads it | [remote-client/skill/agent-pools](remote-client/skill/agent-pools/SKILL.md) |
 | Its `capacity.md`: declaring work, forecasts, resets | a dispatcher, or an agent writing a report | the same directory |
 
-The Windows client carries the skill and writes it to the Claude profile it manages and to the user's
+The client carries the skill and writes it to the Claude profile it manages and to the user's
 Codex (`skills/agent-pools`), when it is configured and at each start, so an update brings the new text.
 `Connect-Machine` writes the same files for Codex on a machine without that client. Both put in the
 dashboard's address, and leave a skill of that name alone when it lacks their marker line.
@@ -1893,19 +1930,19 @@ the user under that machine's settings is declined, and the agent is told. Codex
 `send_message` too, so when a report is wanted the same process sends the first turn's final message
 back. After that, a message waits until the thread is opened there.
 
-**Limits.** A machine that is off is an error for the sender, not a queue. macOS and Linux clients
+**Limits.** A machine that is off is an error for the sender, not a queue. macOS clients
 have no splitter, so they can neither send nor receive. Regular chats, outside Claude's Code tab and
 Codex threads, are not reached. Both machines need a client that knows a request, so `start_conversation`
 to one that was not updated is refused. Nothing but `expects_reply` being off by default stops two agents
 from answering each other.
 
 `cargo test -p pools-gateway --test gateway` covers the gateway's part and `cargo test -p pools-shadow
---lib claude_client::bridge` the client's, with (on Windows) a request between two made-up machines
+--lib claude_client::bridge` the client's, with a request between two made-up machines
 through a real gateway. Neither starts a model.
 
 ### Managed Claude projects
 
-On Windows, the native Claude client can also own persistent Remote Control servers.
+On Windows and Linux, the native Claude client can also own persistent Remote Control servers.
 This is opt-in: without `claude-projects.json` in the protected client directory, none
 start. The pool service supervises them when its embedded Claude client is enabled;
 remote workstations use their existing native Claude client task. No Node or PowerShell
@@ -1967,6 +2004,7 @@ local proxy credential, allowing local code-vocabulary comparison without loggin
 Each project's `claude-rc-worker` is started detached, outside any job of the service's, and
 puts itself in its own kill-on-close Windows Job Object before it launches Claude; the server
 and its sessions end with their worker, never orphaned, and no other Claude process is touched.
+On Linux the worker adopts what its descendants leave behind and ends it with them.
 A service restart leaves the workers running: `claude-rc-workers.json` records each one's pid,
 creation date and launch configuration, and the next service adopts a worker only while it is
 still that process, launched for the same project, Claude binary and config directory. A

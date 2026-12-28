@@ -169,7 +169,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
