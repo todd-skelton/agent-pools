@@ -424,7 +424,7 @@ fn command(program: &str) -> Command {
     cmd
 }
 
-pub(in crate::claude_client) async fn run(program: &str, args: &[&str], input: &str) -> Result<String, String> {
+pub(super) async fn run(program: &str, args: &[&str], input: &str) -> Result<String, String> {
     let what = format!("{program} {}", args.first().copied().unwrap_or_default());
     let mut cmd = command(program);
     cmd.args(args);

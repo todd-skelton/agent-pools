@@ -44,16 +44,6 @@ fn folders(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_dir()).collect()
 }
 
-/// The file behind what [`find`] answered, if there is one.
-pub(in crate::claude_client) fn file(program: &str) -> Option<PathBuf> {
-    let named = Path::new(program);
-    if named.is_absolute() {
-        return named.is_file().then(|| named.into());
-    }
-    let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&std::env::var_os("PATH")?).filter(|d| d.is_absolute()).map(|d| d.join(&name)).find(|f| f.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

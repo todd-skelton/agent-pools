@@ -168,27 +168,29 @@ fn put_style(profile: &Path, style: Option<&str>, claude: &Path, state: &mut Map
     Ok(changed)
 }
 
+const CODEX_KEY: &str = "model_instructions_file";
+
+/// Asks Codex for its setting and has it write what `change` answers, if anything. Whether it did.
+async fn change_codex(program: &str, change: impl FnOnce(&Value) -> Option<Value>) -> Result<bool, String> {
+    let mut codex = Codex::start(program).await?;
+    let now = codex.request("config/read", json!({})).await?["config"][CODEX_KEY].take();
+    let done = match change(&now) {
+        Some(value) => codex.request("config/value/write", json!({ "keyPath": CODEX_KEY, "value": value, "mergeStrategy": "replace" })).await.map(|_| true),
+        None => Ok(false),
+    };
+    codex.close().await;
+    done
+}
+
 /// Codex's base instructions, and its setting for them when the user has none. Codex itself edits
 /// its settings, which it also does as it runs.
 async fn put_codex(profile: &Path, text: Option<&str>, program: &str, state: &mut Map<String, Value>) -> std::io::Result<bool> {
-    const KEY: &str = "model_instructions_file";
     let file = profile.join("shared").join(CODEX);
-    let write = |value: Value| json!({ "keyPath": KEY, "value": value, "mergeStrategy": "replace" });
-    let ask = async |change: &dyn Fn(&Value) -> Option<Value>| -> Result<bool, String> {
-        let mut codex = Codex::start(program).await?;
-        let now = codex.request("config/read", json!({})).await?["config"][KEY].take();
-        let done = match change(&now) {
-            Some(value) => codex.request("config/value/write", write(value)).await.map(|_| true),
-            None => Ok(false),
-        };
-        codex.close().await;
-        done
-    };
     let ours = |now: &Value| now.as_str().is_some_and(|p| Path::new(p) == file);
     let Some(text) = text else {
         // Codex does not start without a file its settings name, so the setting goes first.
         if state.get("codex").is_some_and(|s| s == "added") {
-            ask(&|now| ours(now).then_some(Value::Null)).await.map_err(invalid)?;
+            change_codex(program, |now| ours(now).then_some(Value::Null)).await.map_err(invalid)?;
         }
         state.remove("codex");
         return match std::fs::remove_file(&file) {
@@ -203,7 +205,7 @@ async fn put_codex(profile: &Path, text: Option<&str>, program: &str, state: &mu
     }
     if !state.contains_key("codex") {
         let path = json!(file.to_string_lossy());
-        let added = ask(&|now| now.is_null().then(|| path.clone())).await.map_err(invalid)?;
+        let added = change_codex(program, |now| now.is_null().then_some(path)).await.map_err(invalid)?;
         state.insert("codex".into(), if added { "added" } else { "kept" }.into());
     }
     Ok(changed)
