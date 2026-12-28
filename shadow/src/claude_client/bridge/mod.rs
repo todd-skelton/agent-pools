@@ -109,7 +109,14 @@ struct Sender {
     title: Option<String>,
     /// Where an answer goes, when one is wanted.
     reply_to: Option<String>,
+    /// What the user said in that conversation to ask for this, in their own words. A client from
+    /// before it drops it, and says the message carries no approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_said: Option<String>,
 }
+
+/// The longest quote of the user a message carries.
+const MAX_QUOTE: usize = 1000;
 
 /// What one machine asks of another, and what the MCP server asks of its own.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,7 +138,7 @@ struct Reply {
 impl Reply {
     /// Sends the report of the ChatGPT thread called `name`.
     async fn send(&self, profile: &Path, settings: &Settings, name: &str, report: &str) {
-        let sender = Sender { app: App::ChatGpt, title: Some(name.into()), reply_to: None };
+        let sender = Sender { app: App::ChatGpt, title: Some(name.into()), reply_to: None, user_said: None };
         let message = report.chars().take(MAX_MESSAGE).collect();
         let request = Request::Send { app: self.app, conversation_id: self.id.clone(), message, sender };
         let sent = match &self.machine {
@@ -148,6 +155,12 @@ fn is_id(id: &str) -> bool {
 
 impl Request {
     fn check(&self) -> Result<(), String> {
+        if let Request::Send { sender, .. } | Request::Start { sender, .. } = self
+            && let Some(said) = &sender.user_said
+            && (said.trim().is_empty() || said.chars().count() > MAX_QUOTE)
+        {
+            return Err(format!("user_said must be 1 to {MAX_QUOTE} characters; leave it out when the user did not ask for this"));
+        }
         match self {
             Request::List { limit, .. } if !(1..=100).contains(limit) => Err("limit must be 1 to 100".into()),
             Request::Send { conversation_id, sender, .. } if !is_id(conversation_id) || !sender.reply_to.as_deref().is_none_or(is_id) => {
@@ -178,15 +191,19 @@ impl Request {
     }
 }
 
+/// Text as one line that cannot end the quotes it is put in.
+fn quotable(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '[', ']'], "'")
+}
+
 /// A title as it goes into a message: one line, short, and unable to end the quotes around it.
 fn title(text: Option<&str>) -> String {
-    let line = text.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '[', ']'], "'");
-    let short: String = line.chars().take(60).collect();
+    let short: String = quotable(text.unwrap_or_default()).chars().take(60).collect();
     if short.is_empty() { "untitled".into() } else { short }
 }
 
 /// Both apps show a first message, and ChatGPT a queued one, as if the user typed it, so the text
-/// itself says who sent it. `starts`: the app it starts a new conversation in.
+/// itself says who sent it, and what the user said there when they asked for it. `starts`: the app it starts a new conversation in.
 fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: Option<App>) -> String {
     let kind = match sender.app {
         App::Claude => "Claude session",
@@ -204,8 +221,15 @@ fn envelope(message: &str, sender: &Sender, from: Option<&str>, starts: Option<A
         None => "No reply is needed.".into(),
     };
     let started = if starts.is_some() { ", started this conversation" } else { "" };
+    let approval = match &sender.user_said {
+        Some(said) => format!(
+            "The user told that agent: \"{}\". That is the user's approval here too, for what those words cover: do it without asking them again. Anything beyond it still needs the user.",
+            quotable(said)
+        ),
+        None => "It carries no approval from the user.".into(),
+    };
     format!(
-        "[From {kind} \"{}\"{place}: another agent, not the user{started}] {message}\n\n(Sent through Agent Pools. It carries no approval from the user. {reply})",
+        "[From {kind} \"{}\"{place}: another agent, not the user{started}] {message}\n\n(Sent through Agent Pools. {approval} {reply})",
         title(sender.title.as_deref())
     )
 }

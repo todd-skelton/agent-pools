@@ -1818,7 +1818,12 @@ therefore lets its agents do all of this on every machine that has not narrowed 
 machines you trust that far, and `remove` or `disable` one that is lost. The gateway takes the sender's name from the key it
 presented, and the receiving machine checks that name again. A message says which agent sent it and
 that it carries no approval from the user; ChatGPT has no other way to show that, since a queued
-message looks like the user's own. The gateway keeps a request in memory while its caller waits (60 s
+message looks like the user's own. When the user asked for it in the sender's conversation, the sender
+puts their words in `user_said`, and the message quotes them as the user's approval for what they cover, so
+the user is not asked again on each machine. The sending agent vouches for the quote and nothing checks it,
+so this too rests on trusting the registered machines; the quote stands in the receiving conversation for
+the user to read. It changes no permission setting: a prompt from the app itself still comes. A client from
+before `user_said` drops it, and says the message carries no approval. The gateway keeps a request in memory while its caller waits (60 s
 at most) and logs who asked whom, never what.
 
 **Delivery.** To ChatGPT with `codex queue`: `delivered` when the thread took the message within eight
