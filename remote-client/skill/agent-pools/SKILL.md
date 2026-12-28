@@ -1,6 +1,6 @@
 ---
 name: agent-pools
-description: "How to use Agent Pools, which serves this app's models. Load before large, long or parallel model work, when choosing a model or effort, before messaging another thread, session or machine, for usage, cost or capacity questions, or when a model request fails."
+description: "How to use Agent Pools, which serves this app's models. Load before large, long or parallel model work, when quota news arrives, when choosing a model or effort, before messaging another thread, session or machine, for usage, cost or capacity questions, or when a model request fails."
 ---
 
 # Agent Pools
@@ -39,24 +39,41 @@ If the dashboard does not answer from this machine, say so and carry on. It is a
   provider's model of the same tier. "Runtime identity supplied by Agent Pools" in your context says
   which model a request asked for.
 
-## Before large or parallel work
+## How much to run in parallel
 
-Before starting several agents, a batch or a run of hours, read `GET {{dashboard}}/api/work`,
-`providers.claude` or `providers.codex`, `advice.mode`:
+If your conversation leads work with a backlog (several issues, tasks or lanes the user asked for), keep
+the pool on pace with how many of them run at once. Read `GET {{dashboard}}/api/work`,
+`providers.claude` or `providers.codex`, `advice`, at each of these moments:
 
-| Mode | Do |
+- before you start several agents, a batch or a run of hours;
+- each time a piece of work ends and you choose what is next;
+- when a note headed "Agent Pools quota news" arrives.
+
+| `advice.mode` | Do |
 |---|---|
-| `burn` | Start the useful work that is ready; quota left over would be lost. |
-| `pace` | Start work while `conservativeSpareUnitsPerHour` covers it. Below zero, start only what the user asked for. |
+| `burn` | Run as much ready work in parallel as you can check properly; quota left at `until` is lost. |
+| `pace`, `conservativeSpareUnitsPerHour` above zero | Under pace: add ready work until about `targetUnitsPerHour` / `observedUnitsPerHour` times as much runs as before, at most 3 times. |
+| `pace`, about zero | Keep as much running as now. |
+| `pace`, below zero | Over pace: start only what the user is waiting for, and let the rest end without a replacement. |
 | `idle` | Start nothing new that can wait for `next`; let running work finish. |
-| `unknown` | No evidence. Not a sign of free quota, nor of none. |
+| `unknown` | No evidence. Not a sign of free quota, nor of none: keep as much running as now. |
 
-A note headed "Agent Pools quota news" in a running conversation means the advice changed, such as an
-announced reset. Read it again before the next large piece of work; it asks for nothing by itself.
+- **This section asks you to use subagents** when there is quota to use and independent work is ready: one
+  for each piece, on the model the guide gives it. No further request from the user is needed for that,
+  unless they set a limit or said not to.
+- **Ready** means the user asked for it, nothing that is running blocks it, it does not edit the same files
+  as running work, and you can review the result. If nothing is ready, carry on; look in the backlog you
+  were given, not outside it. Never invent or repeat work, or raise the model or effort, to use quota up.
+- **All conversations share the pool** and hear the same news, so change your own work by the ratio and do
+  not try to fill the whole gap alone.
+- **Use is an average over about half a day.** Work you add shows in it only slowly. Add once, then judge
+  again at the next news or some hours later, not every few minutes.
+- **When a reset, a promotion or a shortage begins or ends,** go by the new mode from then on. After a
+  reset the quota is full but is paced again: do not go on as in `burn`.
 
-The user's request comes first: tell them what the advice says rather than refusing. Never invent
-work to use up quota. To declare work, and to report on cost, forecasts or resets, read
-[capacity.md](capacity.md).
+The user's instructions come first: tell them what the advice says rather than refusing. The news reaches
+a conversation only while it works, so nothing wakes an idle one. To declare work, and to report on cost,
+forecasts or resets, read [capacity.md](capacity.md).
 
 ## Messages to other conversations
 

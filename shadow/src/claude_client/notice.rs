@@ -1,6 +1,6 @@
 //! Tells conversations that are already running when the pool's advice on quota changes: an
-//! announced reset, a usage promotion, quota about to be lost or running short. Agents read the
-//! advice themselves before large work, so one that is hours into a run would not hear of it.
+//! announced reset, a usage promotion, use well under or over the pace, quota running short. Agents
+//! read the advice themselves before large work, so one that is hours into a run would not hear of it.
 //!
 //! [`watch`] runs in the splitter: it reads the pool's advice and keeps what matters of it in
 //! [`FILE`]. [`tell`] runs in the apps' hook, after every tool call, so it only reads that file. It
@@ -23,6 +23,14 @@ const EVERY: Duration = Duration::from_secs(300);
 const FRESH_MS: f64 = 3_600_000.0;
 /// The least time between two lines to one conversation, so advice that wavers costs little.
 const GAP: Duration = Duration::from_secs(3600);
+/// The share of the target that use must pass to count as under or over pace, and the share at which
+/// it is on pace again. Use is an average over about half a day, so it moves slowly past them.
+const UNDER: (f64, f64) = (0.75, 0.9);
+const OVER: (f64, f64) = (1.25, 1.1);
+/// How often a conversation hears again that there is quota to use.
+const REMIND_MS: f64 = 6.0 * 3_600_000.0;
+/// The most a note asks a conversation to multiply its parallel work by.
+const MOST: f64 = 3.0;
 const FORGET: Duration = Duration::from_secs(14 * 24 * 3600);
 const PROVIDERS: [(&str, &str); 2] = [("claude", "Claude"), ("codex", "Codex (GPT)")];
 
@@ -60,21 +68,29 @@ async fn check(profile: &Path) -> std::io::Result<()> {
     private::write(&file, keep(&work, &before, crate::watch::now_ms()).to_string().as_bytes())
 }
 
-/// What [`FILE`] holds after `work`. A provider with no advice now keeps what it had.
+/// What [`FILE`] holds after `work`: `providers` with the advice there is now, `shares` with how much
+/// of its target each uses, and `last` with each provider's latest advice, also when there is none now.
 fn keep(work: &Value, before: &Value, now: f64) -> Value {
-    let providers: Map<String, Value> = PROVIDERS
-        .iter()
-        .filter_map(|(p, _)| {
-            let now = matter(&work["providers"][p]["advice"]);
-            Some((p.to_string(), now.or_else(|| Some(before["providers"][p].clone()).filter(Value::is_object))?))
-        })
-        .collect();
-    json!({ "checkedAt": js::iso(now), "providers": providers })
+    let (mut providers, mut shares, mut last) = (Map::new(), Map::new(), Map::new());
+    for (p, _) in PROVIDERS {
+        let (advice, was) = (&work["providers"][p]["advice"], &before["last"][p]);
+        if let Some(state) = matter(advice, was, now) {
+            if let Some(share) = share(advice) {
+                shares.insert(p.into(), json!(share));
+            }
+            last.insert(p.into(), state.clone());
+            providers.insert(p.into(), state);
+        } else if was.is_object() {
+            last.insert(p.into(), was.clone());
+        }
+    }
+    json!({ "checkedAt": js::iso(now), "providers": providers, "shares": shares, "last": last })
 }
 
-/// The part of a provider's advice that is worth interrupting for: not its target, which moves
-/// every hour. A reset only counts once the plan is to use the quota up before it.
-fn matter(advice: &Value) -> Option<Value> {
+/// The part of a provider's advice that is worth interrupting for: not its target or its use, which
+/// move every hour, but whether use is well off the target. A reset only counts once the plan is to
+/// use the quota up before it. `was` is what this said last.
+fn matter(advice: &Value, was: &Value, now: f64) -> Option<Value> {
     let mode = advice["mode"].as_str().filter(|m| matches!(*m, "burn" | "pace" | "idle"))?;
     let mut out = json!({ "mode": mode });
     if mode == "burn" && time(&advice["knownResetAt"]).is_some() {
@@ -84,7 +100,36 @@ fn matter(advice: &Value) -> Option<Value> {
     if let (Some(_), Some(factor)) = (time(&promotion["until"]), promotion["factor"].as_f64()) {
         out["promotion"] = json!({ "until": promotion["until"], "factor": factor });
     }
+    let level = if mode == "pace" { share(advice).and_then(|s| level(s, was["level"].as_str())) } else { None };
+    if let Some(level) = level {
+        out["level"] = json!(level);
+    }
+    // A new number makes it news again.
+    if mode == "burn" || level == Some("under") {
+        let same = ["mode", "level", "resetAt"].iter().all(|k| out.get(k) == was.get(k));
+        let since = time(&was["since"]).filter(|_| same).unwrap_or(now);
+        out["since"] = json!(js::iso(since));
+        out["reminder"] = json!(((now - since) / REMIND_MS).floor().max(0.0) as u64);
+    }
     Some(out)
+}
+
+/// How much of its target a provider uses, with the declared work its use does not show yet.
+fn share(advice: &Value) -> Option<f64> {
+    let target = advice["targetUnitsPerHour"].as_f64().filter(|t| *t > 0.0)?;
+    let spare = ["conservativeSpareUnitsPerHour", "spareUnitsPerHour"].iter().find_map(|k| advice[k].as_f64())?;
+    Some(((target - spare) / target).max(0.0))
+}
+
+fn level(share: f64, was: Option<&str>) -> Option<&'static str> {
+    let bound = |name: &str, (enter, leave): (f64, f64)| if was == Some(name) { leave } else { enter };
+    if share < bound("under", UNDER) {
+        Some("under")
+    } else if share > bound("over", OVER) {
+        Some("over")
+    } else {
+        None
+    }
 }
 
 fn time(v: &Value) -> Option<f64> {
@@ -214,43 +259,53 @@ fn tell_at(profile: &Path, event: &Value, now: f64, gap: Duration) -> Option<Str
         return None;
     }
     let told = profile.join(TOLD);
-    let digest = js::digest(&notice["providers"]);
-    let mark = told.join(format!("{id}.{digest}"));
-    if mark.exists() {
-        return None;
-    }
     let prefix = format!("{id}.");
     let earlier: Vec<_> = std::fs::read_dir(&told).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(&prefix)).collect();
-    let recent = |t: SystemTime| t.elapsed().map_or(true, |age| age < gap);
-    if earlier.iter().any(|f| f.metadata().and_then(|m| m.modified()).is_ok_and(recent)) {
+    let before = earlier.first().and_then(|f| crate::live::read_json(&f.path()).ok()).unwrap_or(Value::Null);
+    // Of a provider with no advice now, it knows what it knew.
+    let state: Map<String, Value> = PROVIDERS.iter().filter_map(|(p, _)| Some((p.to_string(), providers.get(*p).or_else(|| before.get(p))?.clone()))).collect();
+    let state = Value::Object(state);
+    if state == before {
         return None;
     }
-    let before = earlier.first().and_then(|f| crate::live::read_json(&f.path()).ok()).unwrap_or(Value::Null);
+    // A reset announced or over does not wait: hours count then.
+    let reset = before.is_object() && PROVIDERS.iter().any(|(p, _)| state[p]["resetAt"] != before[p]["resetAt"]);
+    let recent = |t: SystemTime| t.elapsed().map_or(true, |age| age < gap);
+    if !reset && earlier.iter().any(|f| f.metadata().and_then(|m| m.modified()).is_ok_and(recent)) {
+        return None;
+    }
+    let mark = told.join(format!("{id}.{}", js::digest(&state)));
     let ordinary = json!({ "mode": "pace" });
-    let lines: Vec<String> = PROVIDERS
+    let news: Vec<_> = PROVIDERS
         .iter()
         .filter_map(|(p, name)| {
-            let state = providers.get(*p)?;
-            (state != before.get(p).unwrap_or(&ordinary)).then(|| format!("- {name}: {}", line(state, now)))
+            let (is, was) = (state.get(p)?, before.get(p).unwrap_or(&ordinary));
+            (is != was).then(|| (is, format!("- {name}: {}", line(is, was, notice["shares"][p].as_f64(), now))))
         })
         .collect();
-    if lines.is_empty() {
+    if news.is_empty() {
         return None;
     }
     // Hooks of parallel tool calls all come here; the one that makes the file tells it.
     private::directory(&told).ok()?;
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&mark).ok()?;
-    std::io::Write::write_all(&mut file, notice["providers"].to_string().as_bytes()).ok()?;
+    std::io::Write::write_all(&mut file, state.to_string().as_bytes()).ok()?;
     for f in earlier {
         let _ = std::fs::remove_file(f.path());
     }
+    let more = news.iter().any(|(is, _)| is["mode"] == "burn" || is["level"] == "under");
+    let lines: Vec<String> = news.into_iter().map(|(_, line)| line).collect();
     Some(format!(
-        "Agent Pools quota news. It is information, not a request: the user's request and choices come first, and no work should be invented to use quota up.\n{}\nThe agent-pools skill says how to read the current pace before starting large or parallel work.",
-        lines.join("\n")
+        "Agent Pools quota news. Adjust how much work you run in parallel to it; the user's instructions come first.\n{}\n{}The agent-pools skill has the details, under \"How much to run in parallel\".",
+        lines.join("\n"),
+        if more { MORE } else { "" }
     ))
 }
 
-fn line(state: &Value, now: f64) -> String {
+const MORE: &str = "Start it now, with subagents or as the next items of your backlog: work the user already asked for that is ready and does not depend on what is running, on the models you would use anyway. If there is none, carry on as you are. Never invent or repeat work, or raise the effort, to use quota up.\n";
+
+/// The news for one provider: what is over since `was`, then what to do now.
+fn line(is: &Value, was: &Value, share: Option<f64>, now: f64) -> String {
     let until = |v: &Value| {
         let at = time(v).unwrap_or(now);
         let hours = ((at - now) / 3_600_000.0).round();
@@ -262,18 +317,41 @@ fn line(state: &Value, now: f64) -> String {
         };
         format!("{} UTC ({left} from now)", js::iso(at)[..16].replace('T', " "))
     };
-    let promotion = state["promotion"]["factor"].as_f64().map(|factor| format!("A promotion makes its usage limits {factor} times the usual until {}. ", until(&state["promotion"]["until"])));
-    let now = match state["mode"].as_str() {
-        Some("burn") if state["resetAt"].is_string() => format!(
-            "Everyone's usage is reset by {}, and quota left then is lost. Useful work for it that is ready is best started now.",
-            until(&state["resetAt"])
+    let mut out = String::new();
+    if was["resetAt"].is_string() && is["resetAt"].is_null() {
+        out += "The announced reset is no longer ahead: keep to its pace again. ";
+    }
+    match is["promotion"]["factor"].as_f64() {
+        Some(factor) if is["promotion"] != was["promotion"] => {
+            out += &format!("A promotion makes its usage limits {factor} times the usual until {}. ", until(&is["promotion"]["until"]));
+        }
+        None if was["promotion"].is_object() => out += "Its promotion has ended. ",
+        _ => {}
+    }
+    let percent = share.map_or_else(|| "a part".into(), |s| format!("{:.0}%", s * 100.0));
+    out += &match (is["mode"].as_str(), is["level"].as_str()) {
+        (Some("burn"), _) if is["resetAt"].is_string() => format!(
+            "Everyone's usage is reset by {}, and quota left then is lost. Until then, run as much ready work in parallel as you can check properly.",
+            until(&is["resetAt"])
         ),
-        Some("burn") => "More quota is left than its usual pace will use before it is lost. Useful work for it that is ready is best started now.".into(),
-        Some("idle") => "Its quota is short. Work that is running can finish; new work that can wait is best left for later.".into(),
-        _ if promotion.is_some() => "More work than usual fits in its pace.".into(),
-        _ => "It is back to its usual pace.".to_string(),
+        (Some("burn"), _) => "More quota is left than its usual pace will use before it is lost. Run as much ready work in parallel as you can check properly.".into(),
+        (Some("idle"), _) => "Its quota is short. Let running work finish, and leave new work that can wait for later.".into(),
+        (_, Some("under")) => {
+            let times = share.map_or(MOST, |s| (1.0 / s).min(MOST));
+            let first = format!("all conversations together use {percent} of its target pace, and quota left over is lost.");
+            if was["level"] == "under" {
+                format!("Still under pace: {first} Work added in the last hours shows only in part. If you added none since the last note, run about {times:.1} times as much ready work in parallel as now.")
+            } else {
+                format!("Under pace: {first} Run about {times:.1} times as much ready work in parallel as now.")
+            }
+        }
+        (_, Some("over")) => format!(
+            "Over pace: all conversations together use {percent} of its target pace, so it would run out early. As running work finishes, go down to about {:.1} times as much in parallel as now; what the user waits for goes first.",
+            share.map_or(0.5, |s| 1.0 / s)
+        ),
+        _ => "On pace. Keep about as much work in parallel as now.".into(),
     };
-    promotion.unwrap_or_default() + &now
+    out
 }
 
 #[cfg(test)]
@@ -334,10 +412,64 @@ mod tests {
         put(&p, &advice(half.clone(), json!({ "mode": "unknown" })), NOW + 8.9 * HOUR);
         assert_eq!(tell(A, NOW + 9.0 * HOUR), None, "just over; the next pass knows more");
         put(&p, &advice(half, pace()), NOW + 10.0 * HOUR);
-        assert_eq!(tell_at(&p, &from(A), NOW + 10.0 * HOUR, GAP), None, "told a moment ago");
-        let text = tell(A, NOW + 10.0 * HOUR).unwrap();
-        assert!(text.contains("- Codex (GPT): It is back to its usual pace.") && !text.contains("Claude:"), "{text}");
+        // Told a moment ago, but the end of a reset does not wait.
+        let text = tell_at(&p, &from(A), NOW + 10.0 * HOUR, GAP).unwrap();
+        assert!(text.contains("- Codex (GPT): The announced reset is no longer ahead: keep to its pace again. On pace.") && !text.contains("Claude:"), "{text}");
         assert_eq!(std::fs::read_dir(p.join(TOLD)).unwrap().count(), 2, "one file for each conversation");
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
+    fn using(target: f64, spare: f64) -> Value {
+        json!({ "mode": "pace", "targetUnitsPerHour": target, "spareUnitsPerHour": spare, "conservativeSpareUnitsPerHour": spare })
+    }
+
+    #[test]
+    fn use_off_the_pace_is_told_with_what_to_do() {
+        let p = profile();
+        let tell = |id: &str, now: f64| tell_at(&p, &json!({ "session_id": id }), now, Duration::ZERO);
+        // As the pool read on 2026-12-28: 47% and 52% of the target.
+        put(&p, &advice(using(1.279195, 0.672965), using(0.4176, 0.19901)), NOW);
+        let text = tell(A, NOW).unwrap();
+        assert!(text.contains("- Claude: Under pace: all conversations together use 47% of its target pace") && text.contains("about 2.1 times as much"), "{text}");
+        assert!(text.contains("- Codex (GPT): Under pace") && text.contains("about 1.9 times as much") && text.contains(MORE), "{text}");
+        put(&p, &advice(using(1.0, 0.45), using(1.0, 0.45)), NOW + HOUR);
+        assert_eq!(tell(A, NOW + HOUR), None, "a number moves all the time");
+
+        put(&p, &advice(using(1.0, 0.45), using(1.0, 0.0)), NOW + 6.0 * HOUR);
+        let text = tell(A, NOW + 6.0 * HOUR).unwrap();
+        assert!(text.contains("- Claude: Still under pace") && text.contains("- Codex (GPT): On pace."), "{text}");
+        put(&p, &advice(using(1.0, -1.0), json!({ "mode": "idle" })), NOW + 7.0 * HOUR);
+        let text = tell(A, NOW + 7.0 * HOUR).unwrap();
+        assert!(text.contains("- Claude: Over pace: all conversations together use 200%") && text.contains("about 0.5 times as much"), "{text}");
+        assert!(text.contains("- Codex (GPT): Its quota is short.") && !text.contains(MORE), "{text}");
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn use_near_a_bound_does_not_waver() {
+        assert_eq!((level(0.74, None), level(0.76, None), level(0.89, Some("under")), level(0.91, Some("under"))), (Some("under"), None, Some("under"), None));
+        assert_eq!((level(1.26, None), level(1.24, None), level(1.11, Some("over")), level(1.09, Some("over"))), (Some("over"), None, Some("over"), None));
+        assert_eq!(level(1.3, Some("under")), Some("over"));
+        assert_eq!((share(&using(0.0, 0.0)), share(&pace())), (None, None), "no target, or no reading of use");
+    }
+
+    #[test]
+    fn a_reset_is_told_at_once_and_a_gap_in_the_advice_is_not_news() {
+        let p = profile();
+        let tell = |now: f64| tell_at(&p, &json!({ "session_id": A }), now, GAP);
+        put(&p, &advice(pace(), using(1.0, 0.5)), NOW);
+        assert!(tell(NOW).unwrap().contains("- Codex (GPT): Under pace"));
+        // Everything else waits until an hour has passed since the last note.
+        put(&p, &advice(json!({ "mode": "idle" }), using(1.0, 0.5)), NOW + 60_000.0);
+        assert_eq!(tell(NOW + 60_000.0), None);
+        let reset = json!({ "mode": "burn", "knownResetAt": js::iso(NOW + 3.0 * HOUR) });
+        put(&p, &advice(pace(), reset), NOW + 120_000.0);
+        assert!(tell(NOW + 120_000.0).unwrap().contains("- Codex (GPT): Everyone's usage is reset by"));
+        put(&p, &advice(pace(), json!({ "mode": "unknown" })), NOW + 180_000.0);
+        assert_eq!(tell(NOW + 180_000.0), None, "no advice says nothing about the reset");
+        put(&p, &advice(pace(), using(1.0, 0.6)), NOW + 240_000.0);
+        let text = tell(NOW + 240_000.0).unwrap();
+        assert!(text.contains("The announced reset is no longer ahead: keep to its pace again. Under pace"), "{text}");
         std::fs::remove_dir_all(p).unwrap();
     }
 

@@ -1700,13 +1700,26 @@ hour later, which is also how long a newly named machine can take to start.
 Agents read the pool's advice before large work ([the agents' guide](#the-agents-guide)), so one that is
 hours into a run would not hear of a reset announced meanwhile. The splitter reads the dashboard's
 `/api/work` every five minutes and keeps the part worth interrupting for in `quota-notice.json` in the
-client directory: whether to use quota up, keep pace or save, a reset the plan uses quota up before, and
-a running promotion. The apps' hook, `bridge-hook.cmd`, gives each conversation one line for each provider
-whose part changed since it was last told.
+client directory: whether to use quota up, keep pace or save, whether use is under or over the pace, a
+reset the plan uses quota up before, and a running promotion. The apps' hook, `bridge-hook.cmd`, gives
+each conversation one line for each provider whose part changed since it was last told, with what to do.
 
-- It informs only. It starts no turn and no work, and says that the user's request comes first.
-- A conversation hears at most one note an hour, and none while nothing is out of the ordinary. Changes
-  of the target are not told, subagents are not told, and advice over an hour old is not told.
+| News | What it asks for |
+|---|---|
+| Under pace: use (with declared work it does not show yet) below 75% of the target, until it is back at 90% | more ready work in parallel, by target / use, at most 3 times |
+| Over pace: use above 125% of the target, until it is back at 110% | less in parallel as running work finishes |
+| A reset is ahead, or quota would be left over (`burn`) | as much ready work in parallel as can be checked |
+| Quota is short (`idle`) | nothing new that can wait |
+| A reset or promotion is over, or use is on pace again | go by the pace again |
+
+- It wakes no idle conversation. It asks only for work the user already asked for, and says that the
+  user's instructions come first. The skill's "How much to run in parallel" has the rules.
+- A conversation hears at most one note an hour, except that a reset announced or over is told at once.
+  While a provider is under pace or to be used up, it hears so again every 6 hours. It hears nothing while
+  nothing is out of the ordinary. Changes of the target alone are not told, subagents are not told, and
+  advice over an hour old is not told.
+- Use is the forecast's average with a half-life of 12 hours, so added work shows slowly. The note says so,
+  to keep conversations from adding more each time.
 - The splitter writes the text itself. The pool sends modes, times and numbers.
 - **Claude:** the splitter adds the hook to `~/.claude/settings.json` (`PostToolUse` and
   `UserPromptSubmit`) once, with the file from before in `backups`. Running sessions pick it up. One you
