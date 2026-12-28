@@ -29,6 +29,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # A release installs itself on every machine, so nothing untested may become one.
       - name: Test
+        # The runner's own TEMP is a short (8.3) path, which programs answer with the long one.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --locked -p pool-core -p pools-gateway -p pools-shadow
       - name: Build pools-rs.exe
         run: cargo build --release --locked -p pools-shadow --bin pools-rs
