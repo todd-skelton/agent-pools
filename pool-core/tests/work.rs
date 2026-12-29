@@ -489,3 +489,24 @@ fn a_kinds_role_comes_from_its_words() {
         assert_eq!(role_of_kind(kind), role, "{kind}");
     }
 }
+
+/// Usage under a thread that several declarations name cannot say which of them still runs.
+#[test]
+fn an_old_declaration_on_a_shared_thread_stops_counting_as_running() {
+    let at = t("2026-12-06T10:00:00Z");
+    let mut log = Vec::new();
+    for (id, root, start) in [
+        ("old", "thread", "2026-12-04T09:00:00Z"),
+        ("today", "thread", "2026-12-06T01:00:00Z"),
+        ("own-thread", "lane", "2026-12-04T09:00:00Z"),
+    ] {
+        declare(&mut log, json!({ "id": id, "project": "chase-sets", "kind": "lane", "provider": "codex", "rootSid": root }), t(start)).unwrap();
+    }
+    let usage = json!({ "format": "session-usage/v1", "generatedAt": "2026-12-06T09:55:00Z", "from": "2026-11-22T09:55:00Z", "sessions": [
+        session("thread", "thread", "codex", json!(6.0), "2026-12-04T08:00:00Z", "2026-12-06T09:54:00Z"),
+        session("lane", "lane", "codex", json!(1.0), "2026-12-04T09:00:00Z", "2026-12-06T09:54:00Z"),
+    ] });
+    let doc = work::build_advice(None, Some(&usage), &work::declarations(&log), at);
+    let running: Vec<&str> = doc["providers"]["codex"]["running"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(running, ["today", "own-thread"]);
+}

@@ -179,6 +179,11 @@ guess an ambiguous five-hour window, rewrite raw logs, or change value accountin
 Recovered hours without comparable readings are not counted as zero. Below the configured
 observation threshold the demand ratio is unavailable; current weekly supply is independent.
 
+For some minutes around a reset, a provider can answer with the window that just ended after it has
+already answered with the new one. The forecast and the value report take such a reading as that
+window going on: its use is not counted again, and the new window does not end. On 2026-12-28 one
+such answer (34%, 0%, 34%, 0%) had added 6.8 units to Codex demand.
+
 #### Reset and refill guidance
 
 The live forecast adds `providers.<provider>.guidance` (`benefit-guidance/v1`) beside the
@@ -411,7 +416,9 @@ service's other writes: send `Origin: http://127.0.0.1:8318`), an upsert by `id`
 `project`, `kind` and `provider` are required the first time an id is written; `rootSid` can
 follow once the worker's session id is known (the Codex thread id, or the id given to
 `claude --session-id`), and `{ "id": ..., "ended": true }` marks the end. Work without an end,
-update or usage for two hours stops counting as running. Events are appended to
+update or usage for two hours stops counting as running, and work on a root session that several
+declarations name stops a day after its last write whatever the session uses, since that usage may
+be any of theirs. Events are appended to
 `state/work.jsonl`.
 
 Two optional fields say what the work was: `row`, the dispatcher's own number for that kind of task
@@ -532,6 +539,23 @@ gives cache reads no weight), so a regression spends quota without any error: tw
 2026 (desktop Claude Code cloaked, and Codex developer messages moved into the system prompt,
 under the proxy's pool.54 to pool.59 below) were found by hand days later. The Usage page shows
 the hit rates as a "Prompt cache" card, and each alert is an attention item that links to it.
+A new alert is also sent as a notification, once.
+
+Two more things use the same counts, since a break on 2026-12-28 (the new proxy sent Claude requests
+without cache breakpoints for about four hours of traffic) used about a week of one Max 20x account
+and then made the pool look busier than it was:
+
+- **The watch** (`cache::Watch`) judges the last 20 minutes of requests at every ledger drain. A client
+  and model with at least 50 requests that read under 70% of their input from cache, when the last value
+  report had them at 90% or more, is logged as `prompt-cache-broken` and sent as a notification, once
+  until it recovers. This is the check to wait for after changing the proxy. Replayed over the ledger, it
+  tells that break within minutes of the switch.
+- **Broken hours** (`cache.brokenHours`): hours with at least 50 requests in which a provider read under
+  70% from cache while its other hours read 90% or more. The forecast leaves them out of demand
+  (`demand.brokenCacheHours` counts them), as it does hours without quota, because the same work used
+  several times its usual quota then. An hour is left out only once a later one was sound: while a break
+  goes on, its use is real and advice must not ask for more work on top.
+
 ### The design system
 
 The dashboard is drawn with Corten's UI kit (`corten ui`, copied into the app as source) themed

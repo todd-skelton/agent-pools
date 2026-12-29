@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use pool_core::js;
+use pool_core::refresh::Io;
 use pool_core::value::value_config;
 use serde_json::Value;
 
@@ -68,6 +69,17 @@ fn write_atomic(file: &Path, doc: &Value) -> Result<String, String> {
     Ok(text)
 }
 
+/// A cache alert of the report as a notification.
+fn cache_alert(a: &Value) -> (String, String) {
+    let text = |k: &str| a[k].as_str().unwrap_or("?").to_string();
+    let pct = |w: &str| js::finite(a.pointer(&format!("/{w}/hitRate"))).map_or("?".into(), |h| format!("{:.0}%", h * 100.0));
+    (
+        "Agent Pools: prompt cache low".into(),
+        format!("{} from {}: {} of its input was read from the prompt cache in the last hours, {} before that. Uncached prompts use up quota. See Prompt cache on the dashboard's Usage page.",
+            text("model"), text("client"), pct("recent"), pct("baseline")),
+    )
+}
+
 /// `scheduleValueReport`: the first report after `first`, then one `reportIntervalMinutes` (read
 /// from install.json each time) after the last ends, until the app stops.
 pub async fn run(io: std::sync::Arc<super::io::FileIo>, first: Duration, signal: corten::Signal) {
@@ -82,6 +94,11 @@ pub async fn run(io: std::sync::Arc<super::io::FileIo>, first: Duration, signal:
         let built = tokio::task::spawn_blocking(move || write_report(&root, super::io::now_ms())).await;
         let problem = match built {
             Ok(Ok((rows, doc, written))) => {
+                let before = io.memory.value();
+                for a in pool_core::cache::new_alerts(before.as_ref().map(|(d, _)| &**d), &doc) {
+                    let (title, body) = cache_alert(a);
+                    let _ = io.toast(&title, &body).await;
+                }
                 // `/api/value` and `/api/summary` answer from the report as written.
                 io.memory.set_value(doc, written);
                 println!("usage-value: {rows} ledger rows");

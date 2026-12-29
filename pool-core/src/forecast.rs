@@ -103,6 +103,8 @@ macro_rules! forecast_config {
             pub known_resets: Vec<known::KnownReset>,
             /// Usage promotions (`promo`), from the owner's list too.
             pub promotions: Vec<promo::Promotion>,
+            /// Hours a provider's prompt cache was broken, as the value report found them.
+            pub broken_hours: crate::cache::BrokenHours,
         }
 
         /// Numeric settings in `DEFAULTS` order: key, default, upper bound.
@@ -126,7 +128,7 @@ macro_rules! forecast_config {
 
         impl Default for ForecastConfig {
             fn default() -> Self {
-                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into(), known_resets: Vec::new(), promotions: Vec::new() }
+                ForecastConfig { $($field: $default,)* weights: Map::new(), mode: "shadow".into(), known_resets: Vec::new(), promotions: Vec::new(), broken_hours: Default::default() }
             }
         }
     };
@@ -343,10 +345,14 @@ pub struct Replay {
 
 /// `replaySamples(samples, weights)`: consumption increments from an ordered sample stream. A
 /// window that reset (used fell, or resetAt moved by more than the jitter) contributes its
-/// new used value. Claude's weekly all-models bucket is canonicalized here because the upstream
+/// new used value, unless it is the window left just before: around a reset the provider can
+/// still answer with that one, which goes on from its own last reading.
+/// Claude's weekly all-models bucket is canonicalized here because the upstream
 /// array index (`limit:N`) changes when a session bucket is present.
 pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts: &[Value]) -> Replay {
     let mut last = HashMap::new();
+    // The window each stream was in before its current one: its last used and resetAt.
+    let mut left: HashMap<String, (f64, f64)> = HashMap::new();
     let versioned: HashSet<_> = accounts.iter().chain(samples).filter(|v| v.get(FIELD).is_some())
         .filter_map(|v| v["provider"].as_str()).collect();
     let mut out = Replay::default();
@@ -398,9 +404,10 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
         }
         if plan_units.is_none() && provider.and_then(Value::as_str).is_some_and(|p| versioned.contains(p)) {
             last.remove(&key);
+            left.remove(&key);
             continue;
         }
-        let prev = last.insert(key, (used, reset_at, stamped, segment, at));
+        let prev = last.insert(key.clone(), (used, reset_at, stamped, segment, at));
         let provider_s = provider.and_then(Value::as_str).map(str::to_string);
         out.marks.push(Mark {
             at,
@@ -412,7 +419,10 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
         let Some((prev_used, prev_reset, prev_basis, prev_segment, prev_at)) = prev else {
             continue;
         };
-        if segment != prev_segment || !plan_weight::same_basis(prev_basis, stamped) { continue; }
+        if segment != prev_segment || !plan_weight::same_basis(prev_basis, stamped) {
+            left.remove(&key);
+            continue;
+        }
         if let Some(hours) = segment.and_then(|_| provider.and_then(Value::as_str))
             .and_then(|p| out.recovered_hours.get_mut(p)) {
             // These are change-only logs. Include quiet intervening hours between
@@ -422,9 +432,14 @@ pub fn replay_samples(samples: &[Value], weights: &Map<String, Value>, accounts:
             let first = (((prev_at / HOUR).floor() as i64) + 1).min(hour);
             hours.extend(first..=hour);
         }
-        let moved =
-            matches!((reset_at, prev_reset), (Some(r), Some(p)) if (r - p).abs() > RESET_JITTER_MS);
-        let delta = if moved || used < prev_used {
+        let moved = reset_at.zip(prev_reset).filter(|(r, p)| (r - p).abs() > RESET_JITTER_MS);
+        let returned = moved.and_then(|(r, p)| {
+            let was = left.insert(key, (prev_used, p));
+            was.filter(|(_, reset)| (r - reset).abs() <= RESET_JITTER_MS)
+        });
+        let delta = if let Some((was_used, _)) = returned {
+            used - was_used
+        } else if moved.is_some() || used < prev_used {
             used
         } else {
             used - prev_used
@@ -2085,6 +2100,14 @@ fn forecast_class(
             }
         }
     }
+    // What the same work used while its prompts were not read from cache says nothing about
+    // what it uses otherwise.
+    let mut broken_cache_hours = 0;
+    for h in config.broken_hours.get(provider).into_iter().flatten() {
+        if (*h as f64) >= end - config.lookback_hours && (*h as f64) < end && excluded.insert(*h) {
+            broken_cache_hours += 1;
+        }
+    }
     let mut demand = demand_rate(
         &events,
         &excluded,
@@ -2305,6 +2328,9 @@ fn forecast_class(
     );
     if reconstructed_hours > 0 {
         out.get_mut("demand").unwrap()["reconstructedHours"] = json!(reconstructed_hours);
+    }
+    if broken_cache_hours > 0 {
+        out.get_mut("demand").unwrap()["brokenCacheHours"] = json!(broken_cache_hours);
     }
     out.insert(
         "projection".into(),

@@ -669,11 +669,14 @@ pub struct QuotaIncrements {
 
 /// `quotaIncrements(stream)`: rises of an account's weekly used percentage against the
 /// window's high-water mark; a moved reset date ends a window, a drop of five points or more
-/// is a refill.
+/// is a refill. Around a reset the provider can still answer with the window that just ended:
+/// such a reading goes on with that window, and neither counts its use again nor ends the new one.
 pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
     let mut out = QuotaIncrements::default();
     let mut prev: Option<Reading> = None;
     let mut high = 0.0;
+    // The window before the current one: its last reading and high-water mark.
+    let mut left: Option<(Reading, f64)> = None;
     for o in stream {
         if !o.at.is_finite() || !o.used.is_finite() {
             continue;
@@ -684,7 +687,15 @@ pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
                 && (o.reset_at - p.reset_at).abs() > RESET_JITTER_MS;
             // A plan that changes window length (weekly to 30-day) ends the old window.
             let resized = o.seconds.is_finite() && p.seconds.is_finite() && o.seconds != p.seconds;
-            if moved || resized {
+            let returned = left.filter(|(l, _)| moved && !resized && (o.reset_at - l.reset_at).abs() <= RESET_JITTER_MS);
+            if let Some((_, was)) = returned {
+                left = Some((p, high));
+                high = was;
+                if o.used > high {
+                    out.increments.push(Increment { at: o.at, percent: o.used - high, seconds: o.seconds });
+                    high = o.used;
+                }
+            } else if moved || resized {
                 out.window_ends.push(WindowEnd {
                     at: o.at,
                     last_used: high,
@@ -692,6 +703,7 @@ pub fn quota_increments(stream: &[Reading]) -> QuotaIncrements {
                     early: p.reset_at.is_finite() && o.at < p.reset_at - RESET_JITTER_MS,
                     seconds: p.seconds,
                 });
+                left = Some((p, high));
                 high = o.used;
             } else if o.used <= high - REFILL_MIN_DROP {
                 out.refills.push(Refill {
