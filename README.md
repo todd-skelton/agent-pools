@@ -1203,6 +1203,11 @@ canary and token-refresh ownership checks pass.
    3000 px, as a dense PNG sheet can be: pool.62 passed it on, and every later turn of the Codex
    thread got 400, compaction included. It is re-encoded at its size, as JPEG on white when PNG
    stays too large. An image that cannot be fitted is replaced by a note to the model.
+   Since 2026-12-29 a thread whose images are together too large for one request goes on. The Rust
+   proxy had refused every body over 100 MiB with 413, compaction's too, so such a thread was stuck
+   (the Go proxy had no limit). It now takes 512 MiB, as OpenAI does. For Claude, which refuses more
+   than 128 MB, the oldest images of a Codex thread are replaced by notes, in steps of 40 MiB so that
+   most turns keep the prompt cache.
 2. `Build-Pool-Proxy.ps1 -Version <v>` runs the `pool-proxy` test gate and release build.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version <v>` builds and installs the pool
    binaries without changing the running proxy. Add `-Cutover -CanarySha256 <hash>` only after the

@@ -24,9 +24,9 @@ const SECRET: &str = "fixture-secret-value";
 const OPUS: &str = "claude-opus-5-5";
 const LOCAL: [u8; 4] = [127, 0, 0, 1];
 
-/// Keeps each request's URL and refuses it as malformed, which ends the call at once.
+/// Keeps each request's URL and body size and refuses it as malformed, which ends the call at once.
 #[derive(Clone, Default)]
-struct Refusing(Arc<Mutex<Vec<String>>>);
+struct Refusing(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<usize>>>);
 
 struct Refusal(Option<Vec<u8>>);
 
@@ -37,6 +37,7 @@ impl Transport for Refusing {
         &self,
         request: UpstreamRequest,
     ) -> Result<UpstreamResponse<Refusal>, TransportError> {
+        self.1.lock().unwrap().push(request.body.len());
         self.0.lock().unwrap().push(request.url);
         let body = json!({"error": {"type": "invalid_request_error", "message": "refused by the fixture"}});
         let body = Refusal(Some(body.to_string().into_bytes()));
@@ -652,6 +653,28 @@ async fn a_served_connection_is_known_to_be_local() {
         .unwrap();
     assert_eq!(health.status(), 200);
     server.abort();
+}
+
+/// Codex sends every image of a thread again each turn.
+#[tokio::test]
+async fn a_thread_with_more_images_than_claude_takes_still_reaches_it() {
+    let pool = Pool::new();
+    let client = pool.app(KEY).test();
+    let image = format!("data:image/png;base64,{}", "A".repeat(8 << 20));
+    let parts = vec![json!({"type": "input_image", "image_url": image}); 17];
+    let body = json!({"model": OPUS, "stream": true, "input": [{"type": "message", "role": "user", "content": parts}]});
+    let body = body.to_string();
+    assert!(body.len() > 128_000_000);
+    let answer = client
+        .call(Method::POST, &v1::Responses)
+        .header(header::AUTHORIZATION, &bearer(CLIENT))
+        .body("application/json", body)
+        .await;
+    // The fixture's refusal, and not the proxy's own.
+    assert_eq!(answer.status(), 400, "{}", answer.text());
+    let sent = pool.sent.1.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!((50_000_000..128_000_000).contains(&sent[0]), "{}", sent[0]);
 }
 
 #[tokio::test]
