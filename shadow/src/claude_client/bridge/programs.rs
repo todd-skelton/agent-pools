@@ -45,6 +45,19 @@ fn copy(app: &str, home: &Path, roaming: &Path, local: &Path) -> Option<PathBuf>
         .map(|(_, file)| file)
 }
 
+/// The command for `app` as its own installer or a package manager put it, not a desktop app's copy.
+pub(in crate::claude_client) fn installed(app: &str) -> Option<PathBuf> {
+    let file = format!("{app}{}", std::env::consts::EXE_SUFFIX);
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let own = match (cfg!(windows), app) {
+        (true, "codex") => folder("LOCALAPPDATA").join("Programs/OpenAI/Codex/bin"),
+        (true, _) => folder("USERPROFILE").join(".local/bin"),
+        _ => folder("HOME").join(".local/bin"),
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::iter::once(own).chain(std::env::split_paths(&path)).map(|dir| dir.join(&file)).find(|f| f.is_absolute() && f.is_file())
+}
+
 fn folders(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_dir()).collect()
 }
