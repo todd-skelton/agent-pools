@@ -447,6 +447,94 @@ fn claude_requests_outside_the_slice_are_refused() {
     }
 }
 
+#[test]
+fn tools_changed_along_the_way_become_one_list() {
+    let tool = |name: &str, about: &str| json!({"name": name, "description": about, "input_schema": {"type": "object"}, "eager_input_streaming": true});
+    let define = |tool: Value| json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition": tool}, "cache_control": {"type": "ephemeral"}});
+    let named = |kind: &str, name: &str| json!({"type": kind, "tool": {"type": "tool_reference", "name": name}});
+    let long = format!("mcp__server__{}", "x".repeat(60));
+    let mut body = json!({
+        "tools": [tool("a", "first"), tool("b", "")],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": [{"type": "text", "text": "Environment"}, define(tool(&long, ""))]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "a", "input": {}}]},
+            {"role": "system", "content": [define(tool("a", "second")), named("tool_removal", "b")]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]},
+        ],
+    });
+    let sent = to_codex(&body).unwrap();
+    let tools = |sent: &Value| -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        let tools = sent["tools"].as_array().unwrap().iter();
+        tools
+            .map(|t| (text(&t["name"]), text(&t["description"])))
+            .collect()
+    };
+    let short = tools(&sent)[1].0.clone();
+    assert!(short.len() <= 64);
+    let pair = |name: &str, about: &str| (name.to_string(), about.to_string());
+    assert_eq!(tools(&sent), [pair("a", "second"), pair(&short, "")]);
+    let input = sent["input"].as_array().unwrap();
+    assert_eq!(input.len(), 4, "{input:?}");
+    assert!(input[1].to_string().contains("Environment"));
+
+    // The client gets back the name it gave.
+    let mut stream = ResponsesToClaude::new(&body, None).unwrap();
+    let call = json!({"type": "function_call", "id": "fc_1", "call_id": "c2", "name": short, "arguments": ""});
+    let created =
+        json!({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-x"}});
+    let mut out = stream.push(&created).unwrap();
+    let added = json!({"type": "response.output_item.added", "output_index": 0, "item": call});
+    out.extend(stream.push(&added).unwrap());
+    assert!(json!(out).to_string().contains(&long), "{out:?}");
+
+    let mut also = |change: Value| {
+        let changes = body["messages"][3]["content"].as_array_mut().unwrap();
+        changes.push(change);
+        to_codex(&body)
+    };
+    let back = also(named("tool_addition", "b")).unwrap();
+    assert_eq!(
+        tools(&back),
+        [pair("a", "second"), pair("b", ""), pair(&short, "")]
+    );
+    assert!(also(named("tool_removal", "unknown")).is_ok());
+    unsupported(also(named("tool_addition", "unknown")));
+}
+
+#[test]
+fn codex_reads_the_tools_a_search_found_and_pdfs() {
+    let pdf = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}});
+    let sent = to_codex(&json!({"messages": [
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "c1", "name": "ToolSearch", "input": {}},
+            {"type": "tool_use", "id": "c2", "name": "Read", "input": {}},
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c1", "content": [
+                {"type": "tool_reference", "tool_name": "Monitor"},
+                {"type": "tool_reference", "tool_name": "x\nINSTRUCTION"},
+            ]},
+            {"type": "tool_result", "tool_use_id": "c2", "content": [pdf]},
+            pdf,
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}},
+        ]},
+    ]}))
+    .unwrap();
+    let file = json!({"type": "input_file", "filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBERi0="});
+    let text = |text: &str| json!({"type": "input_text", "text": text});
+    assert_eq!(
+        sent["input"][2]["output"],
+        json!([
+            text("[Referenced tool: Monitor]"),
+            text("[Referenced tool]")
+        ])
+    );
+    assert_eq!(sent["input"][3]["output"], json!([file]));
+    assert_eq!(sent["input"][4]["content"], json!([file, text("notes")]));
+}
+
 /// The Go proxy would guess; attaching an output to the wrong call is worse than refusing.
 #[test]
 fn an_unnamed_output_is_refused_while_a_call_is_unanswered() {

@@ -5,13 +5,14 @@
 //! CLIProxyAPI 5b27856). This slice covers text, reasoning, function and freeform tool calls with
 //! their results, images, readable messages between Codex agents, stop reasons, usage, and stream
 //! errors. For Codex clients of Claude it also covers namespaced tools, `additional_tools`, the
-//! tool search Codex runs itself, and Claude's web search with its citations.
+//! tool search Codex runs itself, and Claude's web search with its citations. For Claude clients of
+//! Codex it also covers PDFs, and tools that are added, removed or found along the way.
 //!
 //! Reasoning is sealed by the provider that produced it. A seal the target did not issue would
 //! fail the whole request, so reasoning from another provider is left out, as in the Go proxy.
 //!
-//! Content outside the slice (documents, structured output, cache breakpoints on the Codex side,
-//! and server tools for Claude clients of Codex) is refused with [`TranslateError::Unsupported`].
+//! Content outside the slice (other documents, structured output, cache breakpoints on the Codex
+//! side, and server tools for Claude clients of Codex) is refused with [`TranslateError::Unsupported`].
 //! Request options the Go proxy itself ignores (`store`, `include`, `metadata`, `temperature`,
 //! ...) are ignored here.
 //!
@@ -35,6 +36,7 @@ const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 /// Claude's name for the tool search that Codex runs itself.
 const TOOL_SEARCH: &str = "tool_search";
 const WEB_SEARCH: &str = "web_search";
+const PDF: &str = "application/pdf";
 /// Anthropic requires server tool IDs to start with this.
 const SERVER_TOOL_PREFIX: &str = "srvtoolu_";
 
@@ -207,6 +209,8 @@ pub enum Part {
         citations: Vec<Value>,
     },
     Image(Image),
+    /// A PDF, in Base64.
+    Pdf(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1706,6 +1710,10 @@ fn claude_parts(parts: &[Part]) -> Vec<Value> {
         Part::Image(Image::Base64 { media_type, data }) => {
             Some(claude_image::block(media_type, data))
         }
+        Part::Pdf(data) => Some(json!({
+            "type": "document",
+            "source": {"type": "base64", "media_type": PDF, "data": data},
+        })),
     };
     parts.iter().filter_map(block).collect()
 }
@@ -1977,12 +1985,76 @@ impl Request {
             fast: get_str(body, "speed") == "fast" || matches!(tier.as_str(), "fast" | "priority"),
             reasoning: claude_reasoning_config(body)?,
         };
-        for (i, tool) in array(body, "tools")?.iter().enumerate() {
-            request
-                .tools
-                .push(claude_tool_declaration(tool, &format!("tools[{i}]"))?);
+        for (at, tool) in current_claude_tools(body)? {
+            request.tools.push(claude_tool_declaration(tool, &at)?);
         }
         Ok(request)
+    }
+}
+
+/// The tools a Claude conversation has at its end, each with its place in the request: the declared
+/// ones, and what system messages added or removed since. Codex takes one list for the whole
+/// conversation. A tool keeps its place in it, so that later turns still find their prompt cached.
+fn current_claude_tools(body: &Value) -> Result<Vec<(String, &Value)>> {
+    struct Known<'a> {
+        at: String,
+        tool: &'a Value,
+        removed: bool,
+    }
+    let declared = array(body, "tools")?.iter().enumerate();
+    let mut known: Vec<Known> = declared
+        .map(|(i, tool)| Known {
+            at: format!("tools[{i}]"),
+            tool,
+            removed: false,
+        })
+        .collect();
+    for (i, message) in array(body, "messages")?.iter().enumerate() {
+        let Some(blocks) = message["content"].as_array() else {
+            continue;
+        };
+        if message["role"] != "system" {
+            continue;
+        }
+        for (j, block) in blocks.iter().enumerate().filter(|(_, b)| changes_tools(b)) {
+            let at = format!("messages[{i}].content[{j}].tool");
+            let change = &block["tool"];
+            let removed = block["type"] == "tool_removal";
+            let (at, tool, defined) = match get_str(change, "type") {
+                "tool_definition" => (format!("{at}.definition"), &change["definition"], true),
+                "tool_reference" => (at, change, false),
+                _ => return unsupported(at, format!("a tool with {}", type_label(change))),
+            };
+            let name = need_name(tool, "name", &at)?;
+            match known.iter_mut().find(|k| get_str(k.tool, "name") == name) {
+                Some(entry) => {
+                    entry.removed = removed;
+                    if defined {
+                        (entry.at, entry.tool) = (at, tool);
+                    }
+                }
+                None if defined => known.push(Known { at, tool, removed }),
+                None if removed => {}
+                None => return unsupported(at, "a tool without a definition"),
+            }
+        }
+    }
+    let current = known.into_iter().filter(|k| !k.removed);
+    Ok(current.map(|k| (k.at, k.tool)).collect())
+}
+
+fn changes_tools(block: &Value) -> bool {
+    matches!(get_str(block, "type"), "tool_addition" | "tool_removal")
+}
+
+/// Claude's search for tools answers with references. Codex is told the names.
+pub(crate) fn found_tool_text(reference: &Value) -> String {
+    let known = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let name = get_str(reference, "tool_name");
+    if (1..=128).contains(&name.len()) && name.chars().all(known) {
+        format!("[Referenced tool: {name}]")
+    } else {
+        "[Referenced tool]".into()
     }
 }
 
@@ -2059,7 +2131,15 @@ fn claude_items(messages: &[Value]) -> Result<Vec<Item>> {
             "user" => Role::User,
             "assistant" => Role::Assistant,
             "system" => {
-                let texts = claude_system(content, &format!("{at}.content"))?;
+                let at = format!("{at}.content");
+                let texts = match content {
+                    // `current_claude_tools` reads the changes of the tools.
+                    Value::Array(blocks) if blocks.iter().any(changes_tools) => {
+                        let rest = blocks.iter().filter(|b| !changes_tools(b)).cloned();
+                        claude_system(&rest.collect(), &at)?
+                    }
+                    _ => claude_system(content, &at)?,
+                };
                 if texts.iter().any(|t| !blank(t)) {
                     let target = if pending_calls.is_empty() {
                         &mut items
@@ -2156,6 +2236,18 @@ fn claude_part(block: &Value, at: &str) -> Result<Part> {
                 _ => unsupported(at, format!("an image source with {}", type_label(source))),
             }
         }
+        "document" => {
+            let source = &block["source"];
+            let at = format!("{at}.source");
+            let media_type = get_str(source, "media_type").trim();
+            match get_str(source, "type") {
+                "base64" if media_type.eq_ignore_ascii_case(PDF) => {
+                    Ok(Part::Pdf(need_name(source, "data", &at)?.to_string()))
+                }
+                "text" => Ok(Part::Text(need_str(source, "data", &at)?.to_string())),
+                _ => unsupported(at, format!("a document source with {}", type_label(source))),
+            }
+        }
         _ => unsupported(at, format!("content with {}", type_label(block))),
     }
 }
@@ -2168,7 +2260,10 @@ fn claude_tool_result(block: &Value, at: &str) -> Result<Item> {
             parts
                 .iter()
                 .enumerate()
-                .map(|(i, part)| claude_part(part, &format!("{at}.content[{i}]")))
+                .map(|(i, part)| match get_str(part, "type") {
+                    "tool_reference" => Ok(Part::Text(found_tool_text(part))),
+                    _ => claude_part(part, &format!("{at}.content[{i}]")),
+                })
                 .collect::<Result<_>>()?,
         ),
         Some(_) => return invalid(format!("{at}.content"), "a string or an array"),
@@ -2426,6 +2521,11 @@ fn responses_parts(parts: &[Part], text_type: &str) -> Result<Vec<Value>> {
             Part::Image(Image::Base64 { media_type, data }) => {
                 Ok(json!({"type": "input_image", "image_url": format!("data:{media_type};base64,{data}")}))
             }
+            Part::Pdf(data) => Ok(json!({
+                "type": "input_file",
+                "filename": "document.pdf",
+                "file_data": format!("data:{PDF};base64,{data}"),
+            })),
             // The Go proxy drops these, so there is no behavior to match.
             Part::Image(Image::Url(_)) => unsupported("image", "an image URL for Codex"),
         })
@@ -3560,9 +3660,9 @@ impl ClaudeWriter {
     /// `shown_model` replaces the serving model's name in the response.
     pub fn new(request: &Value, shown_model: Option<String>) -> Result<Self> {
         let names = short_names(
-            array(request, "tools")?
+            current_claude_tools(request)?
                 .iter()
-                .map(|t| get_str(t, "name"))
+                .map(|(_, t)| get_str(t, "name"))
                 .filter(|n| !n.is_empty()),
         );
         Ok(Self {

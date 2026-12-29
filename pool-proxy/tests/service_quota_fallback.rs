@@ -771,6 +771,26 @@ fn tools_and_reminders_are_as_they_are_now() {
 }
 
 #[test]
+fn a_tool_that_a_search_loaded_can_be_called() {
+    let deferred = |name: &str| {
+        let mut tool = tool(name);
+        tool["defer_loading"] = json!(true);
+        tool
+    };
+    let mut request = history();
+    request["tools"] = json!([
+        tool("run"),
+        deferred("mcp__svc__lookup"),
+        deferred("unused")
+    ]);
+    let added = json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition": tool("new")}});
+    let messages = request["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "system", "content": [added]}));
+    let sent = handed_over(&request).unwrap();
+    assert_eq!(tool_names(&sent), ["run", "mcp__svc__lookup", "new"]);
+}
+
+#[test]
 fn claudes_advisor_stays_behind_unless_it_is_required() {
     let mut request = claude_request(OPUS, "high");
     request["tools"] = json!([tool("read"), {"type": "advisor_20260301", "name": "advisor", "model": "m", "defer_loading": true}]);

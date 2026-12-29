@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 use super::{has_tool_changes, identity, ApiError, Call, Failed, Operation, Protocol};
 use super::{Service, Transport};
 use crate::account_runtime::Millis;
+use crate::translation::found_tool_text;
 
 /// A quota that is back sooner is waited for, as an outage is.
 pub(super) const PATIENCE: Millis = 60 * 1000;
@@ -325,7 +326,7 @@ fn visible_history(fields: &mut Map<String, Value>) -> Result<bool, String> {
                     }
                     return Ok(false);
                 }
-                "tool_result" => name_found_tools(block),
+                "tool_result" => name_found_tools(block, &mut catalog),
                 _ => {}
             }
             Ok(!is_thinking(block))
@@ -396,24 +397,15 @@ fn is_thinking(block: &Value) -> bool {
     block["type"] == "thinking" || block["type"] == "redacted_thinking"
 }
 
-/// Claude's search for tools answers with references. GPT is told their names.
-fn name_found_tools(result: &mut Value) {
+/// Claude's search for tools answers with references. GPT is told their names, and can call them.
+fn name_found_tools(result: &mut Value, catalog: &mut Catalog) {
     let Some(Value::Array(parts)) = result.get_mut("content") else {
         return;
     };
     for part in parts.iter_mut().filter(|p| p["type"] == "tool_reference") {
-        let name = part["tool_name"].as_str().filter(|name| is_plain(name));
-        let text = match name {
-            Some(name) => format!("[Referenced tool: {name}]"),
-            None => "[Referenced tool]".into(),
-        };
-        *part = json!({"type": "text", "text": text});
+        catalog.found(part["tool_name"].as_str().unwrap_or_default());
+        *part = json!({"type": "text", "text": found_tool_text(part)});
     }
-}
-
-fn is_plain(name: &str) -> bool {
-    let known = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    (1..=128).contains(&name.len()) && name.chars().all(known)
 }
 
 /// The client's tools, which system messages can add and remove along the way.
@@ -466,6 +458,13 @@ impl Catalog {
             self.tools[at].definition = Some(definition.clone());
         }
         Ok(())
+    }
+
+    /// A search loaded the tool, which had been declared for later.
+    fn found(&mut self, name: &str) {
+        if let Some(tool) = self.tools.iter_mut().find(|tool| tool.name == name) {
+            tool.active = true;
+        }
     }
 
     /// The tools as they are at the end; `None` when none was added or removed.
