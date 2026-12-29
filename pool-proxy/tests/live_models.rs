@@ -446,6 +446,11 @@ async fn each_account_gets_its_own_list_and_a_new_one_is_read_at_once() {
     pool.write("b.json", account("claude", "b"));
     until("b is served", || pool.offers("b.json") == [OPUS, SONNET]).await;
     assert_eq!(pool.offers("a.json"), [OPUS]);
+    // A list is served a moment before the listing tells of it.
+    until("b is listed", || {
+        pool.status("b.json")["source"] == "live"
+    })
+    .await;
     assert_eq!(
         pool.status("b.json"),
         json!({
