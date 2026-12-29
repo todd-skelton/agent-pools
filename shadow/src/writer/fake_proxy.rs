@@ -25,12 +25,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use corten::axum::{
-    self, Json as AxumJson, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    routing::{get, patch, post},
+use corten::extract::{FromRequestParts, bytes_up_to};
+use corten::http::{
+    Body, HeaderMap, HeaderValue, IntoResponse, Request, Response, StatusCode, header,
 };
+use corten::upgrade::Upgrade;
+use corten::{App, Next};
 use futures_util::{SinkExt, StreamExt};
 use pool_core::js;
 use serde_json::{Map, Value, json};
@@ -43,6 +43,7 @@ const CLAUDE_PROFILE: &str = "https://api.anthropic.com/api/oauth/profile";
 const DRIFT_PER_HOUR: f64 = 2.0;
 /// The proxy keeps a usage record this long for the ledger to read (`redis-usage-queue-retention-seconds`).
 const QUEUE_RETENTION_MS: f64 = 60_000.0;
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
 struct Fake {
     root: PathBuf,
@@ -75,23 +76,114 @@ pub async fn start(root: PathBuf, key: String, client_key: Option<String>) -> st
     let url = format!("http://{}", listener.local_addr()?);
     let app = app(root, key, client_key);
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = corten::serve_on(vec![listener], app).await;
     });
     Ok(url)
 }
 
 /// Serves the stand-in on `listener` until the process ends: a rehearsal's proxy, as its own
 /// process (`live::rehearsal::stand_in`).
-pub async fn serve(listener: tokio::net::TcpListener, root: PathBuf, key: String, client_key: Option<String>) -> std::io::Result<()> {
-    axum::serve(listener, app(root, key, client_key)).await
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    root: PathBuf,
+    key: String,
+    client_key: Option<String>,
+) -> std::io::Result<()> {
+    corten::serve_on(vec![listener], app(root, key, client_key)).await
 }
 
 /// The proxy's `/healthz`: up, with no lock taken and nothing called upstream.
-async fn healthz() -> AxumJson<Value> {
-    AxumJson(json!({ "status": "ok" }))
+fn healthz() -> Json {
+    Json(json!({ "status": "ok" }))
 }
 
-fn app(root: PathBuf, key: String, client_key: Option<String>) -> Router {
+struct Json(Value);
+
+impl IntoResponse for Json {
+    fn into_response(self) -> Response {
+        let mut res = Response::new(Body::from(self.0.to_string()));
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        res
+    }
+}
+
+/// Answers every request itself: the proxy's paths, on whatever name it is asked by.
+struct StandIn(Shared);
+
+impl corten::Middleware for StandIn {
+    async fn call(&self, req: Request, _next: impl Next) -> Response {
+        let f = self.0.clone();
+        if req.method() == "GET" && req.uri().path() == "/v1/responses" {
+            return responses_socket(f, req).await;
+        }
+        let (parts, body) = req.into_parts();
+        let Ok(Some(body)) = bytes_up_to(body, MAX_BODY).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let (path, headers) = (parts.uri.path(), parts.headers);
+        let posted = || serde_json::from_slice::<Value>(&body).map_err(|_| StatusCode::BAD_REQUEST);
+        match (parts.method.as_str(), path) {
+            ("GET", "/healthz") => healthz().into_response(),
+            ("GET", "/v0/management/auth-files") => auth_files(f, headers).await.into_response(),
+            ("PATCH", "/v0/management/auth-files/fields") => {
+                fields(f, headers, posted()).await.into_response()
+            }
+            ("POST", "/v0/management/api-call") => {
+                api_call(f, headers, posted()).await.into_response()
+            }
+            ("POST", "/v0/management/recover-quota") => {
+                recover_quota(f, headers, posted()).await.into_response()
+            }
+            ("GET", "/v0/management/client-versions") => {
+                client_versions(f, headers).await.into_response()
+            }
+            ("POST", "/v0/management/oauth-callback") => {
+                oauth_callback(f, headers, posted()).await.into_response()
+            }
+            ("GET", "/v0/management/outage-holds") => {
+                outage_holds(f, headers).await.into_response()
+            }
+            ("GET", "/v0/management/usage-queue") => usage_queue(f, headers, parts.uri.query())
+                .await
+                .into_response(),
+            ("POST", "/v0/management/live-models/refresh") => {
+                live_models_refresh(f, headers).await.into_response()
+            }
+            (
+                "POST",
+                "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/responses"
+                | "/v1/responses/compact"
+                | "/v1/chat/completions",
+            ) => inference(f, path, headers, &body).await,
+            ("GET", "/v1/models") => models(f, None, headers).await,
+            (method, path) => {
+                if let Some(id) = path.strip_prefix("/v1/models/").filter(|_| method == "GET") {
+                    return models(f, Some(id), headers).await;
+                }
+                match (
+                    method,
+                    path.strip_prefix("/v0/management/")
+                        .filter(|e| !e.is_empty() && !e.contains('/')),
+                ) {
+                    ("GET", Some(endpoint)) => {
+                        other_get(f, headers, endpoint).await.into_response()
+                    }
+                    ("POST", Some(endpoint)) => {
+                        other_post(f, headers, endpoint).await.into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }
+}
+
+fn app(root: PathBuf, key: String, client_key: Option<String>) -> App<StandIn> {
     let state = std::fs::read_to_string(root.join("state/pool-state.json")).unwrap_or_default();
     let state: Value = serde_json::from_str(state.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
     let accounts = js::values(state.get("accounts")).into_iter().cloned().collect();
@@ -112,26 +204,10 @@ fn app(root: PathBuf, key: String, client_key: Option<String>) -> Router {
         lists_at: Mutex::new(started),
         zone: crate::dash::fmt::Zone::from_env(),
     });
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v0/management/auth-files", get(auth_files))
-        .route("/v0/management/auth-files/fields", patch(fields))
-        .route("/v0/management/api-call", post(api_call))
-        .route("/v0/management/recover-quota", post(recover_quota))
-        .route("/v0/management/client-versions", get(client_versions))
-        .route("/v0/management/oauth-callback", post(oauth_callback))
-        .route("/v0/management/outage-holds", get(outage_holds))
-        .route("/v0/management/usage-queue", get(usage_queue))
-        .route("/v0/management/live-models/refresh", post(live_models_refresh))
-        .route("/v0/management/{endpoint}", get(other_get).post(other_post))
-        .route("/v1/messages", post(inference))
-        .route("/v1/messages/count_tokens", post(inference))
-        .route("/v1/responses", post(inference).get(responses_socket))
-        .route("/v1/responses/compact", post(inference))
-        .route("/v1/chat/completions", post(inference))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{id}", get(models))
-        .with_state(fake)
+    App::new(corten::Routes::new())
+        .policy(corten::security::Policy::new().any_host())
+        .deadline(None)
+        .middleware(StandIn(fake))
 }
 
 impl Fake {
@@ -186,7 +262,7 @@ impl Fake {
         let local: String = js::iso(now + f64::from(self.zone.offset_hours(now)) * 3_600_000.0).chars().take(19).collect::<String>().replacen('T', " ", 1);
         let id: String = uuid::Uuid::new_v4().simple().to_string().chars().take(8).collect();
         let text = format!(
-            "[{local}] [{id}] [info ] [selector.go:1107] session-affinity: cache miss, new binding | session=stand-in auth={account} provider={provider} model={model}\n[{local}] [{id}] [info ] [gin_logger.go:103] 200 |        0.010s |       127.0.0.1 | POST    \"{path}\"\n"
+            "[{local}] [{id}] [info ] [selector.rs:1] session-affinity: selected account | session=stand-in auth={account} provider={provider} model={model}\n[{local}] [{id}] [info ] [gin_logger.rs:1] 200 |        0.010s |       127.0.0.1 | POST    \"{path}\"\n"
         );
         let _ = std::fs::create_dir_all(self.root.join("logs"));
         let _guard = self.log_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -426,15 +502,22 @@ fn reply(status: u16, body: Value) -> Value {
     json!({ "status_code": status, "body": body.to_string() })
 }
 
-async fn auth_files(State(f): State<Shared>, headers: HeaderMap) -> Result<AxumJson<Value>, StatusCode> {
+async fn auth_files(f: Shared, headers: HeaderMap) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     f.log("auth-files", &Value::Null);
-    Ok(AxumJson(json!({ "files": f.accounts.iter().map(|a| f.file(a)).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "files": f.accounts.iter().map(|a| f.file(a)).collect::<Vec<_>>() }),
+    ))
 }
 
-async fn fields(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): AxumJson<Value>) -> Result<AxumJson<Value>, StatusCode> {
+async fn fields(
+    f: Shared,
+    headers: HeaderMap,
+    body: Result<Value, StatusCode>,
+) -> Result<Json, StatusCode> {
+    let body = body?;
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -444,17 +527,22 @@ async fn fields(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): Axu
     {
         f.priorities.lock().unwrap().insert(js::to_string(a.get("id")), p.clone());
     }
-    Ok(AxumJson(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true })))
 }
 
-async fn api_call(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): AxumJson<Value>) -> Result<AxumJson<Value>, StatusCode> {
+async fn api_call(
+    f: Shared,
+    headers: HeaderMap,
+    body: Result<Value, StatusCode>,
+) -> Result<Json, StatusCode> {
+    let body = body?;
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     f.log("api-call", &json!({ "auth_index": body.get("auth_index"), "method": body.get("method"), "url": body.get("url"), "data": body.get("data") }));
     let url = js::to_string(body.get("url"));
     let Some(a) = f.account(&js::to_string(body.get("auth_index"))) else {
-        return Ok(AxumJson(reply(404, json!({ "error": "unknown auth_index" }))));
+        return Ok(Json(reply(404, json!({ "error": "unknown auth_index" }))));
     };
     let answer = if url == CODEX_USAGE {
         reply(200, f.codex_usage(a))
@@ -484,59 +572,80 @@ async fn api_call(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): A
     } else {
         reply(404, json!({ "error": "not served by the stand-in" }))
     };
-    Ok(AxumJson(answer))
+    Ok(Json(answer))
 }
 
-async fn recover_quota(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): AxumJson<Value>) -> Result<AxumJson<Value>, StatusCode> {
+async fn recover_quota(
+    f: Shared,
+    headers: HeaderMap,
+    body: Result<Value, StatusCode>,
+) -> Result<Json, StatusCode> {
+    let body = body?;
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     f.log("recover-quota", &body);
-    Ok(AxumJson(json!({ "changed": false, "routing": { "status": "ready", "quota_blocked": false } })))
+    Ok(Json(
+        json!({ "changed": false, "routing": { "status": "ready", "quota_blocked": false } }),
+    ))
 }
 
-async fn client_versions(State(f): State<Shared>, headers: HeaderMap) -> Result<AxumJson<Value>, StatusCode> {
+async fn client_versions(f: Shared, headers: HeaderMap) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(AxumJson(json!({ "clients": { "codex": { "effective": "0.162.1" }, "claude-code": { "effective": "2.1.284" } } })))
+    Ok(Json(
+        json!({ "clients": { "codex": { "effective": "0.162.1" }, "claude-code": { "effective": "2.1.284" } } }),
+    ))
 }
 
-async fn oauth_callback(State(f): State<Shared>, headers: HeaderMap, AxumJson(body): AxumJson<Value>) -> Result<AxumJson<Value>, StatusCode> {
+async fn oauth_callback(
+    f: Shared,
+    headers: HeaderMap,
+    body: Result<Value, StatusCode>,
+) -> Result<Json, StatusCode> {
+    let body = body?;
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    f.log("oauth-callback", &json!({ "provider": body.get("provider") }));
-    Ok(AxumJson(json!({ "status": "ok", "note": "stand-in: nothing was signed in" })))
+    f.log(
+        "oauth-callback",
+        &json!({ "provider": body.get("provider") }),
+    );
+    Ok(Json(
+        json!({ "status": "ok", "note": "stand-in: nothing was signed in" }),
+    ))
 }
 
 /// `<loginId>-auth-url` and anything else: a stand-in sign-in address, or 404.
-async fn other_get(State(f): State<Shared>, headers: HeaderMap, Path(endpoint): Path<String>) -> Result<AxumJson<Value>, StatusCode> {
+async fn other_get(f: Shared, headers: HeaderMap, endpoint: &str) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    f.log(&endpoint, &Value::Null);
+    f.log(endpoint, &Value::Null);
     if endpoint.ends_with("-auth-url") {
-        return Ok(AxumJson(json!({ "status": "ok", "url": "https://example.invalid/stand-in-sign-in", "state": "stand-in" })));
+        return Ok(Json(
+            json!({ "status": "ok", "url": "https://example.invalid/stand-in-sign-in", "state": "stand-in" }),
+        ));
     }
     Err(StatusCode::NOT_FOUND)
 }
 
 /// `POST live-models/refresh`: every account's model list re-read now.
-async fn live_models_refresh(State(f): State<Shared>, headers: HeaderMap) -> Result<AxumJson<Value>, StatusCode> {
+async fn live_models_refresh(f: Shared, headers: HeaderMap) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     f.log("live-models/refresh", &Value::Null);
     *f.lists_at.lock().unwrap_or_else(|e| e.into_inner()) = crate::watch::now_ms();
-    Ok(AxumJson(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true })))
 }
 
-async fn other_post(State(f): State<Shared>, headers: HeaderMap, Path(endpoint): Path<String>) -> Result<AxumJson<Value>, StatusCode> {
+async fn other_post(f: Shared, headers: HeaderMap, endpoint: &str) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    f.log(&endpoint, &Value::Null);
+    f.log(endpoint, &Value::Null);
     Err(StatusCode::NOT_FOUND)
 }
 
@@ -548,29 +657,38 @@ fn index_of(a: &Value) -> String {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct QueueQuery {
-    count: Option<usize>,
-}
-
 /// `GET usage-queue?count=`: the made-up requests due now, removed as they are read.
-async fn usage_queue(State(f): State<Shared>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<QueueQuery>) -> Result<AxumJson<Value>, StatusCode> {
+async fn usage_queue(
+    f: Shared,
+    headers: HeaderMap,
+    query: Option<&str>,
+) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let records = f.pop_queue(q.count.unwrap_or(1).clamp(1, 10_000), crate::watch::now_ms());
+    let count = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|p| p.strip_prefix("count="));
+    let count = count
+        .map(|n| n.parse::<usize>().map_err(|_| StatusCode::BAD_REQUEST))
+        .transpose()?;
+    let records = f.pop_queue(count.unwrap_or(1).clamp(1, 10_000), crate::watch::now_ms());
     if !records.is_empty() {
-        f.log("usage-queue", &json!({ "count": q.count, "returned": records.len() }));
+        f.log(
+            "usage-queue",
+            &json!({ "count": count, "returned": records.len() }),
+        );
     }
-    Ok(AxumJson(Value::Array(records)))
+    Ok(Json(Value::Array(records)))
 }
 
 /// The proxy's provider outage hold counters: nothing is ever held by the stand-in.
-async fn outage_holds(State(f): State<Shared>, headers: HeaderMap) -> Result<AxumJson<Value>, StatusCode> {
+async fn outage_holds(f: Shared, headers: HeaderMap) -> Result<Json, StatusCode> {
     if !f.allowed(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(AxumJson(json!({ "enabled": true, "active": 0, "turns": 0 })))
+    Ok(Json(json!({ "enabled": true, "active": 0, "turns": 0 })))
 }
 
 // ---------------------------------------------------------------- Inference (the copy's gateway)
@@ -595,21 +713,20 @@ fn asked(body: &[u8], default_model: &str) -> (String, bool, u64) {
     (model, v.get("stream").and_then(Value::as_bool).unwrap_or(false), (body.len() as u64 / 4).max(1))
 }
 
-fn sse(events: &[(&str, Value)]) -> axum::response::Response {
+fn sse(events: &[(&str, Value)]) -> Response {
     let mut text = String::new();
     for (name, data) in events {
         text.push_str(&format!("event: {name}\ndata: {data}\n\n"));
     }
-    axum::response::Response::builder()
+    Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(axum::body::Body::from(text))
+        .body(Body::from(text))
         .expect("a static response")
 }
 
-fn json_answer(status: StatusCode, body: Value) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    (status, AxumJson(body)).into_response()
+fn json_answer(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
 }
 
 /// A Responses API answer's events: created, one text delta, completed with usage.
@@ -628,21 +745,44 @@ fn responses_events(model: &str, input: u64, text: &str) -> Vec<(&'static str, V
 
 /// Inference over HTTP, with the pool's client key: a canned answer in the shape the path's
 /// provider uses, queued for the ledger (not `count_tokens`, which is not inference).
-async fn inference(State(f): State<Shared>, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes) -> axum::response::Response {
+async fn inference(f: Shared, path: &str, headers: HeaderMap, body: &[u8]) -> Response {
     if !f.inference_allowed(&headers) {
         return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": { "type": "authentication_error", "message": "stand-in: not the pool's client key" } }));
     }
-    let path = uri.path();
     let claude = path.starts_with("/v1/messages");
-    let (model, stream, input) = asked(&body, if claude { "claude-sonnet-5-5" } else { "gpt-6.1-sol" });
-    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let session = headers.get("session_id").or(headers.get("x-claude-code-session-id")).and_then(|v| v.to_str().ok()).unwrap_or("");
-    f.log("inference", &json!({ "path": path, "model": model, "stream": stream, "bytes": body.len() }));
+    let (model, stream, input) = asked(
+        body,
+        if claude {
+            "claude-sonnet-5-5"
+        } else {
+            "gpt-6.1-sol"
+        },
+    );
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let session = headers
+        .get("session_id")
+        .or(headers.get("x-claude-code-session-id"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    f.log(
+        "inference",
+        &json!({ "path": path, "model": model, "stream": stream, "bytes": body.len() }),
+    );
     if path == "/v1/messages/count_tokens" {
         return json_answer(StatusCode::OK, json!({ "input_tokens": input }));
     }
-    f.serve(if claude { "claude" } else { "codex" }, &model, (input, 0, 8), user_agent, session, path);
-    let text = answer_to(&body);
+    f.serve(
+        if claude { "claude" } else { "codex" },
+        &model,
+        (input, 0, 8),
+        user_agent,
+        session,
+        path,
+    );
+    let text = answer_to(body);
     match path {
         "/v1/messages" if stream => {
             let id = format!("msg_standin_{}", uuid::Uuid::new_v4().simple());
@@ -670,12 +810,12 @@ async fn inference(State(f): State<Shared>, uri: axum::http::Uri, headers: Heade
     }
 }
 
-async fn models(State(f): State<Shared>, uri: axum::http::Uri, headers: HeaderMap) -> axum::response::Response {
+async fn models(f: Shared, id: Option<&str>, headers: HeaderMap) -> Response {
     if !f.inference_allowed(&headers) {
         return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": { "type": "authentication_error", "message": "stand-in: not the pool's client key" } }));
     }
     let model = |id: &str| json!({ "id": id, "object": "model", "owned_by": "stand-in" });
-    match uri.path().strip_prefix("/v1/models/") {
+    match id {
         Some(id) => json_answer(StatusCode::OK, model(id)),
         None => {
             let data = ["gpt-6.1-sol", "gpt-6-luna", "claude-opus-5-5", "claude-sonnet-5-5"].map(model);
@@ -686,38 +826,45 @@ async fn models(State(f): State<Shared>, uri: axum::http::Uri, headers: HeaderMa
 
 /// `GET /v1/responses` as a WebSocket (Codex's transport): each `response.create` text frame gets
 /// the answer's events as text frames, and is queued for the ledger.
-async fn responses_socket(State(f): State<Shared>, mut req: axum::extract::Request) -> axum::response::Response {
-    use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key, protocol::Role};
-    let headers = req.headers().clone();
+async fn responses_socket(f: Shared, req: Request) -> Response {
+    use tokio_tungstenite::tungstenite::{Message, protocol::Role};
+    let (mut parts, _) = req.into_parts();
+    let headers = parts.headers.clone();
     if !f.inference_allowed(&headers) {
         return json_answer(StatusCode::UNAUTHORIZED, json!({ "error": "stand-in: not the pool's client key" }));
     }
-    let Some(key) = headers.get("sec-websocket-key").map(|k| derive_accept_key(k.as_bytes())) else {
-        return json_answer(StatusCode::UPGRADE_REQUIRED, json!({ "error": "stand-in: a WebSocket only" }));
+    let Ok(upgrade) = Upgrade::from_request_parts(&mut parts, &()).await else {
+        return json_answer(
+            StatusCode::UPGRADE_REQUIRED,
+            json!({ "error": "stand-in: a WebSocket only" }),
+        );
     };
-    let on = hyper::upgrade::on(&mut req);
-    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let session = headers.get("session_id").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    tokio::spawn(async move {
-        let Ok(upgraded) = on.await else { return };
-        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(hyper_util::rt::TokioIo::new(upgraded), Role::Server, None).await;
-        while let Some(Ok(frame)) = ws.next().await {
-            let Message::Text(text) = frame else { continue };
-            let (model, _, input) = asked(text.as_bytes(), "gpt-6.1-sol");
-            f.log("inference", &json!({ "path": "/v1/responses (websocket)", "model": model, "bytes": text.len() }));
-            f.serve("codex", &model, (input, 0, 8), &user_agent, &session, "/v1/responses");
-            for (_, event) in responses_events(&model, input, answer_to(text.as_bytes())) {
-                if ws.send(Message::text(event.to_string())).await.is_err() {
-                    return;
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let session = headers
+        .get("session_id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let switch = upgrade.websocket(move |stream, signal| async move {
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        let answers = async {
+            while let Some(Ok(frame)) = ws.next().await {
+                let Message::Text(text) = frame else { continue };
+                let (model, _, input) = asked(text.as_bytes(), "gpt-6.1-sol");
+                f.log("inference", &json!({ "path": "/v1/responses (websocket)", "model": model, "bytes": text.len() }));
+                f.serve("codex", &model, (input, 0, 8), &user_agent, &session, "/v1/responses");
+                for (_, event) in responses_events(&model, input, answer_to(text.as_bytes())) {
+                    if ws.send(Message::text(event.to_string())).await.is_err() {
+                        return;
+                    }
                 }
             }
-        }
+        };
+        tokio::select! { _ = answers => {}, _ = signal.aborted() => {} }
     });
-    axum::response::Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header("connection", "upgrade")
-        .header("upgrade", "websocket")
-        .header("sec-websocket-accept", key)
-        .body(axum::body::Body::empty())
-        .expect("a static response")
+    switch.into_response()
 }

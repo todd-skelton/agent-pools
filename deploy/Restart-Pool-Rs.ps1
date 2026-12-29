@@ -13,7 +13,10 @@ Starts the port's commands again on pool-rs.json's current version (after Instal
   all        gateway, tunnel, then service.
 
 Only tasks that are enabled are restarted. The live install is refused without -Live.
--ProxyCutover verifies the proxy selected by install.json instead of requiring the old PID.
+A service restart that would replace the running proxy (install.json selects another one) cuts every
+turn in flight, so it is refused before anything is stopped, unless -ProxyCutover asks for it. With
+-ProxyCutover the proxy install.json selects must come up instead of the old PID, and on the live
+install it must still meet what Install-Pool-Rs.ps1 -SelectProxy asked.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -98,5 +101,21 @@ function Restart-One($t) {
   Say "$($t.Key): now $(@($now | ForEach-Object { "$($_.ProcessId) $($_.Name) ($(Version-Of $_))" }) -join ', ')"
 }
 
+# Throws, before anything is stopped, when a service restart would replace the running proxy and
+# nobody asked for that, or would end in a service that refuses the selected one.
+function Assert-ProxyRestart {
+  $selected = Get-SelectedProxy $Root
+  $file = Resolve-ProxyPath $Root $selected
+  if ($ProxyCutover) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "the selected proxy $selected is not there" }
+    $record = Read-Json (Join-Path $Root 'state\proxy-cutover.json')
+    Assert-ProxyCutover $Root $target.Live $file $(if ($selected -eq $record.legacyProxyBinary) { $record.legacySha256 } else { $record.canarySha256 })
+    return
+  }
+  $running = Get-RunningProxy $Root
+  if ($running -and [IO.Path]::GetFullPath($running) -ine $file) { throw "$running is running and install.json selects $selected`: this restart would replace it. Pass -ProxyCutover to do that." }
+}
+
 $order = if ($Step -eq 'all') { 'gateway', 'tunnel', 'service' } else { @($Step) }
+if ('service' -in $order) { Assert-ProxyRestart }
 foreach ($k in $order) { Restart-One ($tasks | Where-Object Key -eq $k) }

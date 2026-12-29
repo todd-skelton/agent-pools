@@ -422,8 +422,8 @@ mod tests {
         let now = chrono::Local::now();
         let at = |t: chrono::DateTime<chrono::Local>| t.format("%Y-%m-%d %H:%M:%S").to_string();
         let log = format!(
-            "[{s}] [ab12cd34] [info ] [selector.go:1107] session-affinity: cache miss, new binding | session=codex:01... auth=codex-a.json provider=mixed model=gpt-6.2-sol\n\
-             [{s}] [ab12cd34] [info ] [gin_logger.go:103] 200 |  2.1s |  127.0.0.1 | POST \"/v1/responses\"\n",
+            "[{s}] [ab12cd34] [info ] [selector.rs:1] session-affinity: selected account | session=rust auth=codex-a.json provider=codex model=gpt-6.2-sol\n\
+             [{s}] [ab12cd34] [info ] [gin_logger.rs:1] 200 |        0.000s |       127.0.0.1 | POST    \"/v1/responses\"\n",
             s = at(now)
         );
         let ms = now.timestamp_millis() as f64;

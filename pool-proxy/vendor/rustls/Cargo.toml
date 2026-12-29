@@ -1,0 +1,23 @@
+[package]
+name = "rustls"
+version = "0.23.4600"
+edition = "2021"
+license = "Apache-2.0 OR ISC OR MIT"
+description = "Compatibility shim exposing shaped-rustls as rustls for reqwest."
+
+[lib]
+name = "rustls"
+
+[features]
+default = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"]
+aws_lc_rs = ["shaped_rustls/aws_lc_rs"]
+aws-lc-rs = ["aws_lc_rs"]
+logging = ["shaped_rustls/logging"]
+prefer-post-quantum = ["shaped_rustls/prefer-post-quantum"]
+std = ["shaped_rustls/std"]
+tls12 = ["shaped_rustls/tls12"]
+ring = ["shaped_rustls/ring"]
+webpki-roots = []
+
+[dependencies]
+shaped_rustls = { package = "shaped-rustls", version = "0.23.4600", default-features = false }

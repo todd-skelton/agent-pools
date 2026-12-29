@@ -57,6 +57,162 @@ fn the_live_install_opens_only_with_live_and_live_names_only_it() {
     assert!(!rehearsal.root.to_string_lossy().starts_with(r"\\?\"), "the root is named as a process names it");
 }
 
+/// The retired Go proxy's build, which an old record can still name.
+const RETIRED: &str = if cfg!(windows) {
+    "proxy/7.2.158-pool.64/cli-proxy-api.exe"
+} else {
+    "proxy/7.2.158-pool.64/cli-proxy-api"
+};
+const PROXY: &str = if cfg!(windows) {
+    "pool-rs/2026.12.28/pool-proxy.exe"
+} else {
+    "pool-rs/2026.12.28/pool-proxy"
+};
+const PREVIOUS: &str = if cfg!(windows) {
+    "pool-rs/2026.12.27/pool-proxy.exe"
+} else {
+    "pool-rs/2026.12.27/pool-proxy"
+};
+
+/// The live install at `live` with `proxy` selected and a version of the port current.
+fn selecting(live: &Path, proxy: &str) -> Install {
+    put(
+        &live.join("state/install.json"),
+        &json!({ "proxyBinary": proxy }).to_string(),
+    );
+    put(
+        &live.join("pool-rs/pool-rs.json"),
+        r#"{"current":"2026.12.28"}"#,
+    );
+    put(&live.join(PROXY), "the canary's build");
+    Install::open(live, live, true).unwrap()
+}
+
+/// What a first cutover to [`PROXY`] leaves.
+fn cut_over(live: &Path) {
+    put(&live.join(super::CUTOVER), &json!({ "proxyBinary": PROXY, "canarySha256": pools_gateway::sha256("the canary's build"), "legacyProxyBinary": null }).to_string());
+    put(
+        &live.join("proxy.yaml"),
+        "port: 8317\ntoken-refresh-owner: true\n",
+    );
+}
+
+#[test]
+fn an_installed_proxy_is_not_selected_by_being_there() {
+    let live = live_install(&scratch("proxy-selection"));
+    let install = selecting(&live, PREVIOUS);
+    cut_over(&live);
+    assert_eq!(
+        install.proxy_binary(),
+        install.at_root(PREVIOUS),
+        "the proxy that is set is the one that runs"
+    );
+    put(&live.join("state/install.json"), "{}");
+    let default = install.proxy_binary();
+    assert!(
+        default.ends_with(if cfg!(windows) {
+            "pool-proxy.exe"
+        } else {
+            "pool-proxy"
+        }),
+        "without a setting it is Agent Pools' default, not {default:?}"
+    );
+}
+
+#[test]
+fn the_live_install_starts_only_the_proxy_a_cutover_names_or_the_one_before() {
+    let live = live_install(&scratch("proxy-check"));
+    let install = selecting(&live, PROXY);
+    let exe = install.proxy_binary();
+    let refused = || install.check_proxy(&exe).expect_err("refused");
+    assert!(refused().contains("no cutover is recorded"));
+    cut_over(&live);
+    assert_eq!(install.check_proxy(&exe), Ok(()));
+
+    for yaml in [
+        "port: 8317\n",
+        "token-refresh-owner: false\n",
+        "# token-refresh-owner: true\n",
+        "a:\n  token-refresh-owner: true\n",
+        "token-refresh-owner: true\ntoken-refresh-owner: false\n",
+    ] {
+        put(&live.join("proxy.yaml"), yaml);
+        assert!(refused().contains("token-refresh-owner"), "{yaml}");
+    }
+    put(
+        &live.join("proxy.yaml"),
+        "token-refresh-owner: true # no other proxy uses auth-dir\r\n",
+    );
+    assert_eq!(install.check_proxy(&exe), Ok(()));
+
+    // A cutover from one build to another keeps a hashed rollback path.
+    let legacy = install.at_root(PREVIOUS);
+    put(&legacy, "the earlier build");
+    put(
+        &live.join(super::CUTOVER),
+        &json!({
+            "proxyBinary": PROXY,
+            "canarySha256": pools_gateway::sha256("the canary's build"),
+            "legacyProxyBinary": PREVIOUS,
+            "legacySha256": pools_gateway::sha256("the earlier build"),
+        })
+        .to_string(),
+    );
+    assert_eq!(install.check_proxy(&legacy), Ok(()));
+
+    put(&exe, "another build");
+    assert!(refused().contains("passed the canary"));
+    put(
+        &live.join(super::CUTOVER),
+        r#"{"proxyBinary":"pool-rs/older/pool-proxy"}"#,
+    );
+    assert!(refused().contains("does not name"));
+
+    // The retired Go proxy is no way back, also when an old record names it without its hash.
+    let retired = install.at_root(RETIRED);
+    assert!(
+        install
+            .check_proxy(&retired)
+            .unwrap_err()
+            .contains("is not there")
+    );
+    put(&retired, "go");
+    assert!(install.check_proxy(&retired).unwrap_err().contains("does not name"));
+    put(
+        &live.join(super::CUTOVER),
+        &json!({ "proxyBinary": PROXY, "legacyProxyBinary": RETIRED, "legacySha256": null }).to_string(),
+    );
+    assert!(install.check_proxy(&retired).unwrap_err().contains("passed the canary"));
+}
+
+#[test]
+fn a_refused_proxy_is_logged_and_not_started_until_the_cutover_is_complete() {
+    let live = live_install(&scratch("proxy-refused"));
+    let install = selecting(&live, PROXY);
+    let events =
+        || std::fs::read_to_string(live.join("logs/pool-events.jsonl")).unwrap_or_default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let supervisor = super::proxy::Supervisor::new(install, Default::default());
+        supervisor.clone().start().await;
+        supervisor.after_check(false).await;
+        assert_eq!(supervisor.processes(), json!([]));
+    });
+    let events = events();
+    assert_eq!(
+        events.lines().count(),
+        1,
+        "nothing else was tried: {events}"
+    );
+    assert!(
+        events.contains("proxy-selection-refused") && events.contains("no cutover is recorded"),
+        "{events}"
+    );
+}
+
 #[test]
 fn a_root_that_is_not_a_rehearsal_or_overlaps_the_live_install_is_refused() {
     let base = scratch("refuse");

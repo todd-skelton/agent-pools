@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use corten::axum::http::StatusCode;
+use corten::http::StatusCode;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 

@@ -12,11 +12,15 @@ const CONFIG: &str = "D:\\Pool\\proxy.yaml";
 const CREATED: &str = "2026-10-16T08:58:09.406-05:00";
 
 fn build(v: &str) -> String {
-    format!("D:\\Pool\\proxy\\{v}\\cli-proxy-api.exe")
+    format!("D:\\Pool\\pool-rs\\{v}\\pool-proxy.exe")
 }
 
 fn proc_(pid: u64, v: &str, created: &str) -> Value {
-    json!({ "ProcessId": pid, "CreationDate": created, "ExecutablePath": build(v), "CommandLine": format!("{} -config {CONFIG}", build(v)) })
+    proc_at(pid, &build(v), created)
+}
+
+fn proc_at(pid: u64, exe: &str, created: &str) -> Value {
+    json!({ "ProcessId": pid, "CreationDate": created, "ExecutablePath": exe, "CommandLine": format!("{exe} -config {CONFIG}") })
 }
 
 fn timeout() -> LookupError {
@@ -104,8 +108,17 @@ fn record() -> Value {
 }
 
 async fn plan(w: &World, record: Option<&Value>) -> Plan {
-    let exe = build("pool.25");
-    let child = Child { name: "proxy", exe: &exe, config: CONFIG, root: ROOT, port: Some(8317) };
+    plan_for(w, &build("pool.25"), record).await
+}
+
+async fn plan_for(w: &World, exe: &str, record: Option<&Value>) -> Plan {
+    let child = Child {
+        name: "proxy",
+        exe,
+        config: CONFIG,
+        root: ROOT,
+        port: Some(8317),
+    };
     plan_takeover(&child, record, w).await
 }
 
@@ -163,6 +176,81 @@ async fn the_selected_build_is_adopted_from_the_record_or_from_the_port() {
         p => panic!("{p:?}"),
     }
     assert!(recorded.killed.lock().unwrap().is_empty() && unrecorded.killed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_selected_build_is_adopted_from_the_port_when_its_record_is_missing_or_stale() {
+    let exe = build("2026.12.28");
+    let recorded = World::new(&[(13724, proc_at(13724, &exe, CREATED))], Some(13724));
+    assert_eq!(
+        plan_for(&recorded, &exe, Some(&record())).await,
+        Plan::Adopt {
+            pid: 13724.0,
+            record: None,
+            owner: None
+        }
+    );
+    assert!(recorded.killed.lock().unwrap().is_empty());
+    // The record is missing, or names a process that is gone.
+    for stale in [None, Some(json!({ "pid": 999, "creationDate": CREATED }))] {
+        let w = World::new(&[(13724, proc_at(13724, &exe, CREATED))], Some(13724));
+        match plan_for(&w, &exe, stale.as_ref()).await {
+            Plan::Adopt {
+                pid,
+                record: Some(r),
+                owner: Some(o),
+            } => {
+                assert_eq!((pid, r), (13724.0, record()));
+                assert_eq!(o["ExecutablePath"], json!(exe));
+            }
+            p => panic!("{p:?}"),
+        }
+        assert!(w.killed.lock().unwrap().is_empty());
+    }
+}
+
+/// An upgrade, and the way back.
+#[tokio::test]
+async fn another_build_is_retired_from_the_record_or_from_the_port() {
+    let (older, newer) = (build("2026.12.27"), build("2026.12.28"));
+    for (running, selected) in [(&older, &newer), (&newer, &older)] {
+        for recorded in [Some(record()), None] {
+            let w = World::new(&[(13724, proc_at(13724, running, CREATED))], Some(13724));
+            assert_eq!(
+                plan_for(&w, selected, recorded.as_ref()).await,
+                Plan::Spawn,
+                "{running} -> {selected}"
+            );
+            assert_eq!(*w.killed.lock().unwrap(), [13724]);
+            let retired = w.events_of("process-retired");
+            assert_eq!(retired.len(), 1);
+            assert_eq!(retired[0]["executable"], json!(running));
+            assert_eq!(retired[0]["unrecorded"] == true, recorded.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_of_another_install_or_config_keeps_the_port() {
+    let exe = build("2026.12.28");
+    let mut other_config = proc_at(13724, &exe, CREATED);
+    other_config["CommandLine"] = json!(format!("{exe} -config D:\\Other\\proxy.yaml"));
+    let other_root = proc_at(
+        13724,
+        "D:\\PoolTwo\\pool-rs\\2026.12.28\\pool-proxy.exe",
+        CREATED,
+    );
+    for p in [other_config, other_root] {
+        let w = World::new(&[(13724, p)], Some(13724));
+        assert!(matches!(
+            plan_for(&w, &exe, None).await,
+            Plan::Wait {
+                reason: "port-busy",
+                ..
+            }
+        ));
+        assert!(w.killed.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -282,7 +370,7 @@ fn proxy_restarts_need_a_dead_proxy_not_slow_management_and_spare_a_starting_one
 /// the pool config".
 #[test]
 fn an_unrecorded_port_holder_is_ours_only_when_it_is_a_pool_proxy_build_on_the_pool_config() {
-    let exe = "D:\\Pool\\proxy\\7.2.158-pool.16\\cli-proxy-api.exe";
+    let exe = "D:\\Pool\\pool-rs\\2026.12.27\\pool-proxy.exe";
     let holder = json!({ "ProcessId": 7, "CreationDate": NOW, "ExecutablePath": exe, "CommandLine": format!("{exe} -config D:\\Pool\\proxy.yaml") });
     let with = |k: &str, v: &str| {
         let mut a = holder.clone();
@@ -291,13 +379,13 @@ fn an_unrecorded_port_holder_is_ours_only_when_it_is_a_pool_proxy_build_on_the_p
     };
     assert!(owned_proxy(Some(&holder), "D:/Pool/", "D:/Pool/proxy.yaml"));
     assert!(!owned_proxy(Some(&holder), "D:/Pool", "D:/Other/proxy.yaml"));
-    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\tools\\cli-proxy-api.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
-    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\proxy\\x\\node.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
-    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\PoolTwo\\proxy\\x\\cli-proxy-api.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
+    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\tools\\pool-proxy.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
+    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\pool-rs\\x\\node.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
+    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\PoolTwo\\pool-rs\\x\\pool-proxy.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
     assert!(!owned_proxy(None, "D:/Pool", "D:/Pool/proxy.yaml"));
     assert!(!owned_proxy(Some(&with("CommandLine", "x.exe -config D:\\Pool\\proxy.yaml.other")), "D:/Pool", "D:/Pool/proxy.yaml"));
     assert!(!owned_proxy(Some(&with("CommandLine", "x.exe -config D:\\Other.yaml --note D:\\Pool\\proxy.yaml")), "D:/Pool", "D:/Pool/proxy.yaml"));
-    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\proxy\\..\\..\\x\\cli-proxy-api.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
+    assert!(!owned_proxy(Some(&with("ExecutablePath", "D:\\Pool\\pool-rs\\..\\..\\x\\pool-proxy.exe")), "D:/Pool", "D:/Pool/proxy.yaml"));
     let cl = |s: &str| json!(s);
     assert!(uses_config(Some(&cl("x.exe -config \"D:\\Pool\\proxy.yaml\"")), "D:/Pool/proxy.yaml"));
     assert!(uses_config(Some(&cl("x.exe --config=D:/Pool/proxy.yaml")), "D:\\Pool\\proxy.yaml"));
@@ -305,6 +393,43 @@ fn an_unrecorded_port_holder_is_ours_only_when_it_is_a_pool_proxy_build_on_the_p
     assert!(!uses_config(Some(&cl("x.exe -config D:/Pool/proxy.yaml -config D:/Other/proxy.yaml")), "D:/Pool/proxy.yaml"));
     assert!(uses_config(Some(&cl("x.exe -config D:/Pool/proxy.yaml -config=D:/Pool/proxy.yaml")), "D:/Pool/proxy.yaml"));
     let record = json!({ "pid": 7, "creationDate": NOW });
-    assert!(same_process(&record, Some(&holder), "D:/Pool/proxy/7.2.158-pool.16/cli-proxy-api.exe", "D:/Pool/proxy.yaml"));
-    assert!(!same_process(&record, Some(&holder), "D:/Pool/proxy/7.2.158-pool.17/cli-proxy-api.exe", "D:/Pool/proxy.yaml"));
+    assert!(same_process(&record, Some(&holder), "D:/Pool/pool-rs/2026.12.27/pool-proxy.exe", "D:/Pool/proxy.yaml"));
+    assert!(!same_process(&record, Some(&holder), "D:/Pool/pool-rs/2026.12.28/pool-proxy.exe", "D:/Pool/proxy.yaml"));
+}
+
+#[test]
+fn a_proxy_build_is_owned_in_the_installs_own_path_style() {
+    let owned = |root: &str, exe: &str| {
+        let config = format!("{root}/proxy.yaml");
+        let actual = json!({ "ProcessId": 7, "CreationDate": NOW, "ExecutablePath": exe, "CommandLine": format!("{exe} -config {config}") });
+        owned_proxy(Some(&actual), root, &config)
+    };
+    for exe in [
+        "D:\\Pool\\pool-rs\\2026.12.28\\pool-proxy.exe",
+        "d:/pool/POOL-RS/2026.12.28/Pool-Proxy.exe",
+    ] {
+        assert!(owned("D:/Pool", exe), "{exe}");
+    }
+    assert!(owned("/srv/pool", "/srv/pool/pool-rs/2026.12.28/pool-proxy"));
+    for exe in [
+        "D:\\Pool\\pool-rs\\2026.12.28\\pools-rs.exe",
+        "D:\\Pool\\pool-rs\\2026.12.28\\not-pool-proxy.exe",
+        "D:\\Pool\\pool-rs\\2026.12.28\\pool-proxy",
+        "D:\\Pool\\tools\\2026.12.28\\pool-proxy.exe",
+        "D:\\PoolTwo\\pool-rs\\2026.12.28\\pool-proxy.exe",
+        "D:\\Pool\\pool-rs\\..\\..\\x\\pool-proxy.exe",
+        "D:\\Pool\\proxy\\2026.12.28\\pool-proxy.exe",
+        // The retired Go proxy.
+        "D:\\Pool\\proxy\\7.2.158\\cli-proxy-api.exe",
+        "D:\\Pool\\pool-rs\\2026.12.28\\cli-proxy-api.exe",
+    ] {
+        assert!(!owned("D:/Pool", exe), "{exe}");
+    }
+    for exe in [
+        "/srv/pool/pool-rs/2026.12.28/pool-proxy.exe",
+        "/srv/pool/POOL-RS/2026.12.28/pool-proxy",
+        "/srv/pool/pool-rs/../../x/pool-proxy",
+    ] {
+        assert!(!owned("/srv/pool", exe), "{exe}");
+    }
 }

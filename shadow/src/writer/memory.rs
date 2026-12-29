@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use corten::axum::body::Bytes;
+use corten::http::Bytes;
 use pool_core::forecast::FORECAST_FORMAT;
 use pool_core::resets::{ResetPolicy, reset_policies};
 use serde_json::Value;

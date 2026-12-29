@@ -1,0 +1,39 @@
+[package]
+name = "pool-proxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "The pool's provider proxy."
+publish = false
+
+[workspace]
+
+[patch.crates-io]
+# reqwest's preconfigured TLS hook needs the same rustls package identity as its connector. This
+# small shim re-exports shaped-rustls, so requests to Claude can use the measured ClientHello without
+# a subprocess or a second HTTP stack.
+rustls = { path = "vendor/rustls" }
+
+[dependencies]
+base64 = "0.22"
+bcrypt = "0.18"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+corten = { package = "corten-run", git = "https://github.com/corten-run/corten", rev = "ae83e0cf9bac878fae940332af46a656dd40e5f3", features = ["json"] }
+futures-util = "0.3"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde-saphyr = "=0.0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23.4600", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+zstd = "0.13"
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }

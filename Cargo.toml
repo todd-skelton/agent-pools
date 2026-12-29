@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["pool-core", "shadow", "gateway"]
+# Its own workspace: it replaces rustls, which must not reach the gateway, the service or the client.
+exclude = ["pool-proxy"]
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"

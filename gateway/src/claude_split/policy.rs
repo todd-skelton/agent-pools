@@ -1,5 +1,5 @@
 //! Explicit, fail-closed routing. A new API never silently spends the control account.
-use corten::axum::http::Method;
+use corten::http::Method;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use serde_json::Value;

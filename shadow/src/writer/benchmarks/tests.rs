@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use corten::axum::{Router, extract::{Path as UrlPath, Query, State}, http::StatusCode, response::IntoResponse, routing::get};
+use corten::http::{Body, Request, Response};
 use serde_json::{Value, json};
 
 use super::*;
@@ -178,52 +178,84 @@ struct Sites {
 
 type Shared = Arc<Sites>;
 
-async fn aa_data(State(s): State<Shared>, h: corten::axum::http::HeaderMap) -> impl IntoResponse {
-    s.calls.lock().unwrap().push("data".into());
-    s.keys.lock().unwrap().push(h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
-    let data = json!({ "data": [aa_row("a", "gpt-6-1-sol-high", "GPT-6.1 Sol (high)"), aa_row("b", "gpt-6-1-sol-xhigh", "GPT-6.1 Sol (xhigh)")] });
-    corten::axum::Json(data)
-}
-
-async fn aa_cost(State(s): State<Shared>, Query(q): Query<std::collections::HashMap<String, String>>) -> impl IntoResponse {
-    let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(0);
-    s.calls.lock().unwrap().push(format!("cost {page}"));
-    let pages = s.pages.lock().unwrap();
-    let (status, body) = pages.get(page - 1).cloned().unwrap_or((404, Value::Null));
-    (StatusCode::from_u16(status).unwrap(), corten::axum::Json(body))
-}
-
-async fn hub_info(State(s): State<Shared>) -> impl IntoResponse {
-    corten::axum::Json(json!({ "sha": *s.sha.lock().unwrap() }))
-}
-
-async fn hub_revision(State(s): State<Shared>, UrlPath((_, _, rev)): UrlPath<(String, String, String)>) -> impl IntoResponse {
-    s.calls.lock().unwrap().push(format!("revision {rev}"));
-    let siblings: Vec<Value> = s.files.lock().unwrap().iter().map(|f| json!({ "rfilename": f })).collect();
-    corten::axum::Json(json!({ "siblings": siblings }))
-}
-
-async fn hub_resolve(State(s): State<Shared>, UrlPath((_, _, rev, rest)): UrlPath<(String, String, String, String)>) -> impl IntoResponse {
-    s.calls.lock().unwrap().push(format!("resolve {rev}/{rest}"));
-    s.parquet.lock().unwrap().clone()
+fn answer(s: &Sites, req: &Request) -> Response {
+    let json = |status: u16, body: Value| {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let path: Vec<&str> = req.uri().path().split('/').skip(1).collect();
+    match path.as_slice() {
+        ["aa", "data"] => {
+            s.calls.lock().unwrap().push("data".into());
+            s.keys.lock().unwrap().push(
+                req.headers()
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            json(
+                200,
+                json!({ "data": [aa_row("a", "gpt-6-1-sol-high", "GPT-6.1 Sol (high)"), aa_row("b", "gpt-6-1-sol-xhigh", "GPT-6.1 Sol (xhigh)")] }),
+            )
+        }
+        ["aa", "cost"] => {
+            let query = req.uri().query().unwrap_or_default();
+            let page: usize = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("page="))
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(0);
+            s.calls.lock().unwrap().push(format!("cost {page}"));
+            let (status, body) = s
+                .pages
+                .lock()
+                .unwrap()
+                .get(page - 1)
+                .cloned()
+                .unwrap_or((404, Value::Null));
+            json(status, body)
+        }
+        ["api", "datasets", _, _] => json(200, json!({ "sha": *s.sha.lock().unwrap() })),
+        ["api", "datasets", _, _, "revision", rev] => {
+            s.calls.lock().unwrap().push(format!("revision {rev}"));
+            let siblings: Vec<Value> = s
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| json!({ "rfilename": f }))
+                .collect();
+            json(200, json!({ "siblings": siblings }))
+        }
+        ["datasets", _, _, "resolve", rev, rest @ ..] => {
+            s.calls
+                .lock()
+                .unwrap()
+                .push(format!("resolve {rev}/{}", rest.join("/")));
+            Response::new(Body::from(s.parquet.lock().unwrap().clone()))
+        }
+        _ => json(404, Value::Null),
+    }
 }
 
 async fn sites(s: Shared) -> String {
-    let app = Router::new()
-        .route("/aa/data", get(aa_data))
-        .route("/aa/cost", get(aa_cost))
-        .route("/api/datasets/{org}/{name}", get(hub_info))
-        .route("/api/datasets/{org}/{name}/revision/{rev}", get(hub_revision))
-        .route("/datasets/{org}/{name}/resolve/{rev}/{*rest}", get(hub_resolve))
-        .with_state(s);
+    let service = tower::service_fn(move |req: Request| {
+        let res = answer(&s, &req);
+        async move { Ok::<_, std::convert::Infallible>(res) }
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        let _ = corten::axum::serve(listener, app).await;
-    });
+    tokio::spawn(corten::Server::default().serve_on(
+        vec![listener],
+        service,
+        std::future::pending(),
+    ));
     url
 }
-
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pools-shadow-bench-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

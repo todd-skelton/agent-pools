@@ -1,12 +1,9 @@
 //! The desktop picker listener through a real CONNECT + TLS hop to a fixture claude.ai.
-use corten::axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::Request,
-    response::Response,
-};
+use corten::extract::bytes_up_to;
+use corten::http::{Body, Request, Response};
 use pools_gateway::desktop_picker::{self, Config, Row};
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio_rustls::{
@@ -38,29 +35,39 @@ fn bootstrap() -> Value {
 async fn upstream() -> (u16, Seen) {
     let seen: Seen = Arc::default();
     let log = seen.clone();
-    let router = Router::new().fallback(move |req: Request| {
+    let service = tower::service_fn(move |req: Request| {
         let log = log.clone();
         async move {
             let (p, b) = req.into_parts();
-            let body = String::from_utf8(to_bytes(b, 1 << 20).await.unwrap().to_vec()).unwrap();
-            let cookie = p.headers.get("cookie").map(|v| v.to_str().unwrap().to_string());
-            log.lock().unwrap().push((format!("{} {}", p.method, p.uri), body.clone(), cookie));
+            let body = String::from_utf8(bytes_up_to(b, 1 << 20).await.unwrap().unwrap().to_vec())
+                .unwrap();
+            let cookie = p
+                .headers
+                .get("cookie")
+                .map(|v| v.to_str().unwrap().to_string());
+            log.lock()
+                .unwrap()
+                .push((format!("{} {}", p.method, p.uri), body.clone(), cookie));
             let json = |status: u16, v: Value| {
                 Response::builder().status(status).header("content-type", "application/json").header("etag", "\"fixture\"").body(Body::from(v.to_string())).unwrap()
             };
-            match (p.method.as_str(), p.uri.path()) {
+            Ok::<_, Infallible>(match (p.method.as_str(), p.uri.path()) {
                 ("GET", "/api/bootstrap") => json(200, bootstrap()),
                 ("GET", "/api/plain") => json(200, json!({"model_selector":"not the marker"})),
                 ("PUT", path) if path.contains("/model_selector_state/") && body.contains("\"gpt-x\"") => {
                     json(400, json!({"error":{"message":"Unknown model"}}))
                 }
                 _ => json(200, json!({"ok":true})),
-            }
+            })
         }
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { corten::axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(corten::Server::default().serve_on(
+        vec![listener],
+        service,
+        std::future::pending(),
+    ));
     (port, seen)
 }
 

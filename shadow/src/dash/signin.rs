@@ -16,7 +16,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use corten::axum::http::StatusCode;
+use corten::http::StatusCode;
 use corten::prelude::*;
 use serde_json::{Value, json};
 

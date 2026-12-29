@@ -27,6 +27,45 @@ function Write-Json([string]$Path, $Value) {
   [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 6) + "`n", [Text.UTF8Encoding]::new($false))
 }
 
+# --- which proxy runs: state\install.json's proxyBinary ------------------------------------------
+
+# install.json's proxyBinary, or the default the service takes without one.
+function Get-SelectedProxy([string]$Root) {
+  $path = Join-Path $Root 'state\install.json'
+  $install = Read-Json $path
+  if (-not $install) { throw "$path is missing or is not JSON" }
+  if ($install.proxyBinary) { $install.proxyBinary } else { 'pool-rs/current/pool-proxy.exe' }
+}
+
+# $Binary as a whole path, as the service reads it.
+function Resolve-ProxyPath([string]$Root, [string]$Binary) {
+  if ([IO.Path]::IsPathRooted($Binary)) { [IO.Path]::GetFullPath($Binary) } else { [IO.Path]::GetFullPath((Join-Path $Root $Binary)) }
+}
+
+# Throws unless the pool-proxy file $File may be selected: what check_proxy asks of it in the
+# service (shadow/src/live/mod.rs), and the proxy selected now to go back to. Before the first
+# cutover no proxy ran that could be gone back to.
+function Assert-ProxyCutover([string]$Root, [bool]$Live, [string]$File, [string]$CanarySha256) {
+  if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { throw "$File is not there" }
+  $was = Get-SelectedProxy $Root
+  $recorded = Test-Path -LiteralPath (Join-Path $Root 'state\proxy-cutover.json') -PathType Leaf
+  if ($recorded -and -not (Test-Path -LiteralPath (Resolve-ProxyPath $Root $was) -PathType Leaf)) { throw "the selected proxy $was is not there, so nothing could be rolled back to" }
+  if (-not $Live) { return }
+  if (-not $CanarySha256) { throw 'selecting a proxy on the live install needs -CanarySha256: the SHA-256 of the pool-proxy build that passed the canary' }
+  $hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+  if ($hash -ine $CanarySha256) { throw "$File is $($hash.ToLowerInvariant()), not the build that passed the canary ($CanarySha256)" }
+  $yaml = Join-Path $Root 'proxy.yaml'
+  $lines = @(Get-Content -LiteralPath $yaml | Where-Object { $_ -clike 'token-refresh-owner:*' })
+  if ($lines.Count -ne 1 -or $lines[0] -cnotmatch '^token-refresh-owner: +true( +#.*)?\s*$') { throw "$yaml does not have the line 'token-refresh-owner: true': nothing would refresh the tokens" }
+}
+
+# The executable of the proxy the service recorded, when that process still runs.
+function Get-RunningProxy([string]$Root) {
+  $id = (Read-Json (Join-Path $Root 'state\process-proxy.json')).pid
+  if (-not $id) { return }
+  (Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$id)" | Where-Object Name -eq 'pool-proxy.exe').ExecutablePath
+}
+
 # The port's tasks: each starts <Root>\pool-rs\<version>\pools-rs.exe (no console window, so no
 # wscript.exe wrapper) with its command. Keepalive: logon plus every 5 minutes, IgnoreNew, no time
 # limit; the backup runs daily at 03:30 and at logon.

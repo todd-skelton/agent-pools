@@ -13,16 +13,16 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use corten::axum::{
-    Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{FromRequestParts, Request},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    response::{IntoResponse, Response},
+use corten::extract::{FromRequestParts, bytes_up_to};
+use corten::http::{
+    Body, Bytes, HeaderMap, HeaderValue, IntoResponse, Method, Request, Response, StatusCode,
+    header,
 };
-use corten::{App, Middleware, Next, Relay, upgrade::Upgrade};
+use corten::{
+    App, Middleware, Next, Relay,
+    upgrade::{Upgrade, tunnel},
+};
 use futures_util::{Stream, StreamExt, stream};
-use hyper_util::rt::TokioIo;
 use policy::Route;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,8 @@ use tokio::{
     sync::{Semaphore, watch},
 };
 use tokio_rustls::TlsAcceptor;
-use tower::ServiceExt;
+
+use crate::intercept::{self, Tunnels, client_left};
 
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
 pub type Observe = Arc<dyn Fn(Value) + Send + Sync>;
@@ -50,6 +51,9 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
+    /// How long an answer still streaming when the process begins shutdown may go on.
+    /// [`Handle::shutdown`] ends it at once.
+    pub shutdown_grace: Duration,
     pub observe: Observe,
     /// Additional trust for offline fixture upstreams. Verification is never disabled.
     pub upstream_ca: Option<reqwest::Certificate>,
@@ -73,6 +77,7 @@ impl Config {
             max_body_bytes: MAX_BODY,
             header_timeout: Duration::from_secs(180),
             idle_timeout: Duration::from_secs(300),
+            shutdown_grace: crate::SHUTDOWN_GRACE,
             observe: Arc::new(|_| {}),
             upstream_ca: None,
             model_catalog: None,
@@ -140,10 +145,7 @@ impl Shared {
 }
 
 #[derive(Clone)]
-pub struct Proxy {
-    shared: Arc<Shared>,
-    decrypted: Router,
-}
+pub struct Proxy(Arc<Shared>);
 #[derive(Clone)]
 struct Decrypted(Arc<Shared>);
 
@@ -204,28 +206,28 @@ pub fn app(cfg: Config) -> Result<(App<Proxy>, Handle), String> {
         reviewer_threads: classifier::Threads::default(),
         instance: format!("{:x}", Sha256::digest(format!("{}:{}", std::process::id(), crate::now_ms()).as_bytes())),
     });
+    let grace = shared.cfg.shutdown_grace;
     let decrypted = App::new(corten::Routes::new())
         .policy(corten::security::Policy::new().host("api.anthropic.com"))
         .deadline(None)
-        .middleware(Decrypted(shared.clone()))
-        .router();
+        .shutdown_grace(grace)
+        .max_request_head(64 * 1024)
+        .middleware(Decrypted(shared.clone()));
+    let (tunnels, incoming) = intercept::channel();
+    let (opening, stopping) = (shared.clone(), shared.clone());
     // Every Claude session's tools inherit this proxy (git, gh, doctl, MCP servers), so any
     // destination is tunneled blind; only api.anthropic.com:443 is intercepted. Proxy
     // authorization is checked before anything else, which is what keeps a rebinding page out.
     let app = App::new(corten::Routes::new())
         .policy(corten::security::Policy::new().any_host())
         .deadline(None)
-        // No head timeout on the CONNECT listener: Corten's clock keeps only a 101 busy, so it
-        // counts a tunnel's 200 as an answered request and cut every tunnel 30 s after it opened,
-        // however busy (corten 3b19711, watch.rs). The listener is loopback and authenticated,
-        // max_connections bounds it, and the decrypted connection inside each tunnel keeps its
-        // own header read timeout.
-        .header_timeout(None)
+        .shutdown_grace(grace)
         .max_connections(256)
-        .middleware(Proxy {
-            shared: shared.clone(),
-            decrypted,
-        });
+        .connect(move |req| open(opening.clone(), tunnels.clone(), req))
+        .task("claude-split-decrypted", move |_| async move {
+            intercept::serve(incoming, decrypted, stopped(stopping.stop.subscribe())).await;
+        })
+        .middleware(Proxy(shared.clone()));
     Ok((app, Handle(shared)))
 }
 
@@ -252,21 +254,30 @@ fn refuse(status: u16, message: &'static str) -> Response {
 }
 
 impl Middleware for Proxy {
-    async fn call(&self, mut req: Request, _next: impl Next) -> Response {
-        let received = req.headers().get(header::PROXY_AUTHORIZATION).map(|h| h.as_bytes()).unwrap_or_default();
+    async fn call(&self, req: Request, next: impl Next) -> Response {
+        let shared = &self.0;
+        let received = req
+            .headers()
+            .get(header::PROXY_AUTHORIZATION)
+            .map(|h| h.as_bytes())
+            .unwrap_or_default();
         let hash: [u8; 32] = Sha256::digest(received).into();
-        if !bool::from(hash.ct_eq(&self.shared.auth_hash)) {
+        if !bool::from(hash.ct_eq(&shared.auth_hash)) {
             let mut r = refuse(407, "Local proxy authentication required");
             r.headers_mut()
                 .insert(header::PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Claude splitter\""));
             return r;
         }
         if req.method() == Method::GET && req.uri().path() == "/health" {
-            let exp = self.shared.tls.read().unwrap_or_else(|e| e.into_inner()).1;
-            let mut res = Response::new(Body::from(json!({"schema":"claude-splitter/v1","service":"agent-pools-claude-split","instanceId":self.shared.instance,
-                "poolOrigin":self.shared.pool,"certificateExpiresAt":exp,"certificateValid":exp > (crate::now_ms()/1000.0) as i64,"activeRequests":self.shared.active.load(Ordering::Relaxed),"inferring":self.shared.quiet().is_none()}).to_string()));
-            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let exp = shared.tls.read().unwrap_or_else(|e| e.into_inner()).1;
+            let mut res = Response::new(Body::from(json!({"schema":"claude-splitter/v1","service":"agent-pools-claude-split","instanceId":shared.instance,
+                "poolOrigin":shared.pool,"certificateExpiresAt":exp,"certificateValid":exp > (crate::now_ms()/1000.0) as i64,"activeRequests":shared.active.load(Ordering::Relaxed),"inferring":shared.quiet().is_none()}).to_string()));
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return res;
         }
         if req.method() == Method::POST
@@ -274,9 +285,9 @@ impl Middleware for Proxy {
             && req
                 .headers()
                 .get("x-splitter-instance")
-                .is_some_and(|v| v.as_bytes() == self.shared.instance.as_bytes())
+                .is_some_and(|v| v.as_bytes() == shared.instance.as_bytes())
         {
-            let stop = self.shared.stop.clone();
+            let stop = shared.stop.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 stop.send_replace(true);
@@ -286,67 +297,72 @@ impl Middleware for Proxy {
         if req.method() != Method::CONNECT {
             return refuse(405, "CONNECT only");
         }
-        if req.uri().scheme().is_some() || req.uri().path_and_query().is_some() {
-            return refuse(400, "CONNECT requires an authority");
-        }
-        let Some((host, port)) = req
-            .uri()
-            .authority()
-            .and_then(|a| Some((a.host().trim_matches(['[', ']']).to_ascii_lowercase(), a.port_u16().filter(|p| *p != 0)?)))
-            .filter(|(h, _)| policy::tunnel_host(h))
-        else {
-            return refuse(400, "CONNECT requires host:port");
-        };
-        let intercept = host == "api.anthropic.com" && port == 443;
-        let permit = match self.shared.connections.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => return refuse(503, "Too many active tunnels"),
-        };
-        let tls = self.shared.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if intercept && tls.1 <= (crate::now_ms() / 1000.0) as i64 {
-            return refuse(503, "Splitter certificate expired; renew before reconnecting");
-        }
-        let mut remote = if !intercept {
-            match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host.as_str(), port))).await {
-                Ok(Ok(stream)) => Some(stream),
-                _ => return refuse(502, "Tunnel upstream unavailable"),
-            }
-        } else {
-            None
-        };
-        let on = hyper::upgrade::on(&mut req);
-        let (router, shared) = (self.decrypted.clone(), self.shared.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let connected = async {
-                let Ok(Ok(upgraded)) = tokio::time::timeout(Duration::from_secs(10), on).await else {
-                    return;
-                };
-                let mut io = TokioIo::new(upgraded);
-                if let Some(ref mut remote) = remote {
-                    let _ = tokio::io::copy_bidirectional(&mut io, remote).await;
-                } else {
-                    let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), tls.0.accept(io)).await else {
-                        return;
-                    };
-                    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let router = router.clone();
-                        async move { router.oneshot(req.map(Body::new)).await }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(30))
-                        .max_buf_size(64 * 1024)
-                        .serve_connection(TokioIo::new(tls), service)
-                        .with_upgrades()
-                        .await;
-                }
-            };
-            tokio::select! { _ = connected => {}, _ = stopped(shared.stop.subscribe()) => {} }
-        });
-        // Successful CONNECT must have neither a content length nor a transfer encoding.
-        Response::new(Body::empty())
+        next.run(req).await
     }
+}
+
+/// Answers an authorized CONNECT: api.anthropic.com:443 is decrypted here and served by
+/// [`Decrypted`]; any other destination is carried blind.
+async fn open(shared: Arc<Shared>, tunnels: Tunnels, mut req: Request) -> Response {
+    if req.uri().scheme().is_some() || req.uri().path_and_query().is_some() {
+        return refuse(400, "CONNECT requires an authority");
+    }
+    let Some((host, port)) = req
+        .uri()
+        .authority()
+        .and_then(|a| {
+            Some((
+                a.host().trim_matches(['[', ']']).to_ascii_lowercase(),
+                a.port_u16().filter(|p| *p != 0)?,
+            ))
+        })
+        .filter(|(h, _)| policy::tunnel_host(h))
+    else {
+        return refuse(400, "CONNECT requires host:port");
+    };
+    let intercept = host == "api.anthropic.com" && port == 443;
+    let permit = match shared.connections.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return refuse(503, "Too many active tunnels"),
+    };
+    let tls = shared.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if intercept && tls.1 <= (crate::now_ms() / 1000.0) as i64 {
+        return refuse(
+            503,
+            "Splitter certificate expired; renew before reconnecting",
+        );
+    }
+    let remote = if !intercept {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => Some(stream),
+            _ => return refuse(502, "Tunnel upstream unavailable"),
+        }
+    } else {
+        None
+    };
+    let accepted = tunnel(&mut req, move |mut io, signal| async move {
+        let _permit = permit;
+        let connected = async {
+            if let Some(mut remote) = remote {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut io, &mut remote) => {}
+                    _ = signal.aborted() => {}
+                }
+            } else if let Ok(Ok(io)) =
+                tokio::time::timeout(intercept::HANDSHAKE, tls.0.accept(io)).await
+            {
+                // Shutdown is the decrypted app's: it lets an answer in progress finish.
+                tunnels.carry(io).await;
+            }
+        };
+        tokio::select! { _ = connected => {}, _ = stopped(shared.stop.subscribe()) => {} }
+    });
+    accepted.unwrap_or_else(IntoResponse::into_response)
 }
 
 const HOP: &[&str] = &[
@@ -409,10 +425,16 @@ impl Middleware for Decrypted {
             }
             return websocket(s.clone(), req, target).await;
         }
+        let left = client_left(req.extensions());
         let (parts, body) = req.into_parts();
-        let mut body = match tokio::time::timeout(Duration::from_secs(120), to_bytes(body, s.cfg.max_body_bytes)).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(_)) => return refuse(413, "Request exceeds splitter body limit"),
+        let mut body = match tokio::time::timeout(
+            Duration::from_secs(120),
+            bytes_up_to(body, s.cfg.max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(Some(b))) => b,
+            Ok(Ok(None) | Err(_)) => return refuse(413, "Request exceeds splitter body limit"),
             Err(_) => return refuse(408, "Request body timed out"),
         };
         let mut identity = None;
@@ -466,8 +488,18 @@ impl Middleware for Decrypted {
         tracker.identity = identity;
         let side = review.map(|request| (request, target.clone(), headers.clone()));
         // Exactly one upstream attempt. Account failover is the pool's responsibility.
-        let sent = s.http.request(parts.method, target).headers(headers).body(body).send();
-        let response = match tokio::time::timeout(s.cfg.header_timeout, sent).await {
+        let sent = s
+            .http
+            .request(parts.method, target)
+            .headers(headers)
+            .body(body)
+            .send();
+        let sent = tokio::select! {
+            sent = tokio::time::timeout(s.cfg.header_timeout, sent) => sent,
+            // The tracker reports the cancellation; nobody is left to read the answer.
+            _ = left => return refuse(502, "Client left before the upstream answered"),
+        };
+        let response = match sent {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 tracker.fail(502, "UPSTREAM_UNAVAILABLE");
@@ -529,7 +561,8 @@ impl Middleware for Decrypted {
                 }
             }
         });
-        Relay::new(status, headers, Body::from_stream(out)).into_response()
+        // The tunnel is over once its client closes its side, so a quiet answer ends there too.
+        Relay::new(status, headers, Body::from_stream(out).ends_with_client()).into_response()
     }
 }
 
@@ -692,7 +725,12 @@ async fn websocket(s: Arc<Shared>, req: Request, target: String) -> Response {
     let status = response.status();
     let headers = clean(response.headers());
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        return Relay::new(status, headers, Body::from_stream(response.bytes_stream())).into_response();
+        return Relay::new(
+            status,
+            headers,
+            Body::from_stream(response.bytes_stream()).ends_with_client(),
+        )
+        .into_response();
     }
     let Ok(mut remote) = response.upgrade().await else {
         return refuse(502, "Control WebSocket upgrade failed");

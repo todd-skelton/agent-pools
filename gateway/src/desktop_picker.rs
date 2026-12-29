@@ -9,22 +9,22 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use corten::axum::{
-    Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{FromRequestParts, Request},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    response::{IntoResponse, Response},
+use corten::extract::{FromRequestParts, bytes_up_to};
+use corten::http::{
+    Body, Bytes, HeaderMap, HeaderValue, IntoResponse, Method, Request, Response, StatusCode,
+    header,
 };
-use corten::{App, Middleware, Next, Relay, upgrade::Upgrade};
+use corten::{
+    App, Middleware, Next, Relay,
+    upgrade::{Upgrade, tunnel},
+};
 use futures_util::{StreamExt, stream};
-use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
-use tower::ServiceExt;
 
 use crate::claude_split::{Observe, policy};
+use crate::intercept::{self, Tunnels, client_left};
 
 pub const HOST: &str = "claude.ai";
 const REWRITE_LIMIT: usize = 16 * 1024 * 1024;
@@ -131,10 +131,7 @@ struct Shared {
 }
 
 #[derive(Clone)]
-pub struct Proxy {
-    shared: Arc<Shared>,
-    decrypted: Router,
-}
+pub struct Proxy(Arc<Shared>);
 #[derive(Clone)]
 struct Decrypted(Arc<Shared>);
 
@@ -161,11 +158,11 @@ pub fn pac(port: u16) -> String {
 }
 
 /// The decrypted claude.ai surface on its own, for tests that skip the TLS hop.
-pub fn decrypted(cfg: Config) -> Result<Router, String> {
+pub fn decrypted(cfg: Config) -> Result<App<impl Middleware>, String> {
     Ok(build(cfg)?.1)
 }
 
-fn build(cfg: Config) -> Result<(Arc<Shared>, Router), String> {
+fn build(cfg: Config) -> Result<(Arc<Shared>, App<Decrypted>), String> {
     if cfg.rows.is_empty() {
         return Err("No pool rows to add; the catalog has no admitted OpenAI selections".into());
     }
@@ -186,13 +183,21 @@ fn build(cfg: Config) -> Result<(Arc<Shared>, Router), String> {
     let http = http.build().map_err(|_| "Could not initialize verified upstream TLS")?;
     let tls = RwLock::new(cfg.tls.clone());
     let rows = RwLock::new(Arc::new(cfg.rows.clone()));
-    let shared = Arc::new(Shared { cfg, tls, rows, http, upstream, connections: Arc::new(Semaphore::new(128)) });
-    let router = App::new(corten::Routes::new())
+    let shared = Arc::new(Shared {
+        cfg,
+        tls,
+        rows,
+        http,
+        upstream,
+        connections: Arc::new(Semaphore::new(128)),
+    });
+    let decrypted = App::new(corten::Routes::new())
         .policy(corten::security::Policy::new().host(HOST))
         .deadline(None)
-        .middleware(Decrypted(shared.clone()))
-        .router();
-    Ok((shared, router))
+        .shutdown_grace(crate::SHUTDOWN_GRACE)
+        .max_request_head(64 * 1024)
+        .middleware(Decrypted(shared.clone()));
+    Ok((shared, decrypted))
 }
 
 /// Replaces the claude.ai leaf for new tunnels (open tunnels keep theirs) and the pool rows.
@@ -222,12 +227,18 @@ impl Shared {
 pub fn app(cfg: Config) -> Result<(App<Proxy>, Handle), String> {
     let (shared, decrypted) = build(cfg)?;
     let handle = Handle(shared.clone());
+    let (tunnels, incoming) = intercept::channel();
+    let opening = shared.clone();
     let app = App::new(corten::Routes::new())
         .policy(corten::security::Policy::new().any_host())
         .deadline(None)
-        .header_timeout(None)
+        .shutdown_grace(crate::SHUTDOWN_GRACE)
         .max_connections(256)
-        .middleware(Proxy { shared, decrypted });
+        .connect(move |req| open(opening.clone(), tunnels.clone(), req))
+        .task("desktop-picker-decrypted", move |_| {
+            intercept::serve(incoming, decrypted, std::future::pending())
+        })
+        .middleware(Proxy(shared));
     Ok((app, handle))
 }
 
@@ -251,8 +262,8 @@ fn refuse(status: u16, message: &'static str) -> Response {
 }
 
 impl Middleware for Proxy {
-    async fn call(&self, mut req: Request, _next: impl Next) -> Response {
-        let shared = &self.shared;
+    async fn call(&self, req: Request, next: impl Next) -> Response {
+        let shared = &self.0;
         if req.method() == Method::GET && req.uri().path() == "/proxy.pac" {
             let mut res = Response::new(Body::from(pac(shared.cfg.port)));
             res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ns-proxy-autoconfig"));
@@ -269,39 +280,34 @@ impl Middleware for Proxy {
         if req.method() != Method::CONNECT {
             return refuse(405, "CONNECT only");
         }
-        let target = req.uri().authority().map(|a| (a.host().to_ascii_lowercase(), a.port_u16()));
-        if req.uri().path_and_query().is_some() || target != Some((HOST.into(), Some(443))) {
-            return refuse(403, "Only claude.ai:443 is accepted");
-        }
-        let Ok(permit) = shared.connections.clone().try_acquire_owned() else {
-            return refuse(503, "Too many active tunnels");
-        };
-        let on = hyper::upgrade::on(&mut req);
-        let tls = shared.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let (router, shared) = (self.decrypted.clone(), shared.clone());
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(Ok(upgraded)) = tokio::time::timeout(Duration::from_secs(10), on).await else {
-                return;
-            };
-            let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), tls.accept(TokioIo::new(upgraded))).await else {
-                emit(&shared, json!({"route":"desktop-picker-tls-failed"}));
-                return;
-            };
-            let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let router = router.clone();
-                async move { router.oneshot(req.map(Body::new)).await }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(30))
-                .max_buf_size(64 * 1024)
-                .serve_connection(TokioIo::new(tls), service)
-                .with_upgrades()
-                .await;
-        });
-        Response::new(Body::empty())
+        next.run(req).await
     }
+}
+
+/// Answers a CONNECT for claude.ai:443, the only destination accepted, and hands the decrypted
+/// connection to [`Decrypted`].
+async fn open(shared: Arc<Shared>, tunnels: Tunnels, mut req: Request) -> Response {
+    let target = req
+        .uri()
+        .authority()
+        .map(|a| (a.host().to_ascii_lowercase(), a.port_u16()));
+    if req.uri().path_and_query().is_some() || target != Some((HOST.into(), Some(443))) {
+        return refuse(403, "Only claude.ai:443 is accepted");
+    }
+    let Ok(permit) = shared.connections.clone().try_acquire_owned() else {
+        return refuse(503, "Too many active tunnels");
+    };
+    let tls = shared.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
+    // Shutdown is the decrypted app's: it lets an answer in progress finish.
+    let accepted = tunnel(&mut req, move |io, _signal| async move {
+        let _permit = permit;
+        let Ok(Ok(io)) = tokio::time::timeout(intercept::HANDSHAKE, tls.accept(io)).await else {
+            emit(&shared, json!({"route":"desktop-picker-tls-failed"}));
+            return;
+        };
+        tunnels.carry(io).await;
+    });
+    accepted.unwrap_or_else(IntoResponse::into_response)
 }
 
 const HOP: &[&str] = &[
@@ -448,14 +454,18 @@ impl Middleware for Decrypted {
         if req.headers().contains_key(header::UPGRADE) {
             return websocket(s.clone(), req, target).await;
         }
-        let state = matches!(*req.method(), Method::PUT | Method::POST | Method::PATCH) && path.contains("/model_selector_state/");
+        let state = matches!(*req.method(), Method::PUT | Method::POST | Method::PATCH)
+            && path.contains("/model_selector_state/");
+        let left = client_left(req.extensions());
         let (parts, body) = req.into_parts();
         let mut headers = clean(&parts.headers);
         // Identity everywhere, so any JSON response can be inspected wherever the list arrives.
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let mut selection = None;
         let outgoing = if state {
-            let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), to_bytes(body, STATE_LIMIT)).await else {
+            let Ok(Ok(Some(bytes))) =
+                tokio::time::timeout(Duration::from_secs(30), bytes_up_to(body, STATE_LIMIT)).await
+            else {
                 return refuse(413, "Model selector state body unreadable or too large");
             };
             let ours = |id: &str| {
@@ -473,7 +483,11 @@ impl Middleware for Decrypted {
         if let Some(b) = outgoing {
             request = request.body(b);
         }
-        let response = match tokio::time::timeout(s.cfg.header_timeout, request.send()).await {
+        let sent = tokio::select! {
+            sent = tokio::time::timeout(s.cfg.header_timeout, request.send()) => sent,
+            _ = left => return refuse(502, "The client left before claude.ai answered"),
+        };
+        let response = match sent {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => return refuse(502, "claude.ai unavailable through the desktop picker proxy"),
             Err(_) => return refuse(504, "claude.ai timed out through the desktop picker proxy"),
@@ -487,7 +501,12 @@ impl Middleware for Decrypted {
             return Relay::new(status, headers, Body::from(bytes)).into_response();
         }
         if !(status == StatusCode::OK && json_identity(&headers)) {
-            return Relay::new(status, headers, Body::from_stream(response.bytes_stream())).into_response();
+            return Relay::new(
+                status,
+                headers,
+                Body::from_stream(response.bytes_stream()).ends_with_client(),
+            )
+            .into_response();
         }
         // Buffer up to the limit; a longer body is relayed as read so far plus the rest.
         let mut upstream = response.bytes_stream();
@@ -505,8 +524,10 @@ impl Middleware for Decrypted {
         }
         if !complete {
             let rest = upstream.map(|c| c.map_err(std::io::Error::other));
-            let body = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(buffered)) }).chain(rest);
-            return Relay::new(status, headers, Body::from_stream(body)).into_response();
+            let body = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(buffered)) })
+                .chain(rest);
+            return Relay::new(status, headers, Body::from_stream(body).ends_with_client())
+                .into_response();
         }
         if !buffered.windows(MARKER.len()).any(|w| w == MARKER) {
             return Relay::new(status, headers, Body::from(buffered)).into_response();
@@ -544,7 +565,12 @@ async fn websocket(s: Arc<Shared>, req: Request, target: String) -> Response {
     let status = response.status();
     let headers = clean(response.headers());
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        return Relay::new(status, headers, Body::from_stream(response.bytes_stream())).into_response();
+        return Relay::new(
+            status,
+            headers,
+            Body::from_stream(response.bytes_stream()).ends_with_client(),
+        )
+        .into_response();
     }
     let Ok(mut remote) = response.upgrade().await else {
         return refuse(502, "claude.ai WebSocket upgrade failed");
