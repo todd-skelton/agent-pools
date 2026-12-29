@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 
 use local::Local;
 pub(super) use local::Codex;
+pub(super) use programs::installed;
 
 const PATH: &str = "/v1/agent-pools/bridge";
 const USAGE: &str = "usage: bridge mcp|hook|hold|status <client-dir>";

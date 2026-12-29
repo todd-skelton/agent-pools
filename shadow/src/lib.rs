@@ -94,6 +94,10 @@ pub fn run() -> std::io::Result<()> {
             let args: Vec<String> = std::env::args().skip(2).collect();
             return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::remote::command(&args));
         }
+        Some("maintenance") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(claude_client::maintenance::command(&args));
+        }
         Some("codex-models") => return codex_catalog::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-projects") => return claude_client::projects::command(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("claude-rc-worker") => {

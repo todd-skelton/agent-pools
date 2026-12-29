@@ -7,6 +7,7 @@ mod certificates;
 pub mod desktop_picker;
 pub mod instructions;
 mod key;
+pub mod maintenance;
 mod notice;
 mod private;
 pub mod remote;
@@ -286,6 +287,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
                     return std::future::pending().await;
                 }
                 remote::keep(remote_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
+    let maintenance_profile = profile.to_path_buf();
+    let app = app.task("maintenance", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                maintenance::keep(maintenance_profile).await
             } => {}
             _ = signal.aborted() => {}
         }

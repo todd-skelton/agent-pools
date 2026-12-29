@@ -1705,6 +1705,24 @@ the splitter at that moment is cut. Codex does not use the splitter.
 The manifest lists builds by platform (`windows-x64`, `linux-x64`), so others can be added.
 This does not update the pool host's own services, which still install with `deploy/`.
 
+### Upkeep of the apps
+
+The client also does the upkeep that would otherwise need a scheduled task on each machine. `maintenance` in
+`splitter.json` sets it, read again every five minutes:
+
+| Setting | Default | Does |
+|---|---|---|
+| `updateApps` | `true` | once a day, `codex update` and `claude update` for the commands installed on the machine, and removes all but the three newest Claude versions, never one in use. The desktop apps update themselves |
+| `keepChatGpt` | `false` | on Windows, opens the ChatGPT app again within about five minutes of it being closed or crashing, at most three times an hour. A phone reaches Codex on Windows only while that app runs |
+
+```json
+"maintenance": { "updateApps": true, "keepChatGpt": true }
+```
+
+`pools-rs maintenance run <client-dir>` updates the apps at once, and `maintenance status` shows the last updates.
+A new version or a failure is logged once as `app-update` in `splitter-events.jsonl`; a failed update is tried again
+after four hours. Only the client of the user's own Claude profile does this.
+
 ### Shared instructions
 
 The pool's owner can keep the instructions that hold on all their machines in one place: a new machine gets

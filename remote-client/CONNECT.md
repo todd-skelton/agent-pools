@@ -163,6 +163,11 @@ titles, and that `"bridge": { "acceptFrom": [] }` in `splitter.json` turns that 
 Codex hook described there is optional, and runs only after the user trusts it (**Settings > Hooks**, or
 `/hooks`).
 
+The splitter also updates the `codex` and `claude` commands once a day. Tell the user so, and that
+`"maintenance": { "updateApps": false }` in `splitter.json` turns that off. On Windows, offer
+`"keepChatGpt": true` there to a user who wants to reach Codex from their phone: it opens the ChatGPT app again
+whenever it is closed. See `Upkeep of the apps` in the [README](../README.md#upkeep-of-the-apps).
+
 **Linux** (x86-64, with a systemd user session, and a key made with `--store file` in step 1):
 
 ```bash
