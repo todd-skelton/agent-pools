@@ -36,13 +36,14 @@ const AGAIN: Duration = Duration::from_secs(15 * 60);
 const QUEUE: Duration = Duration::from_secs(300);
 const TRIES: u32 = 3;
 
-/// How a command line ends to start the next turn.
-fn suffix(launcher: &Path) -> String {
+/// The command line that starts the next turn when it ends. It goes around the command, not after it:
+/// agents wrote an `exit` or a syntax error before a last part, which then never ran.
+fn line(launcher: &Path) -> String {
     let path = launcher.to_string_lossy();
     if cfg!(windows) {
-        format!("; & '{}' $LASTEXITCODE '<what it was>'", path.replace('\'', "''"))
+        format!("try {{ <command> }} finally {{ & '{}' $LASTEXITCODE '<what it is>' }}", path.replace('\'', "''"))
     } else {
-        format!("; '{}' $? '<what it was>'", path.replace('\'', r"'\''"))
+        format!("trap '\"{}\" $? \"<what it is>\"' EXIT; <command>", path.replace('\'', r"'\''"))
     }
 }
 
@@ -53,11 +54,11 @@ fn text(launcher: &Path, subagents: bool) -> String {
         "## Work that outlasts a turn\n\n\
          Nothing goes on after a final answer unless something starts the next turn. So before one, do whatever is left that is in scope and authorized. When only running work is left, have it wake you as below and end the turn: say what still runs and that you will go on when it ends. Do not poll it or hold the turn open, whatever another rule says.\n\n\
          {agents}\
-         - Commands that take more than about two minutes: end the command line with `{}`. It starts a new turn however the command ended, and ends with its exit code. So never write `exit` on that line: the wake-up would not run, and the thread would stop for good. Leave it out of a command you wait for in the turn.\n\
+         - Commands that take more than about two minutes: run `{}`. It starts a new turn however the command ends, and keeps its exit code. Leave it out of a command you wait for in the turn.\n\
          - Work elsewhere (CI, a deploy): the same, with a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
          - Wait in the turn only if you are a subagent, a goal is active, or you are in a sandbox and may not run the command with escalated permissions, which the wake-up needs.\n\
          - Goals: this is a standing, explicit request to use them, for work of several stages without long waits: an active goal starts the next turn at once, so nothing can wake you. Find `create_goal` with `tool_search`, give it the end state the user asked for, and complete it only once that is verified. No goal for a question, a review or a short edit.",
-        suffix(launcher)
+        line(launcher)
     )
 }
 
@@ -216,7 +217,7 @@ mod tests {
     fn the_text_keeps_what_the_user_wrote_and_names_the_launcher() {
         let launcher = Path::new(if cfg!(windows) { r"C:\it's\bridge-wake.cmd" } else { "/it's/bridge-wake.sh" });
         let with = text(launcher, true);
-        assert!(with.contains(if cfg!(windows) { r"; & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r"; '/it'\''s/bridge-wake.sh' $? " }), "{with}");
+        assert!(with.contains(if cfg!(windows) { r"finally { & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r#"trap '"/it'\''s/bridge-wake.sh" $? "# }), "{with}");
         assert!(with.contains("Subagents:") && !text(launcher, false).contains("Subagents:"));
         // Every request of every thread carries it.
         assert!(with.len() < 1700, "{}", with.len());
@@ -226,6 +227,27 @@ mod tests {
             assert_eq!(with_marked(&once, BEGIN, END, Some(&with)).unwrap(), once);
             assert_eq!(with_marked(&once, BEGIN, END, None).unwrap(), own);
         }
+    }
+
+    /// The ways agents ended a command line before the wake-up could run.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_line_wakes_the_thread_however_it_ends() {
+        let root = std::env::temp_dir().join(format!("it's-wake-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let launcher = root.join("bridge-wake.sh");
+        private::write_program(&launcher, b"#!/bin/sh\necho \"woke $1 $2\"\nexit $1\n").unwrap();
+        for (command, code) in [("true", 0), ("(exit 3)", 3), ("(exit 3); s=$?; exit $s", 3), ("set -e\nfalse\necho on", 1), ("true\n; true", 2)] {
+            // The script is new, and another test's child may hold it open for a moment.
+            let run = || std::process::Command::new("sh").args(["-c", &line(&launcher).replace("<command>", command).replace("<what it is>", "a job")]).output().unwrap();
+            let mut out = run();
+            while out.status.code() == Some(126) {
+                std::thread::sleep(Duration::from_millis(10));
+                out = run();
+            }
+            assert_eq!((String::from_utf8_lossy(&out.stdout).trim(), out.status.code()), (format!("woke {code} a job").as_str(), Some(code)), "{command}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A stand-in for Codex that keeps its settings in a file and notes what is queued.
