@@ -2163,31 +2163,38 @@ fn openai_gets_back_what_it_encrypted_and_the_rest_as_text() {
 fn only_codex_itself_and_only_when_asked_gets_its_agents_adapted() {
     let message = json!({"type": "agent_message", "content": [{"type": "encrypted_content", "encrypted_content": "task"}]});
     let body = prompt(json!({"tools": [collaboration()], "input": [message]})).to_string();
-    let sent = |agent: Option<&'static str>, on: bool| {
-        let pool = pool(vec![codex("a")], vec![stream(&codex_events())]);
-        if on {
-            pool.service.set_agent_models(LISTED);
-        }
-        let agent: Vec<_> = agent
-            .map(|agent| ("user-agent", agent))
-            .into_iter()
-            .collect();
-        assert_eq!(pool.ask(ask_from(&agent, &body)).0, 200);
-        String::from_utf8(pool.sent().remove(0).body).unwrap()
-    };
-    for agent in [
-        "Codex Desktop/0.146.0-alpha.3 (Windows)",
-        "codex-tui/1",
-        "codex_cli_rs/0.144.1",
-        "codex_cli_rs",
-        " codex-tui/1",
+    let turn = ("x-codex-turn-metadata", r#"{"thread_id":"t"}"#);
+    let sent =
+        |agent: Option<&'static str>, turn: Option<(&'static str, &'static str)>, on: bool| {
+            let pool = pool(vec![codex("a")], vec![stream(&codex_events())]);
+            if on {
+                pool.service.set_agent_models(LISTED);
+            }
+            let agent: Vec<_> = agent
+                .map(|agent| ("user-agent", agent))
+                .into_iter()
+                .chain(turn)
+                .collect();
+            assert_eq!(pool.ask(ask_from(&agent, &body)).0, 200);
+            String::from_utf8(pool.sent().remove(0).body).unwrap()
+        };
+    for (agent, turn) in [
+        ("Codex Desktop/0.146.0-alpha.3 (Windows)", None),
+        ("codex-tui/1", None),
+        ("codex_cli_rs/0.144.1", None),
+        ("codex_cli_rs", None),
+        (" codex-tui/1", None),
+        // Codex takes the name of the app that started it, so any name can come with a turn.
+        ("codex_chatgpt_android_remote/0.180.0 (Ubuntu)", Some(turn)),
+        ("codex_exec/0.180.0", Some(turn)),
+        ("my-app/1", Some(turn)),
     ] {
-        let adapted = sent(Some(agent), true);
+        let adapted = sent(Some(agent), turn, true);
         assert!(
             adapted.contains("collaboration-optimize") && adapted.contains(r#""text":"task""#),
             "{agent}"
         );
-        assert_eq!(sent(Some(agent), false), body, "{agent}");
+        assert_eq!(sent(Some(agent), turn, false), body, "{agent}");
     }
     for agent in [
         None,
@@ -2196,7 +2203,7 @@ fn only_codex_itself_and_only_when_asked_gets_its_agents_adapted() {
         Some("codex-tui"),
         Some("my codex-tui/1"),
     ] {
-        assert_eq!(sent(agent, true), body, "{agent:?}");
+        assert_eq!(sent(agent, None, true), body, "{agent:?}");
     }
 }
 
