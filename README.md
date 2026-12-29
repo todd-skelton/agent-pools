@@ -1851,6 +1851,7 @@ user's Codex, 30 s after it starts and again every 6 hours:
 | Setting in `config.toml` | What it does |
 |---|---|
 | `features.wake_on_agent_messages = true` | the end of a subagent starts its parent's next turn. OpenAI marks the feature as under development. It is set only where Codex knows it and the user has not set it, and once: taken out, it stays out |
+| `thread_unload_delay_secs = 14400` | a thread that no app has open stays loaded for four hours. By default Codex closes it after about a minute and ends its commands, so nothing is left to wake it. Set as the feature is |
 | a marked block in `developer_instructions` | tells the agents when they may end a turn, and to end a long command with `bridge-wake`; the user's own text there stays |
 
 `bridge-wake.cmd` (`bridge-wake.sh` on Linux), in the client directory, takes the command's exit code and a
@@ -1858,13 +1859,14 @@ name for it, and queues a message for the thread whose shell it runs in (`CODEX_
 `codex queue`. The message starts the next turn, or waits for the running one to end, and says that it is
 not from the user. The launcher ends with the command's own exit code.
 
-- The thread must still be open in Codex: a closed one reads the message when it is next opened.
+- A restart of Codex or of the computer ends the commands and subagents that run. A message that was queued
+  is read when the thread is next opened.
 - Codex's sandbox does not let the command write Codex's queue, so there it needs escalated permissions.
   The text tells agents to wait in the turn otherwise.
 - A command that is killed with its shell sends nothing.
-- Threads get both settings when they start. Restart the ChatGPT app if new ones do not have them.
-- `"codexWake": false` in `splitter.json` takes both out at the next pass, and so does
-  `claude-models disable`. A machine without the client (macOS) has neither; `codex features enable
+- Threads get the settings when they start. Restart the ChatGPT app if new ones do not have them.
+- `"codexWake": false` in `splitter.json` takes them out at the next pass, and so does
+  `claude-models disable`. A machine without the client (macOS) has none of them; `codex features enable
   wake_on_agent_messages` there turns on the part for subagents.
 
 ### The agents' guide

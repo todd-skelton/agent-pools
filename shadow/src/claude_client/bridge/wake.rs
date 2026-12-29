@@ -2,6 +2,8 @@
 //! of a subagent or of a background command starts the next turn.
 //!
 //! - Subagents: Codex's own feature [`FEATURE`], off by default, which [`keep`] turns on.
+//! - Both: a thread that no app has open is closed after about a minute, and its commands with it.
+//!   [`DELAY`] keeps it for [`OPEN`].
 //! - Commands: Codex has nothing for them, so a command ends with `bridge-wake` ([`command`]),
 //!   which queues a message for the thread it ran in.
 //! - [`text`] tells the agents, as a marked block in Codex's `developer_instructions`: Claude reads
@@ -20,10 +22,12 @@ use super::local::{Codex, run};
 use super::{Settings, invalid, is_id};
 
 const FEATURE: &str = "wake_on_agent_messages";
+const DELAY: &str = "thread_unload_delay_secs";
+const OPEN: u64 = 4 * 3600;
 const TEXT: &str = "developer_instructions";
 const BEGIN: &str = "<!-- >>> agent-pools wake-ups (managed; edits inside are replaced) >>> -->";
 const END: &str = "<!-- <<< agent-pools wake-ups <<< -->";
-/// What became of the feature: `added` here, once, or `kept` as the user or this Codex had it.
+/// The settings added here, `{"added":[…]}`: each once, and none the user or this Codex had.
 const STATE: &str = "codex-wake.json";
 const FIRST: Duration = Duration::from_secs(30);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -53,7 +57,7 @@ fn text(launcher: &Path, subagents: bool) -> String {
         "## Work that outlasts a turn\n\n\
          After a final answer nothing goes on by itself, except as below. Before one, do what is left of the task and authorized, or arrange for it to go on. An answer that ends a turn early says what is still running and that you will continue when it ends.\n\n\
          {agents}\
-         - Commands: end one that will take more than about two minutes with `{}`. It starts a new turn when the command ends. So once nothing else is left to do, end the turn instead of polling: this goes before any rule to poll it or to keep the turn open while it runs. Leave it out of a command you wait for in this turn.\n\
+         - Commands: end one that will take more than about two minutes with `{}`. It starts a new turn when the command ends. So once nothing else is left to do, end the turn instead of polling: this goes before any rule to poll it or to keep the turn open while it runs. It has to run whatever the command does, so let nothing before it `exit`. Leave it out of a command you wait for in this turn.\n\
          - That needs full access to the computer. In a sandbox, run the command with escalated permissions if you may, else wait for it in the turn. A subagent always waits in its turn.\n\
          - Work elsewhere (CI, a deploy): use a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
          - Goals: this is a standing, explicit request to use them. For work of several stages that may outlast a turn, find the goal tools (`tool_search`), call `create_goal` with the end state the user asked for, and complete it only once that is verified. No goal for a single wait, a question, a review or a short edit. While a goal is active Codex starts the next turn at once, so wait for commands and subagents in the turn.",
@@ -61,32 +65,43 @@ fn text(launcher: &Path, subagents: bool) -> String {
     )
 }
 
-/// Puts the feature and the text in Codex's settings, or takes them out. Whether anything changed.
+/// The value at `key`, a path with dots, in what `config/read` answers.
+fn at<'a>(config: &'a Value, key: &str) -> &'a Value {
+    key.split('.').fold(config, |v, k| &v[k])
+}
+
+/// Puts the settings and the text in Codex's configuration, or takes them out. Whether anything changed.
 async fn place(profile: &Path, program: &str, on: bool) -> Result<bool, String> {
-    // A Codex from before the feature may refuse a setting it does not know.
-    let known = run(program, &["features", "list"], "").await?.lines().any(|l| l.split_whitespace().next() == Some(FEATURE));
+    let features = run(program, &["features", "list"], "").await?;
     let state = profile.join(STATE);
     let done = crate::live::read_json(&state).unwrap_or(Value::Null);
+    let mut added: Vec<Value> = done["added"].as_array().cloned().unwrap_or_default();
     let mut codex = Codex::start(program).await?;
-    let config = codex.request("config/read", json!({})).await?["config"].take();
-    let mut feature = config["features"][FEATURE].clone();
+    let mut config = codex.request("config/read", json!({})).await?["config"].take();
+    let feature = format!("features.{FEATURE}");
+    // An older Codex may refuse a setting it does not know. It names those it does, also unset.
+    let knows_feature = features.lines().any(|l| l.split_whitespace().next() == Some(FEATURE));
+    let knows_delay = config.get(DELAY).is_some();
     let mut writes = Vec::new();
-    // Once: a setting the user takes out stays out.
-    let adds = on && known && feature.is_null() && done["feature"] != "added";
-    if adds {
-        feature = json!(true);
-        writes.push((format!("features.{FEATURE}"), feature.clone()));
-    } else if !on && done["feature"] == "added" && feature == true {
-        writes.push((format!("features.{FEATURE}"), Value::Null));
+    for (key, value, known) in [(feature.as_str(), json!(true), knows_feature), (DELAY, json!(OPEN), knows_delay)] {
+        let ours = added.iter().any(|a| a == key);
+        // Once: a setting the user takes out stays out.
+        if on && known && !ours && at(&config, key).is_null() {
+            added.push(key.into());
+            writes.push((key.to_string(), value));
+        } else if !on && ours && *at(&config, key) == value {
+            writes.push((key.to_string(), Value::Null));
+        }
     }
-    let before = config[TEXT].as_str().unwrap_or_default();
-    let body = on.then(|| text(&update::launcher_file(profile, "bridge-wake"), feature == true));
-    let after = with_marked(before, BEGIN, END, body.as_deref()).map_err(|e| format!("{TEXT}: {e}; left untouched"))?;
+    let wakes = *at(&config, &feature) == true || writes.iter().any(|(k, v)| *k == feature && *v == true);
+    let before = config[TEXT].take().as_str().unwrap_or_default().to_string();
+    let body = on.then(|| text(&update::launcher_file(profile, "bridge-wake"), wakes));
+    let after = with_marked(&before, BEGIN, END, body.as_deref()).map_err(|e| format!("{TEXT}: {e}; left untouched"))?;
     if after != before {
         writes.push((TEXT.into(), if after.is_empty() { Value::Null } else { json!(after) }));
     }
-    if adds || on && done.is_null() {
-        private::write(&state, json!({ "feature": if adds { "added" } else { "kept" } }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    if on && done["added"] != json!(added) {
+        private::write(&state, json!({ "added": added }).to_string().as_bytes()).map_err(|e| e.to_string())?;
     }
     for (key, value) in &writes {
         codex.request("config/value/write", json!({ "keyPath": key, "value": value, "mergeStrategy": "replace" })).await?;
@@ -117,7 +132,7 @@ async fn sync(profile: &Path) -> Result<(&'static str, Duration), String> {
     Ok(("in place", EVERY))
 }
 
-/// Keeps both in Codex's settings for as long as the splitter runs: `Connect-Machine` rewrites a
+/// Keeps all of it in Codex's settings for as long as the splitter runs: `Connect-Machine` rewrites a
 /// part of them, and Codex may be installed or updated later.
 pub(in super::super) async fn keep(profile: &Path) {
     let mut last = None;
@@ -275,6 +290,16 @@ for line in sys.stdin:
         place(&root, &program, true).await.unwrap();
         assert!(now()["features"].get(FEATURE).is_none() && !now()[TEXT].as_str().unwrap().contains("Subagents:"));
         std::fs::remove_file(root.join(STATE)).unwrap();
+        // The thread's delay goes the same way, where Codex names it.
+        set(json!({ DELAY: null }));
+        place(&root, &program, true).await.unwrap();
+        assert_eq!(now()[DELAY], OPEN);
+        place(&root, &program, false).await.unwrap();
+        assert!(now()[DELAY].is_null());
+        set(json!({ DELAY: 60 }));
+        place(&root, &program, true).await.unwrap();
+        place(&root, &program, false).await.unwrap();
+        assert_eq!(now()[DELAY], 60);
         // A Codex that does not know the feature is not given it.
         std::fs::write(root.join("old"), "").unwrap();
         set(json!({}));
