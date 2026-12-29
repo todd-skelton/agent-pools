@@ -2,11 +2,13 @@
 //! case starts recording upstreams (the pool and the service) and the gateway on loopback.
 //! Where a status differs by design (README, `lib.rs`), the case says so.
 
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use corten::axum::{self, Router, body::Body, extract::Request, response::Response};
+use corten::extract::bytes_up_to;
+use corten::http::{Body, HeaderMap, Request, Response};
 use pools_gateway::{Client, Config, app, sha256};
 use serde_json::{Value, json};
 
@@ -18,7 +20,7 @@ const POOL_KEY: &str = "pool-fixture-key";
 #[derive(Clone, Debug)]
 struct Seen {
     path: String,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     body: String,
 }
 
@@ -32,23 +34,31 @@ struct Upstream {
 async fn upstream(handler: Handler) -> Upstream {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let s = seen.clone();
-    let router = Router::new().fallback(move |req: Request| {
+    let service = tower::service_fn(move |req: Request| {
         let (s, handler) = (s.clone(), handler.clone());
         async move {
             let (parts, body) = req.into_parts();
-            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+            let body = bytes_up_to(body, 64 * 1024 * 1024)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let seen = Seen {
                 path: parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default(),
                 headers: parts.headers,
                 body: String::from_utf8_lossy(&body).into_owned(),
             };
             s.lock().unwrap().push(seen.clone());
-            handler(&seen)
+            Ok::<_, Infallible>(handler(&seen))
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(corten::Server::default().serve_on(
+        vec![listener],
+        service,
+        std::future::pending(),
+    ));
     Upstream { url, seen }
 }
 
@@ -119,7 +129,7 @@ async fn model_catalog_requires_machine_auth_and_never_relays_private_registry_d
     assert_eq!(f.call("GET", "/v1/agent-pools/models", &[("cookie", &cookie)], None).await.status, 401);
     let r = f.call("GET", "/v1/agent-pools/models", &[("x-api-key", MACHINE_KEY)], None).await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.headers["cache-control"], "no-store");
+    assert_eq!(r.headers["cache-control"], "private, no-store");
     assert!(!r.body.contains("private-account"));
     assert!(!r.body.contains("gpt-retired"));
     let catalog: pools_gateway::model_catalog::Catalog = serde_json::from_str(&r.body).unwrap();
@@ -265,7 +275,7 @@ async fn client_releases_are_handed_to_machines_only_and_only_as_the_manifest_na
     *approved.lock().unwrap() = Some("client-abc1234".into());
     let r = f.call("GET", "/v1/agent-pools/client", &key, None).await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.headers["cache-control"], "no-store");
+    assert_eq!(r.headers["cache-control"], "private, no-store");
     // The manifest travels as the exact text that was signed.
     let envelope: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(envelope, json!({"schema":"agent-pools-client/v1","version":"client-abc1234","manifest":manifest,"signature":"c2ln"}));
@@ -323,7 +333,7 @@ async fn a_proxy_key_reads_the_catalog_on_a_machine_host_only() {
     let tailnet = ("host", "pool.tailnet.test:8330");
     let r = f.call("GET", "/v1/agent-pools/models", &[tailnet, ("authorization", "Bearer proxy-fixture-key")], None).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.headers["cache-control"], "no-store");
+    assert_eq!(r.headers["cache-control"], "private, no-store");
     assert!(r.body.contains("gpt-fixture"));
     assert_eq!(f.call("GET", "/v1/agent-pools/models", &[tailnet, ("x-api-key", "proxy-fixture-key")], None).await.status, 200);
     // A key the proxy refuses, the public hostname, and every other route still need a machine.
@@ -430,7 +440,15 @@ async fn inference_with_a_machine_key_reaches_the_pool_with_the_pool_key_only() 
     for h in ["cookie", "cf-connecting-ip", "x-forwarded-for", "authorization"] {
         assert!(!got.headers.contains_key(h), "{h} reached the pool");
     }
-    assert!(eventually(|| f.events("public-request").iter().any(|e| e["client"] == "work-pc" && e["status"] == 200)).await);
+    assert!(
+        eventually(|| f
+            .events("public-request")
+            .iter()
+            .any(|e| e["client"] == "work-pc"
+                && e["content_type"] == "application/json"
+                && e["status"] == 200))
+        .await
+    );
 }
 
 #[tokio::test]
@@ -679,8 +697,18 @@ async fn repeated_failures_from_one_address_are_throttled() {
     // Agent Pools sends no Retry-After; the port says when the 15-minute window ends.
     let wait: u64 = locked.headers["retry-after"].to_str().unwrap().parse().unwrap();
     assert!((1..=900).contains(&wait), "{wait}");
-    assert_eq!(locked.headers["cache-control"], "no-store");
-    assert_eq!(f.call("GET", "/v1/models", &[("x-api-key", MACHINE_KEY), from("198.51.100.8")], None).await.status, 200);
+    assert_eq!(locked.headers["cache-control"], "private, no-store");
+    assert_eq!(
+        f.call(
+            "GET",
+            "/v1/models",
+            &[("x-api-key", MACHINE_KEY), from("198.51.100.8")],
+            None
+        )
+        .await
+        .status,
+        200
+    );
     assert_eq!(f.events("public-auth-rejected").len(), 1);
 }
 
@@ -747,6 +775,65 @@ async fn a_client_that_leaves_a_stream_ends_the_upstream_request() {
     assert!(f.events("public-request").is_empty());
 }
 
+/// A model can think for minutes between events. No write fails in that time, so the client's
+/// leaving is all that can end the upstream request.
+#[tokio::test]
+async fn a_client_that_leaves_a_quiet_stream_ends_the_upstream_request() {
+    use futures_util::StreamExt;
+    struct Ended(Arc<tokio::sync::Notify>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let ended = Arc::new(tokio::sync::Notify::new());
+    let e = ended.clone();
+    let quiet: Handler = Arc::new(move |_| {
+        let pieces =
+            futures_util::stream::unfold((true, Ended(e.clone())), |(first, ended)| async move {
+                if !first {
+                    std::future::pending::<()>().await;
+                }
+                Some((Ok::<_, std::io::Error>("data: 0\n\n"), (false, ended)))
+            });
+        // The stub ends its own answer when the gateway leaves it.
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(pieces).ends_with_client())
+            .unwrap()
+    });
+    let f = fixture_with(quiet, json_service(), |_| {}).await;
+    let url = format!("http://127.0.0.1:{}/v1/messages", f.port);
+    let res = f
+        .http
+        .post(url)
+        .header("host", HOST)
+        .header("x-api-key", MACHINE_KEY)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let mut stream = res.bytes_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("a first piece")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"data: 0\n\n");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ended.notified())
+            .await
+            .is_err(),
+        "the client is still reading"
+    );
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), ended.notified())
+        .await
+        .expect("the upstream request outlived its client");
+    assert!(f.events("public-request").is_empty());
+}
+
 /// What Corten answers itself under the gateway (corten#117 point 2): recorded for the issue.
 #[tokio::test]
 async fn failures_corten_answers_itself() {
@@ -796,7 +883,14 @@ async fn a_relayed_page_and_its_csp() {
     assert_eq!(r.status, 200, "{}", r.body);
     let csp: Vec<_> = r.headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap().to_string()).collect();
     // corten#172: the upstream's own policy, in place of the app's, so the page's scripts run.
-    assert_eq!(csp, ["default-src 'self'; script-src 'nonce-upstream'"]);
+    // Beside it, the gateway's own word on who may frame the page.
+    assert_eq!(
+        csp,
+        [
+            "default-src 'self'; script-src 'nonce-upstream'",
+            "frame-ancestors 'none'"
+        ]
+    );
     // The app's other security headers still apply.
     assert_eq!(r.headers.get("x-content-type-options").map(|v| v.to_str().unwrap()), Some("nosniff"));
 }
@@ -845,9 +939,12 @@ async fn the_live_dashboard_through_the_gateway_when_asked() {
     let csp: Vec<String> = page.headers().get_all("content-security-policy").iter().map(|v| v.to_str().unwrap().to_string()).collect();
     let body = page.text().await.unwrap();
     // The page is drawn per request (relative times, sizes from data), so its policy is not the
-    // same bytes twice; it is the service's own, one header, allowing the page's style block by
-    // its hash and no style attribute.
-    assert_eq!(csp.len(), 1, "{csp:?}");
+    // same bytes twice; it is the service's own, allowing the page's style block by its hash and
+    // no style attribute. The gateway adds only who may frame the page.
+    assert!(
+        csp[1..].iter().all(|c| c == "frame-ancestors 'none'"),
+        "{csp:?}"
+    );
     let direct_csp = csp[0].clone();
     assert!(!direct_csp.contains("style-src-attr"), "{direct_csp}");
     if let Some(style) = body.split("<style>").nth(1).and_then(|s| s.split("</style>").next()) {

@@ -44,12 +44,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use corten::axum::body::Body;
-use corten::axum::extract::Request;
-use corten::axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use corten::axum::response::{IntoResponse, Response};
+use corten::extract::bytes_up_to;
+use corten::http::{
+    Body, HeaderMap, HeaderName, HeaderValue, IntoResponse, Method, Request, Response, StatusCode,
+    header,
+};
 use corten::prelude::*;
-use corten::{ClientIp, Relay};
+use corten::{Challenge, ClientIp, Relay};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -60,6 +61,7 @@ pub mod client_release;
 pub mod instructions;
 pub mod claude_split;
 pub mod desktop_picker;
+mod intercept;
 pub mod model_catalog;
 
 // The sign-in page's stylesheet, compiled into the program.
@@ -112,9 +114,16 @@ pub struct Config {
     pub session_days: f64,
     pub max_failures: u32,
     pub failure_window_ms: f64,
+    /// How long an answer still streaming when shutdown begins may go on.
+    pub shutdown_grace: std::time::Duration,
     /// Milliseconds since the epoch.
     pub now: Hook<f64>,
 }
+
+/// How long the gateway and the splitter let streams in progress go on once shutdown begins, as
+/// the dashboard's app does. Without it Corten closes them after 5 seconds, since these apps have
+/// no deadline to extend it.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Config {
     /// The defaults public-gateway.mjs has: 30-day sessions, 30 failures in 15 minutes.
@@ -138,6 +147,7 @@ impl Config {
             session_days: 30.0,
             max_failures: 30,
             failure_window_ms: 15.0 * 60_000.0,
+            shutdown_grace: SHUTDOWN_GRACE,
             now: Arc::new(now_ms),
         }
     }
@@ -210,7 +220,12 @@ pub fn app(config: Config) -> Result<App<Headers>, String> {
         .policy(policy)
         // Streams run for many minutes; a model may think long before its first byte.
         .deadline(None)
-        .middleware(Headers { hostname: config.hostname.clone(), machine_hosts: config.machine_hosts.clone(), gw: gw.clone() })
+        .shutdown_grace(config.shutdown_grace)
+        .middleware(Headers {
+            hostname: config.hostname.clone(),
+            machine_hosts: config.machine_hosts.clone(),
+            gw: gw.clone(),
+        })
         .api(move |routes| v1::api(routes, gw).deadline(None).errors(anthropic_error)))
 }
 
@@ -263,7 +278,13 @@ impl Headers {
             _ => return Err(Request::from_parts(parts, body)),
         };
         let mut own = parts.clone();
-        let ip = ip_of(<ClientIp as corten::axum::extract::OptionalFromRequestParts<Gw>>::from_request_parts(&mut own, gw).await.unwrap_or(None));
+        let ip = ip_of(
+            <ClientIp as corten::extract::OptionalFromRequestParts<Gw>>::from_request_parts(
+                &mut own, gw,
+            )
+            .await
+            .unwrap_or(None),
+        );
         if gw.locked(&ip) {
             return Err(Request::from_parts(parts, body));
         }
@@ -418,9 +439,18 @@ impl corten::Identify<Gw> for Machine {
     /// public-gateway.mjs's `inference` checks: an address with too many failures is refused
     /// before its key is looked at (429); a missing or unknown key is a 401 and a failure counted
     /// against the address.
-    async fn identify(parts: &corten::axum::http::request::Parts, gw: &Gw) -> Result<Machine, corten::Refused> {
+    async fn identify(
+        parts: &corten::http::request::Parts,
+        gw: &Gw,
+    ) -> Result<Machine, corten::Refused> {
         let mut own = parts.clone();
-        let ip = ip_of(<ClientIp as corten::axum::extract::OptionalFromRequestParts<Gw>>::from_request_parts(&mut own, gw).await.unwrap_or(None));
+        let ip = ip_of(
+            <ClientIp as corten::extract::OptionalFromRequestParts<Gw>>::from_request_parts(
+                &mut own, gw,
+            )
+            .await
+            .unwrap_or(None),
+        );
         if let Some(wait) = gw.locked_for(&ip) {
             return Err(corten::Refused::too_many(wait).message("Too many failed attempts; try again later"));
         }
@@ -428,8 +458,19 @@ impl corten::Identify<Gw> for Machine {
         match gw.find_client(presented.as_ref().map(|p| p.0.as_str())) {
             Some(client) => Ok(Machine(client)),
             None => {
-                gw.fail(&ip, parts.uri.path(), if presented.is_some() { "unknown-key" } else { "no-key" });
-                Err(corten::Refused::unauthorized().message("Invalid API key"))
+                gw.fail(
+                    &ip,
+                    parts.uri.path(),
+                    if presented.is_some() {
+                        "unknown-key"
+                    } else {
+                        "no-key"
+                    },
+                );
+                Err(
+                    corten::Refused::unauthorized(Challenge::bearer("Agent Pools"))
+                        .message("Invalid API key"),
+                )
             }
         }
     }
@@ -561,7 +602,7 @@ async fn alerts_after(State(gw): State<Gw>, corten::Caller(Machine(client)): cor
 }
 
 async fn bridge_body(body: Body) -> Option<Value> {
-    serde_json::from_slice(&corten::axum::body::to_bytes(body, bridge::MAX_BODY).await.ok()?).ok()
+    serde_json::from_slice(&bytes_up_to(body, bridge::MAX_BODY).await.ok()??).ok()
 }
 
 /// The owner's shared instructions, for a machine that gets them ([`instructions::Instructions::answer`]).
@@ -664,6 +705,7 @@ impl corten::answer::Answer for Out {
     const FORMAT: corten::answer::Format = corten::answer::Format::Json;
     type Inputs = corten::answer::AnyInputs;
     type Rows = corten::answer::NotAFeed;
+    type Kind = corten::answer::AnyAnswer;
 }
 
 /// Agent Pools' `json(res, status, error, type)`: `{"type":"error","error":{"type","message"}}`.
@@ -879,6 +921,10 @@ impl Gw {
             out.remove(h);
         }
         out.remove(header::SET_COOKIE);
+        let events = out
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
         let mut done = Some(done);
         let mut stream = res.bytes_stream();
         let body = async_stream(move |yield_| async move {
@@ -892,7 +938,18 @@ impl Gw {
                 done(status.as_u16());
             }
         });
-        Out::Relay(Relay::new(status, out, Body::from_stream(body)))
+        let body = Body::from_stream(body);
+        // An event stream can be quiet for minutes, so the client's leaving has to end it: no
+        // write would fail in the meantime.
+        Out::Relay(Relay::new(
+            status,
+            out,
+            if events {
+                body.ends_with_client()
+            } else {
+                body
+            },
+        ))
     }
 
     /// Codex's model list from the pool, with the pool's auto-compact limit set on each model
@@ -998,11 +1055,23 @@ async fn inference(State(gw): State<Gw>, corten::Caller(Machine(client)): corten
         headers.insert("x-api-key", HeaderValue::from_str(&key).unwrap_or(HeaderValue::from_static("")));
     }
     let started = (gw.c().now)();
-    let path_q = parts.uri.path_and_query().map_or(path.clone(), |p| p.as_str().to_string());
+    let path_q = parts
+        .uri
+        .path_and_query()
+        .map_or(path.clone(), |p| p.as_str().to_string());
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string();
     let (g2, method) = (gw.clone(), parts.method.clone());
     let done = move |status: u16| {
         let ms = (g2.c().now)() - started;
-        g2.emit("public-request", json!({ "client": client.name, "method": method.as_str(), "path": path, "status": status, "ms": ms }));
+        g2.emit("public-request", json!({ "client": client.name, "method": method.as_str(), "path": path, "content_type": content_type, "status": status, "ms": ms }));
     };
     if parts.method == Method::GET && parts.uri.path() == "/v1/models" && parts.uri.query().is_some_and(|q| form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "client_version")) {
         return gw.codex_models(&path_q, headers, done).await;
@@ -1045,7 +1114,13 @@ async fn login_page(req: Req) -> Out {
     }
 }
 
-async fn login(req: Req, State(gw): State<Gw>, ip: Option<ClientIp>, headers: HeaderMap, body: corten::axum::body::Bytes) -> Out {
+async fn login(
+    req: Req,
+    State(gw): State<Gw>,
+    ip: Option<ClientIp>,
+    headers: HeaderMap,
+    body: corten::http::Bytes,
+) -> Out {
     let ip = ip_of(ip);
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(gw.0.public_origin.as_str()) {
         return error(StatusCode::FORBIDDEN, "Same-origin form required", "permission_error");
@@ -1127,7 +1202,7 @@ async fn dashboard_write(State(gw): State<Gw>, req: Request) -> Out {
     let Some(kind) = kind.filter(|_| form) else {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Form required", "error");
     };
-    let Ok(body) = corten::axum::body::to_bytes(body, 64 * 1024).await else {
+    let Ok(Some(body)) = bytes_up_to(body, 64 * 1024).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "Body too large", "error");
     };
     let s = &gw.0.service;
@@ -1152,7 +1227,7 @@ async fn refresh(State(gw): State<Gw>, req: Request) -> Out {
     if !parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").starts_with("application/json") {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required", "error");
     }
-    let Ok(body) = corten::axum::body::to_bytes(body, 64 * 1024).await else {
+    let Ok(Some(body)) = bytes_up_to(body, 64 * 1024).await else {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "Body too large", "error");
     };
     let mut headers = HeaderMap::new();

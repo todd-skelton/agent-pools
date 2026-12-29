@@ -1,12 +1,8 @@
 //! Offline parity checks through real authenticated CONNECT + TLS + Corten sockets.
 use base64::Engine;
-use corten::axum::{
-    Router,
-    body::{Body, to_bytes},
-    extract::Request,
-    http::HeaderMap,
-    response::Response,
-};
+use corten::extract::{FromRequestParts, bytes_up_to};
+use corten::http::{Body, HeaderMap, IntoResponse, Request, Response};
+use corten::upgrade::Upgrade;
 use futures_util::{SinkExt, StreamExt};
 use pools_gateway::claude_split::{self, Config, Handle};
 use serde_json::{Value, json};
@@ -74,16 +70,34 @@ fn pair() -> (TlsAcceptor, Vec<u8>) {
     (TlsAcceptor::from(Arc::new(config)), der)
 }
 
+/// A stub upstream that answers every request itself. An app rather than a plain service, since it
+/// answers WebSockets too.
+struct Stub<F>(F);
+impl<F, Fut> corten::Middleware for Stub<F>
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    async fn call(&self, req: Request, _next: impl corten::Next) -> Response {
+        (self.0)(req).await
+    }
+}
+
 async fn upstream() -> (u16, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>) {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let log = seen.clone();
-    let router = Router::new().fallback(move |mut req: Request| {
+    let stub = Stub(move |req: Request| {
         let log = log.clone();
         async move {
-            let upgrade = req.headers().contains_key("upgrade").then(|| hyper::upgrade::on(&mut req));
-            let (p, b) = req.into_parts();
-            let mode = p.headers.get("x-fixture-mode").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-            let bytes = to_bytes(b, 64 * 1024 * 1024).await.unwrap();
+            let (mut p, b) = req.into_parts();
+            let upgrade = Upgrade::from_request_parts(&mut p, &()).await.ok();
+            let mode = p
+                .headers
+                .get("x-fixture-mode")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let bytes = bytes_up_to(b, 64 * 1024 * 1024).await.unwrap().unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             log.lock().unwrap().push(Seen {
                 path: p.uri.to_string(),
@@ -91,25 +105,24 @@ async fn upstream() -> (u16, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
                 body: bytes.to_vec(),
                 dropped: dropped.clone(),
             });
-            if let Some(on) = upgrade {
-                let key = p.headers["sec-websocket-key"].as_bytes();
-                let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key);
-                tokio::spawn(async move {
-                    let io = hyper_util::rt::TokioIo::new(on.await.unwrap());
-                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(io, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
+            if let Some(upgrade) = upgrade {
+                let switch = upgrade.websocket(|io, _| async move {
+                    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        io,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
                     while let Some(Ok(message)) = ws.next().await {
                         if ws.send(message).await.is_err() {
                             break;
                         }
                     }
                 });
-                return Response::builder()
-                    .status(101)
-                    .header("connection", "Upgrade")
-                    .header("upgrade", "websocket")
-                    .header("sec-websocket-accept", accept)
-                    .body(Body::empty())
-                    .unwrap();
+                return switch.into_response();
+            }
+            if mode == "headers-never" {
+                std::future::pending::<()>().await;
             }
             if mode == "headers-slow" {
                 tokio::time::sleep(Duration::from_millis(400)).await;
@@ -139,28 +152,37 @@ async fn upstream() -> (u16, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
                 } else {
                     b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec()
                 };
-                let body = futures_util::stream::unfold((0, mode, Dropped(dropped)), move |(n, mode, guard)| {
-                    let (first, stop) = (first.clone(), stop.clone());
-                    async move {
-                        let chunk = match n {
-                            0 => first,
-                            1 if mode == "cancel" => {
-                                std::future::pending::<()>().await;
-                                unreachable!()
-                            }
-                            1 if mode == "truncated" => return None,
-                            1 => {
-                                tokio::time::sleep(Duration::from_millis(if mode == "idle" { 600 } else { 150 })).await;
-                                stop
-                            }
-                            _ => return None,
-                        };
-                        Some((Ok::<_, std::io::Error>(chunk), (n + 1, mode, guard)))
-                    }
-                });
+                let quiet = mode == "cancel";
+                let body = futures_util::stream::unfold(
+                    (0, mode, Dropped(dropped)),
+                    move |(n, mode, guard)| {
+                        let (first, stop) = (first.clone(), stop.clone());
+                        async move {
+                            let chunk =
+                                match n {
+                                    0 => first,
+                                    1 if mode == "cancel" => {
+                                        std::future::pending::<()>().await;
+                                        unreachable!()
+                                    }
+                                    1 if mode == "truncated" => return None,
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(
+                                            if mode == "idle" { 600 } else { 150 },
+                                        ))
+                                        .await;
+                                        stop
+                                    }
+                                    _ => return None,
+                                };
+                            Some((Ok::<_, std::io::Error>(chunk), (n + 1, mode, guard)))
+                        }
+                    },
+                );
+                let body = Body::from_stream(body);
                 return Response::builder()
                     .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(body))
+                    .body(if quiet { body.ends_with_client() } else { body })
                     .unwrap();
             }
             if mode == "rate-limit" {
@@ -179,8 +201,12 @@ async fn upstream() -> (u16, Arc<Mutex<Vec<Seen>>>, tokio::task::JoinHandle<()>)
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let app = corten::App::new(corten::Routes::new())
+        .policy(corten::security::Policy::new().any_host())
+        .deadline(None)
+        .middleware(stub);
     let task = tokio::spawn(async move {
-        corten::axum::serve(listener, router).await.unwrap();
+        corten::serve_on(vec![listener], app).await.unwrap();
     });
     (port, seen, task)
 }
@@ -773,6 +799,42 @@ async fn client_cancellation_closes_the_pool_stream_without_replay() {
             .iter()
             .any(|e| e["error"] == "CLIENT_CANCELLED" && e["complete"] == false)
     );
+}
+
+/// The upstream request must not go on, holding a pool slot, until an answer nobody wants starts.
+#[tokio::test]
+async fn a_client_that_leaves_before_the_answer_cancels_the_pool_request() {
+    let f = fixture(|_| {}).await;
+    let sent = tokio::spawn(
+        f.client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-fixture-mode", "headers-never")
+            .body("{}")
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while f.pool.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pool got the request");
+    assert_eq!(f.handle.quiet(), None);
+    sent.abort();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["error"] == "CLIENT_CANCELLED")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pool request outlived its client");
+    assert!(f.handle.quiet().is_some());
 }
 
 #[tokio::test]

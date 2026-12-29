@@ -13,6 +13,9 @@
 //!    this one adopts what it started: the service can be handed over either way without the
 //!    proxy stopping.
 //! 4. The service's stop leaves the proxy running for the next supervisor.
+//! 5. Before any of this, the selected proxy must pass `Install::check_proxy`. Until it does, the
+//!    proxy that runs is neither retired nor restarted and none is started: the reason is logged
+//!    (`proxy-selection-refused`) and the check made again, after 20 s, doubling to 5 minutes.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +49,9 @@ pub struct Supervisor {
     lookup_ms: Mutex<Option<u64>>,
     /// `healthRunning`'s other half: one restart decision at a time.
     deciding: AtomicBool,
+    /// `Install::check_proxy` passed. It holds while this service runs, so a proxy that exits is
+    /// started again whatever the files say by then.
+    cleared: AtomicBool,
     http: reqwest::Client,
 }
 
@@ -65,7 +71,11 @@ impl Supervisor {
             respawn_ms: Mutex::new(None),
             lookup_ms: Mutex::new(None),
             deciding: AtomicBool::new(false),
-            http: reqwest::Client::builder().no_proxy().build().expect("an HTTP client with no TLS and no proxy builds"),
+            cleared: AtomicBool::new(false),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("an HTTP client with no TLS and no proxy builds"),
         })
     }
 
@@ -126,6 +136,15 @@ impl Supervisor {
     async fn child(self: Arc<Self>) {
         if self.closing() {
             return;
+        }
+        if !self.cleared.load(Ordering::SeqCst) {
+            if let Err(reason) = self.host.install.check_proxy(&self.exe) {
+                let ms = self.next_respawn_ms(0);
+                self.event("proxy-selection-refused", json!({ "name": NAME, "executable": self.exe, "reason": reason, "retryInMs": ms }));
+                self.again(ms);
+                return;
+            }
+            self.cleared.store(true, Ordering::SeqCst);
         }
         let record = super::read_json(&self.record_path()).ok();
         let (exe, config, root) = (self.exe.to_string_lossy().into_owned(), self.config.to_string_lossy().into_owned(), self.host.install.root.to_string_lossy().into_owned());
@@ -270,7 +289,10 @@ impl Supervisor {
     /// the long degraded limit. Only the recorded process, still this install's, is ended; the
     /// child's exit (or the adopted watch) starts the next.
     pub async fn after_check(&self, managed: bool) {
-        if self.closing() || self.deciding.swap(true, Ordering::SeqCst) {
+        if self.closing()
+            || !self.cleared.load(Ordering::SeqCst)
+            || self.deciding.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let alive = managed || self.proxy_alive().await;

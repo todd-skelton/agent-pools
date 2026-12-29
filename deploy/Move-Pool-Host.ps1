@@ -199,9 +199,10 @@ function Tunnel-Processes {
   $config = Join-Path $Root 'state\cloudflared\config.yml'
   @(Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($config, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
 }
+# One left running would go on refreshing the tokens beside the Linux host's.
 function Proxy-Processes {
-  $dir = (Join-Path $Root 'proxy') + '\'
-  @(Get-CimInstance Win32_Process -Filter "Name='cli-proxy-api.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) })
+  $dir = (Join-Path $Root 'pool-rs') + '\'
+  @(Get-CimInstance Win32_Process -Filter "Name='pool-proxy.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) })
 }
 function Healthy-Here([int]$port) {
   try { (Invoke-RestMethod "http://127.0.0.1:$port/api/health" -TimeoutSec 3 -NoProxy).service -eq 'agent-pools' } catch { $false }

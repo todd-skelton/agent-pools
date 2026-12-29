@@ -19,7 +19,7 @@
 //! | `GET /api/health`, `POST /api/refresh`, `/api/login`, `/api/callback` | on a copy only (`run-copy`): the write side, through the stand-in proxy; 404 on the read-only shadow |
 //! | `POST /api/shutdown` | on a copy only: with the run's management key as a Bearer, 202 and the copy stops (`corten::shutdown`); other writes get 503 while it does |
 
-use corten::axum::http::StatusCode;
+use corten::http::StatusCode;
 use corten::prelude::*;
 use pool_core::js;
 use serde_json::{Value, json};
@@ -330,7 +330,12 @@ async fn model_guide_json(State(shadow): State<Shared>) -> JsonStatus {
 /// `POST /api/work` `{ id, project?, kind?, provider?, model?, effort?, rootSid?, ended? }`:
 /// records a declaration (an upsert by `id`) and answers it as it now reads. It is never
 /// refused for capacity; only a malformed write (400) or the file (500) fails it.
-async fn work_declare(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+async fn work_declare(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
     let copy = match copy_of(&shadow) {
         Ok(c) => c,
         Err(e) => return e,
@@ -372,17 +377,37 @@ async fn recorded(shadow: &Shared, read: fn(&std::path::Path) -> Result<Value, S
 
 /// `POST /api/known-resets`: records or takes off an announced reset, then a refresh cycle
 /// rebuilds the forecast with it.
-async fn known_resets_write(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
-    record(&shadow, owner, &headers, &body, |root, input, now| crate::known_resets::write(root, input, now).map(|l| pool_core::forecast::known::document(&l))).await
+async fn known_resets_write(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
+    record(&shadow, owner, &headers, &body, |root, input, now| {
+        crate::known_resets::write(root, input, now)
+            .map(|l| pool_core::forecast::known::document(&l))
+    })
+    .await
 }
 
 /// `POST /api/promotions`: the same for a usage promotion.
-async fn promotions_write(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
-    record(&shadow, owner, &headers, &body, |root, input, now| crate::promotions::write(root, input, now).map(|l| pool_core::forecast::promo::document(&l))).await
+async fn promotions_write(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
+    record(&shadow, owner, &headers, &body, |root, input, now| {
+        crate::promotions::write(root, input, now).map(|l| pool_core::forecast::promo::document(&l))
+    })
+    .await
 }
 
 async fn record(
-    shadow: &Shared, owner: Owner, headers: &corten::axum::http::HeaderMap, body: &[u8],
+    shadow: &Shared,
+    owner: Owner,
+    headers: &corten::http::HeaderMap,
+    body: &[u8],
     write: fn(&std::path::Path, &Value, f64) -> Result<Value, crate::known_resets::Refusal>,
 ) -> JsonStatus {
     let copy = match copy_of(shadow) {
@@ -433,7 +458,7 @@ async fn value_json(State(shadow): State<Shared>) -> RawJson {
 }
 
 /// A JSON body passed on as its bytes.
-pub struct RawJson(StatusCode, corten::axum::body::Bytes);
+pub struct RawJson(StatusCode, corten::http::Bytes);
 
 impl RawJson {
     /// pool-service.mjs `send(res, status, { error })`.
@@ -442,11 +467,14 @@ impl RawJson {
     }
 }
 
-impl corten::axum::response::IntoResponse for RawJson {
-    fn into_response(self) -> corten::axum::response::Response {
-        let mut res = corten::axum::response::Response::new(corten::axum::body::Body::from(self.1));
+impl corten::http::IntoResponse for RawJson {
+    fn into_response(self) -> corten::http::Response {
+        let mut res = corten::http::Response::new(corten::http::Body::from(self.1));
         *res.status_mut() = self.0;
-        res.headers_mut().insert(corten::axum::http::header::CONTENT_TYPE, corten::axum::http::HeaderValue::from_static("application/json"));
+        res.headers_mut().insert(
+            corten::http::header::CONTENT_TYPE,
+            corten::http::HeaderValue::from_static("application/json"),
+        );
         res
     }
 }
@@ -455,6 +483,7 @@ impl corten::answer::Answer for RawJson {
     const FORMAT: corten::answer::Format = corten::answer::Format::Json;
     type Inputs = corten::answer::AnyInputs;
     type Rows = corten::answer::NotAFeed;
+    type Kind = corten::answer::AnyAnswer;
 }
 
 fn copy_of(shadow: &Shared) -> Result<std::sync::Arc<crate::writer::Copy>, JsonStatus> {
@@ -471,12 +500,17 @@ async fn health_json(State(shadow): State<Shared>) -> JsonStatus {
 
 /// `POST /api/shutdown` (the guardian's graceful stop): the run's management key as a Bearer, or
 /// 403; then 202, sent before the connection closes, and the copy stops.
-async fn api_shutdown(State(shadow): State<Shared>, headers: corten::axum::http::HeaderMap) -> JsonStatus {
+async fn api_shutdown(
+    State(shadow): State<Shared>,
+    headers: corten::http::HeaderMap,
+) -> JsonStatus {
     let copy = match copy_of(&shadow) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    let presented = headers.get(corten::axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let presented = headers
+        .get(corten::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
     if presented != Some(format!("Bearer {}", copy.management_key).as_str()) {
         return error(StatusCode::FORBIDDEN, "Unauthorized");
     }
@@ -501,12 +535,20 @@ fn tailnet_origin(shadow: &Shared, owner: Owner) -> Option<&str> {
 /// The checks pool-service.mjs puts before every write: from this origin (or `also`, the
 /// tailnet page's), as JSON, at most 8 KiB, parsed (`{}` when empty). Its own origin is
 /// `http://<the Host it was asked for>`.
-fn json_input(headers: &corten::axum::http::HeaderMap, body: &[u8], also: Option<&str>) -> Result<Value, JsonStatus> {
-    let header = |name: corten::axum::http::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
-    let own = header(corten::axum::http::header::HOST).map(|h| format!("http://{h}"));
-    let origin = header(corten::axum::http::header::ORIGIN);
-    let same_origin = (own.is_some() && origin == own.as_deref()) || (also.is_some() && origin.map(|o| o.trim_end_matches('/')) == also);
-    if !same_origin || !header(corten::axum::http::header::CONTENT_TYPE).is_some_and(|t| t.starts_with("application/json")) {
+fn json_input(
+    headers: &corten::http::HeaderMap,
+    body: &[u8],
+    also: Option<&str>,
+) -> Result<Value, JsonStatus> {
+    let header = |name: corten::http::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let own = header(corten::http::header::HOST).map(|h| format!("http://{h}"));
+    let origin = header(corten::http::header::ORIGIN);
+    let same_origin = (own.is_some() && origin == own.as_deref())
+        || (also.is_some() && origin.map(|o| o.trim_end_matches('/')) == also);
+    if !same_origin
+        || !header(corten::http::header::CONTENT_TYPE)
+            .is_some_and(|t| t.starts_with("application/json"))
+    {
         return Err(error(StatusCode::FORBIDDEN, "Same-origin JSON required"));
     }
     if body.len() > 8192 {
@@ -520,7 +562,12 @@ fn json_input(headers: &corten::axum::http::HeaderMap, body: &[u8], also: Option
 
 /// `POST /api/refresh`: the stand-in's live model lists re-read (ignored when refused) and a
 /// refresh cycle started; 202 at once.
-async fn api_refresh(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+async fn api_refresh(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
     let copy = match copy_of(&shadow) {
         Ok(c) => c,
         Err(e) => return e,
@@ -540,7 +587,12 @@ async fn api_refresh(State(shadow): State<Shared>, Caller(owner): Caller<Owner>,
 }
 
 /// `POST /api/login` `{ provider }`: the stand-in's sign-in address for that provider.
-async fn api_login(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+async fn api_login(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
     let copy = match copy_of(&shadow) {
         Ok(c) => c,
         Err(e) => return e,
@@ -563,7 +615,12 @@ async fn api_login(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, h
 
 /// `POST /api/callback` `{ provider (a loginId), redirect_url, ... }`: passed to the stand-in's
 /// `oauth-callback`, which signs nothing in.
-async fn api_callback(State(shadow): State<Shared>, Caller(owner): Caller<Owner>, headers: corten::axum::http::HeaderMap, body: corten::axum::body::Bytes) -> JsonStatus {
+async fn api_callback(
+    State(shadow): State<Shared>,
+    Caller(owner): Caller<Owner>,
+    headers: corten::http::HeaderMap,
+    body: corten::http::Bytes,
+) -> JsonStatus {
     let copy = match copy_of(&shadow) {
         Ok(c) => c,
         Err(e) => return e,
@@ -651,8 +708,8 @@ async fn refresh_now(req: Req, State(shadow): State<Shared>, _owner: Caller<Owne
 /// A JSON body with a status of its own, as pool-service.mjs `send(res, status, doc)` answers.
 pub struct JsonStatus(StatusCode, JsJson);
 
-impl corten::axum::response::IntoResponse for JsonStatus {
-    fn into_response(self) -> corten::axum::response::Response {
+impl corten::http::IntoResponse for JsonStatus {
+    fn into_response(self) -> corten::http::Response {
         (self.0, Json(self.1)).into_response()
     }
 }
@@ -661,6 +718,7 @@ impl corten::answer::Answer for JsonStatus {
     const FORMAT: corten::answer::Format = corten::answer::Format::Json;
     type Inputs = corten::answer::AnyInputs;
     type Rows = corten::answer::NotAFeed;
+    type Kind = corten::answer::AnyAnswer;
 }
 
 /// `/api/summary` at the request's moment, from the answers kept for the inputs.

@@ -7,6 +7,7 @@
 //! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
 //! | [`local`] | either | lists, messages and starts the conversations on this machine |
 //! | [`local::hold`] | a process of its own (`bridge hold`) | runs a Codex thread the bridge started until its turn ends |
+//! | [`transfer`] | either | copies a conversation to another machine, and takes one in |
 //! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
 //! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
@@ -19,6 +20,7 @@ mod local;
 mod mcp;
 mod programs;
 pub(super) mod tools;
+mod transfer;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,7 +33,7 @@ pub(super) use local::Codex;
 pub(super) use programs::installed;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|hook|hold|status <client-dir>";
+const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -127,6 +129,11 @@ enum Request {
     List { app: Option<App>, search: Option<String>, limit: usize },
     Send { app: App, conversation_id: String, message: String, sender: Sender },
     Start { app: App, folder: String, title: String, message: String, sender: Sender },
+    /// The four steps of a [`transfer`]: may it come, its parts, all of them are there, go on with it.
+    Offer { transfer: String, app: App, folder: String },
+    Part { transfer: String, index: usize, data: String },
+    Import { transfer: String, title: String, parts: usize, sha256: String },
+    Resume { app: App, conversation_id: String, folder: String, title: String, message: String, left: Option<String>, user_said: Option<String> },
 }
 
 /// Where a new conversation's report goes.
@@ -157,8 +164,12 @@ fn is_id(id: &str) -> bool {
 
 impl Request {
     fn check(&self) -> Result<(), String> {
-        if let Request::Send { sender, .. } | Request::Start { sender, .. } = self
-            && let Some(said) = &sender.user_said
+        let said = match self {
+            Request::Send { sender, .. } | Request::Start { sender, .. } => &sender.user_said,
+            Request::Resume { user_said, .. } => user_said,
+            _ => &None,
+        };
+        if let Some(said) = said
             && (said.trim().is_empty() || said.chars().count() > MAX_QUOTE)
         {
             return Err(format!("user_said must be 1 to {MAX_QUOTE} characters; leave it out when the user did not ask for this"));
@@ -170,9 +181,14 @@ impl Request {
             }
             Request::Start { sender, .. } if !sender.reply_to.as_deref().is_none_or(is_id) => Err("reply_to must be a conversation's id".into()),
             // Windows signs in to the server a network path names, whoever named it.
-            Request::Start { folder, .. } if folder.starts_with(['\\', '/']) && folder[1..].starts_with(['\\', '/']) => Err("folder must not be a network path".into()),
+            Request::Start { folder, .. } | Request::Offer { folder, .. } | Request::Resume { folder, .. } if folder.starts_with(['\\', '/']) && folder[1..].starts_with(['\\', '/']) => Err("folder must not be a network path".into()),
             Request::Start { title, .. } if title.trim().is_empty() => Err("title must not be empty".into()),
-            Request::Send { message, .. } | Request::Start { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
+            // It becomes the name of a folder.
+            Request::Offer { transfer, .. } | Request::Part { transfer, .. } | Request::Import { transfer, .. } if !is_id(transfer) => Err("transfer must be an id".into()),
+            Request::Part { index, data, .. } if *index >= transfer::MAX_PARTS || data.len() > transfer::PART => Err("that part is too large".into()),
+            Request::Import { parts, .. } if !(1..=transfer::MAX_PARTS).contains(parts) => Err("that is not a number of parts".into()),
+            Request::Resume { conversation_id, .. } if !is_id(conversation_id) => Err("conversation_id must be an id".into()),
+            Request::Send { message, .. } | Request::Start { message, .. } | Request::Resume { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
                 Err(format!("message must be 1 to {MAX_MESSAGE} characters"))
             }
             _ => Ok(()),
@@ -182,12 +198,20 @@ impl Request {
     /// `from`: the machine that asks, or `None` for this one.
     async fn run(&self, local: &Local, from: Option<&str>) -> Result<Value, String> {
         self.check()?;
+        let incoming = || Ok::<_, String>(transfer::Incoming { local, from: from.ok_or("a conversation is copied from another machine")? });
         match self {
             Request::List { app, search, limit } => Ok(local.list(*app, search.as_deref(), *limit).await),
             Request::Send { app, conversation_id, message, sender } => local.send(*app, conversation_id, &envelope(message, sender, from, None), sender).await,
             Request::Start { app, folder, title, message, sender } => {
                 let reply = sender.reply_to.clone().map(|id| Reply { machine: from.map(String::from), app: sender.app, id });
                 local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, Some(*app)), reply).await
+            }
+            Request::Offer { transfer, app, folder } => incoming()?.offer(transfer, *app, folder),
+            Request::Part { transfer, index, data } => incoming()?.part(transfer, *index, data),
+            Request::Import { transfer, title, parts, sha256 } => incoming()?.import(transfer, &self::title(Some(title)), *parts, sha256).await,
+            Request::Resume { app, conversation_id, folder, title, message, left, user_said } => {
+                let text = transfer::arrival(incoming()?.from, folder, left.as_deref(), user_said.as_deref(), message);
+                local.resume(*app, conversation_id, folder, &self::title(Some(title)), &text).await
             }
         }
     }
@@ -276,7 +300,7 @@ async fn ask(profile: &Path, settings: &Settings, machine: &str, request: &Reque
 
 /// Runs one request another machine sent; the answer for it.
 async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value) -> Value {
-    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start")).map(String::from);
+    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start" | "offer" | "part" | "import" | "resume")).map(String::from);
     let result = if !settings.accepts(from) {
         Err("this machine does not accept messages from yours".to_string())
     } else {
@@ -288,7 +312,9 @@ async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value)
         }
     };
     // Who asked for what, never the text.
-    super::log(profile, json!({"route":"bridge-request","from":from,"op":op,"ok":result.is_ok()}));
+    if op.as_deref() != Some("part") || result.is_err() {
+        super::log(profile, json!({"route":"bridge-request","from":from,"op":op,"ok":result.is_ok()}));
+    }
     match result {
         Ok(ok) => json!({ "ok": ok }),
         Err(error) => json!({ "error": error }),
@@ -385,8 +411,14 @@ async fn hook(profile: &Path) {
 }
 
 pub async fn command(args: &[String]) -> std::io::Result<()> {
-    let [command, profile] = args else { return Err(invalid(USAGE)) };
+    let [command, profile, more @ ..] = args else { return Err(invalid(USAGE)) };
     let profile = std::path::absolute(profile)?;
+    if command == "transfer" {
+        return transfer_command(&profile, more).await;
+    }
+    if !more.is_empty() {
+        return Err(invalid(USAGE));
+    }
     match command.as_str() {
         "mcp" => mcp::serve(&profile).await,
         "hook" => {
@@ -394,6 +426,11 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             Ok(())
         }
         "hold" => local::hold(&profile, &Settings::read(&profile)?).await,
+        // What the splitter does, for a client directory without one.
+        "receive" => {
+            receive(profile).await;
+            Ok(())
+        }
         "status" => {
             super::update::attach_console();
             let settings = Settings::read(&profile)?;
@@ -403,6 +440,21 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         }
         _ => Err(invalid(USAGE)),
     }
+}
+
+/// `bridge transfer`, for the user at a terminal.
+async fn transfer_command(profile: &Path, args: &[String]) -> std::io::Result<()> {
+    super::update::attach_console();
+    let (app, id, machine, folder, message) = match args {
+        [app, id, machine, folder] => (app, id, machine, folder, None),
+        [app, id, machine, folder, message] => (app, id, machine, folder, Some(message.clone())),
+        _ => return Err(invalid(USAGE)),
+    };
+    let app = serde_json::from_value(json!(app)).map_err(|_| invalid(USAGE))?;
+    let order = transfer::Order { app, id: id.clone(), machine: machine.clone(), folder: folder.clone(), message, user_said: None };
+    let done = transfer::run(profile, &Settings::read(profile)?, order).await.map_err(invalid)?;
+    println!("{}", serde_json::to_string_pretty(&done)?);
+    Ok(())
 }
 
 fn accept_query(names: &[String]) -> String {
