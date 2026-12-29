@@ -82,6 +82,7 @@ use crate::account_runtime::{
     Millis, RoundFailure, RouteQuery, RuntimeError, SelectError, SessionIdentity,
     CODE_CONNECTION_LIFECYCLE, CODE_REQUEST_SCOPED,
 };
+use crate::client_versions::ClientVersions;
 use crate::compaction::CallerScope;
 use crate::images::{self, ImageEndpoint};
 use crate::routing_log::{self, RoutingLog};
@@ -120,13 +121,12 @@ const CLAUDE_EFFORT_BETA: &str = "effort-2025-11-24";
 const CLAUDE_FALLBACK_CREDIT_BETA: &str = "fallback-credit-2026-06-01";
 const CLAUDE_EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
 // The Go proxy supplies Claude's baseline CLI/device profile when the caller is not a native
-// Claude Code request. Anthropic uses these headers for OAuth admission, not just diagnostics.
-const CLAUDE_FINGERPRINT_USER_AGENT: &str = "claude-cli/2.1.280 (external, cli)";
+// Claude Code request. Anthropic uses these headers for OAuth admission, not just diagnostics, and
+// refuses newer models to an older Claude Code: the version is `ServiceConfig::client_versions`'.
 const CLAUDE_FINGERPRINT_PACKAGE: &str = "0.112.1";
 const CLAUDE_FINGERPRINT_RUNTIME: &str = "v26.3.0";
 const CLAUDE_FINGERPRINT_OS: &str = "MacOS";
 const CLAUDE_FINGERPRINT_ARCH: &str = "arm64";
-const CLAUDE_CODE_VERSION: &str = "2.1.280";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const PROXY_USER_AGENT: &str = concat!("pool-proxy/", env!("CARGO_PKG_VERSION"));
 /// The Go proxy's limit for one line of a stream, here for one event or whole answer.
@@ -365,6 +365,8 @@ pub struct ServiceConfig {
     pub routing_log_limit: u64,
     /// Who goes to the other provider while every account for a model is out of quota.
     pub quota_fallback: Option<QuotaFallback>,
+    /// The Claude Code that a request from another client is presented as.
+    pub client_versions: ClientVersions,
 }
 
 impl Default for ServiceConfig {
@@ -380,6 +382,7 @@ impl Default for ServiceConfig {
             routing_log_path: None,
             routing_log_limit: 0,
             quota_fallback: None,
+            client_versions: ClientVersions::new("", "", 0),
         }
     }
 }
@@ -1672,13 +1675,17 @@ impl<T: Transport> Service<T> {
         } else {
             body
         };
+        let claude_code = self
+            .config
+            .client_versions
+            .claude_code(self.shared.clock.now());
         let body = if call.client != Protocol::Claude
             && from == Protocol::Claude
             && picked.kind == CredentialKind::Oauth
             && picked.claude_account_uuid.is_some()
             && picked.claude_device_id.is_some()
         {
-            claude_code_identity_body(body)
+            claude_code_identity_body(body, &claude_code)
         } else {
             body
         };
@@ -1700,7 +1707,7 @@ impl<T: Transport> Service<T> {
             (Operation::Generate, Protocol::Codex) => (&self.config.codex_base_url, "/responses"),
         };
         let url = format!("{}{path}", base.trim_end_matches('/'));
-        let mut headers = upstream_headers(call, picked, !whole, fast, &session_id)?;
+        let mut headers = upstream_headers(call, picked, !whole, fast, &session_id, &claude_code)?;
         if call.operation == Operation::CountTokens {
             token_count::set_betas(&mut headers, &call.body);
         }
@@ -2107,7 +2114,7 @@ fn claude_identity_body(body: Vec<u8>, picked: &Picked, session_id: &str) -> Vec
 /// The Go proxy's OAuth cloak starts translated Codex turns with the two stable
 /// Claude Code system blocks. The short fingerprint is derived from the first
 /// user text exactly as the installed client does; no credential is involved.
-fn claude_code_identity_body(body: Vec<u8>) -> Vec<u8> {
+fn claude_code_identity_body(body: Vec<u8>, version: &str) -> Vec<u8> {
     let Ok(mut root) = serde_json::from_slice::<Value>(&body) else {
         return body;
     };
@@ -2132,12 +2139,11 @@ fn claude_code_identity_body(body: Vec<u8>) -> Vec<u8> {
         .into_iter()
         .map(|index| message_text.chars().nth(index).unwrap_or('0'))
         .collect();
-    let hash = hex_lower(
-        &Sha256::digest(format!("59cf53e54c78{selected}{CLAUDE_CODE_VERSION}").as_bytes())[..3],
-    );
+    let hash =
+        hex_lower(&Sha256::digest(format!("59cf53e54c78{selected}{version}").as_bytes())[..3]);
     let billing = json!({
         "type": "text",
-        "text": format!("x-anthropic-billing-header: cc_version={CLAUDE_CODE_VERSION}.{hash}; cc_entrypoint=cli;")
+        "text": format!("x-anthropic-billing-header: cc_version={version}.{hash}; cc_entrypoint=cli;")
     });
     let identity = json!({
         "type": "text",
@@ -2190,6 +2196,7 @@ fn upstream_headers(
     stream: bool,
     fast: bool,
     session_id: &str,
+    claude_code: &str,
 ) -> Result<HeaderMap, Failed> {
     let provider = picked.provider;
     let mut headers = HeaderMap::new();
@@ -2252,9 +2259,10 @@ fn upstream_headers(
                 .get(USER_AGENT)
                 .is_some_and(|value| value.as_bytes() == PROXY_USER_AGENT.as_bytes())
             {
+                let agent = format!("claude-cli/{claude_code} (external, cli)");
                 headers.insert(
                     USER_AGENT,
-                    HeaderValue::from_static(CLAUDE_FINGERPRINT_USER_AGENT),
+                    HeaderValue::from_str(&agent).expect("a version is digits and dots"),
                 );
             }
             headers
