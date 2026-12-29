@@ -22,11 +22,15 @@ const HEADING: &str = "Available model overrides (optional; inherited parent mod
 const MARKER: &str = "Spawns an agent";
 
 impl Call {
-    /// Whether one of Codex's own clients sent it. `codex exec` does not count, as in Go.
+    /// Whether Codex itself sent it. Codex calls itself after the app that started it
+    /// (`codex_chatgpt_android_remote`, `codex_exec`, any name an app gives), so what counts is the
+    /// header it describes its turn with. Go knew only the names here, and Claude agents failed
+    /// under every other.
     pub(super) fn is_from_codex(&self) -> bool {
         let agent = self.header("user-agent").unwrap_or_default().trim();
         self.client == Protocol::Codex
-            && (agent == "codex_cli_rs"
+            && (self.headers.contains_key("x-codex-turn-metadata")
+                || agent == "codex_cli_rs"
                 || ["Codex Desktop/", "codex-tui/", "codex_cli_rs/"]
                     .iter()
                     .any(|name| agent.starts_with(name)))

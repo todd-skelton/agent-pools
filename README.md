@@ -1208,6 +1208,12 @@ canary and token-refresh ownership checks pass.
    (the Go proxy had no limit). It now takes 512 MiB, as OpenAI does. For Claude, which refuses more
    than 128 MB, the oldest images of a Codex thread are replaced by notes, in steps of 40 MiB so that
    most turns keep the prompt cache.
+   Since the same day `codex.optimize-multi-agent-v2` in `proxy.yaml`, which keeps what Codex agents
+   write to each other readable for Claude, applies to every request with Codex's
+   `x-codex-turn-metadata` header. It had gone by the names of three clients, as in Go, but Codex takes
+   the name of the app that started it: a GPT thread under a server started from a phone, or in
+   `codex exec`, could not start a Claude subagent (`translation_failed`, "an encrypted agent message is
+   not translated").
 2. `Build-Pool-Proxy.ps1 -Version <v>` runs the `pool-proxy` test gate and release build.
 3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version <v>` builds and installs the pool
    binaries without changing the running proxy. Add `-Cutover -CanarySha256 <hash>` only after the
