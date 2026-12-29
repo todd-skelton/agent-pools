@@ -5,6 +5,8 @@
 //! `logs/usage-ledger/raw-YYYY-MM-DD.jsonl` by the UTC day of the request. Rows that cannot be
 //! written are held (up to `maxPendingRows`) for the next drain, old files are pruned once a day,
 //! and a problem is logged once each time it changes. On a copy the queue is the stand-in's.
+//! The rows also feed the prompt cache's watch ([`pool_core::cache::Watch`]), which tells the
+//! owner within minutes when a client's prompts stop being read from cache.
 //!
 //! One difference: a failed write's message is the operating system's text as Rust reports it,
 //! not Node's (`EEXIST: ...`).
@@ -16,8 +18,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use pool_core::cache::{Break, Watch};
 use pool_core::js;
 use pool_core::ledger::{LEDGER_DIR, LedgerConfig, ledger_config, ledger_row};
+use pool_core::refresh::Io;
 use serde_json::{Map, Value, json};
 
 const DAY_MS: f64 = 86_400_000.0;
@@ -72,6 +76,7 @@ pub struct Ledger {
     config: Mutex<LedgerConfig>,
     stats: Mutex<Stats>,
     inner: tokio::sync::Mutex<Inner>,
+    watch: Mutex<Watch>,
     /// Drains finished; a caller that waited through one shares it (single flight).
     drains: AtomicU64,
 }
@@ -90,6 +95,7 @@ impl Ledger {
             config: Mutex::new(LedgerConfig::default()),
             stats: Mutex::new(Stats::default()),
             inner: tokio::sync::Mutex::new(Inner { pending: Vec::new(), last_problem: String::new(), last_prune_day: None }),
+            watch: Mutex::new(Watch::default()),
             drains: AtomicU64::new(0),
         }
     }
@@ -157,7 +163,10 @@ impl Ledger {
             }
             for item in &items {
                 match ledger_row(item, &map) {
-                    Some(row) => inner.pending.push(row),
+                    Some(row) => {
+                        self.watch.lock().unwrap_or_else(|e| e.into_inner()).add(&row);
+                        inner.pending.push(row);
+                    }
                     None => dropped += 1,
                 }
             }
@@ -263,6 +272,22 @@ pub fn ledger_day(name: &str) -> Option<&str> {
     shape.then_some(day)
 }
 
+/// Logs and tells, once each, which clients' prompts stopped being read from cache.
+async fn watch_cache(ledger: &Ledger, io: &super::io::FileIo, now: f64) {
+    let pct = |v: f64| format!("{:.0}%", v * 100.0);
+    let report = io.memory.value();
+    let broken: Vec<Break> = ledger.watch.lock().unwrap_or_else(|e| e.into_inner()).check(report.as_ref().map(|(d, _)| &**d), now);
+    for b in &broken {
+        io.log_event("prompt-cache-broken", json!({ "provider": b.provider, "client": b.client, "model": b.model,
+            "requests": b.requests, "hitRate": b.hit_rate, "usualHitRate": b.usual }));
+        let body = format!(
+            "{} from {}: {} of the input of its last {} requests was read from the prompt cache, usually {}. This uses up quota several times as fast. If the proxy was just changed, go back to the one before (install-pool-rs.sh --rollback-proxy).",
+            b.model, b.client, pct(b.hit_rate), b.requests, pct(b.usual)
+        );
+        let _ = io.toast("Agent Pools: prompt cache broken", &body).await;
+    }
+}
+
 /// `scheduleLedger`: a first drain 5 s after the start, then one every `drainIntervalSeconds`
 /// after the last ends, only while the proxy answers (records wait in its queue meanwhile). On
 /// shutdown, a last drain of at most 5 s when the proxy answers, as pool-service.mjs's `stop`.
@@ -291,6 +316,7 @@ pub async fn run(
             if shown(ledger.stats()) != before {
                 changed();
             }
+            watch_cache(&ledger, &source, super::io::now_ms()).await;
         }
         wait = ledger.interval();
     }
@@ -440,6 +466,28 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["notes.txt", "raw-2026-10-14.jsonl", "raw-2026-9-1.jsonl"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn drained_rows_that_miss_the_prompt_cache_send_one_notification() {
+        let root = temp("watch");
+        let io = super::super::io::FileIo::new(root.clone(), "http://127.0.0.1:1".into(), "key".into());
+        let report = json!({ "cache": { "pairs": [{ "provider": "claude", "client": "claude-cli", "model": "claude-opus-5-5",
+            "window": { "requests": 4000, "hitRate": 0.97 } }] } });
+        io.memory.set_value(report, String::new());
+        let cold = json!({ "input_tokens": 80_000, "output_tokens": 600, "cache_read_tokens": 4_000, "cache_creation_tokens": 0 });
+        let queue = (0..60).map(|i| record(json!({ "timestamp": format!("2026-10-15T08:00:{i:02}Z"), "tokens": cold }))).collect();
+        let now = js::date_parse("2026-10-15T08:01:05Z").unwrap();
+        let ledger = Ledger::new(root.clone());
+        ledger.drain(&Fake::new(queue, json!({})), || now).await;
+        watch_cache(&ledger, &io, now).await;
+        watch_cache(&ledger, &io, now + 5_000.0).await;
+        let told = lines(root.join("logs/toasts.jsonl"));
+        assert_eq!(told.len(), 1, "{told:?}");
+        let body = told[0]["body"].as_str().unwrap();
+        assert!(body.starts_with("claude-opus-5-5 from claude-cli: 5% of the input of its last 60 requests"), "{body}");
+        assert_eq!(lines(root.join("logs/pool-events.jsonl"))[0]["type"], "prompt-cache-broken");
         std::fs::remove_dir_all(root).unwrap();
     }
 

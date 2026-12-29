@@ -27,6 +27,9 @@ pub const ADVICE_FORMAT: &str = "work-advice/v1";
 const HOUR: f64 = 3_600_000.0;
 /// A declaration with no end, update or usage for this long is no longer counted as running.
 pub const ACTIVE_FOR_MS: f64 = 2.0 * HOUR;
+/// Usage under a root session several declarations name may be any of theirs, so it keeps one of
+/// them running only this long after it was last written.
+pub const SHARED_ACTIVE_FOR_MS: f64 = 24.0 * HOUR;
 /// The shortest declared run used as a cost sample.
 const MIN_SAMPLE_HOURS: f64 = 0.05;
 /// How far a root may start before a declaration for routing-attempt calibration, which uses
@@ -459,8 +462,11 @@ pub fn build_advice_with(forecast: Option<&Value>, sessions: Option<&Value>, reg
                 (None, Some(r)) => (Some(r), Some(other)),
                 (None, None) => (None, None),
             };
-            let last = [d.started_at, d.updated_at, root.map_or(f64::NEG_INFINITY, |r| r.last_at)].into_iter().fold(f64::NEG_INFINITY, f64::max);
-            if d.ended_at.is_some() || now - last > ACTIVE_FOR_MS {
+            let written = d.started_at.max(d.updated_at);
+            let shared = d.root_sid.as_deref().and_then(|r| sharing.get(r)).is_some_and(|n| *n > 1);
+            let used = root.map_or(f64::NEG_INFINITY, |r| r.last_at);
+            let last = written.max(used);
+            if d.ended_at.is_some() || now - last > ACTIVE_FOR_MS || (shared && now - written > SHARED_ACTIVE_FOR_MS) {
                 continue;
             }
             let seen = root.is_some() && usage_at >= d.started_at;

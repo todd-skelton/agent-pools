@@ -1287,6 +1287,10 @@ impl<'a> Ctx<'a> {
             if recovered > 0.0 {
                 note.push_str(&format!("; {} of observations from history", duration_hours(get(get(f, "demand"), "reconstructedHours"))));
             }
+            let broken = or(get(get(f, "demand"), "brokenCacheHours"), 0.0);
+            if broken > 0.0 {
+                note.push_str(&format!("; {} with a broken prompt cache left out", duration_hours(get(get(f, "demand"), "brokenCacheHours"))));
+            }
             note
         };
         let runway = if missing_weight {

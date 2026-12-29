@@ -360,7 +360,8 @@ pub fn forecast_at(inp: &ForecastInputs, t: f64) -> Value {
 
 fn forecast_at_version(inp: &ForecastInputs, t: f64, guided: bool) -> Value {
     let settings = inp.install.settings();
-    let (config, _problems) = forecast::forecast_config(settings.get("capacityForecast"));
+    let (mut config, _problems) = forecast::forecast_config(settings.get("capacityForecast"));
+    config.broken_hours = pool_core::cache::broken_hours(inp.install.json("state/usage-value.json").as_ref());
     let accounts: Vec<Value> = match inp.pool.get("accounts") {
         Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),

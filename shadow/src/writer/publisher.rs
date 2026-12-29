@@ -116,6 +116,7 @@ impl Publisher {
             Ok(list) => config.promotions = list,
             Err(e) => problems.push(format!("promotions ignored: {e}")),
         }
+        config.broken_hours = pool_core::cache::broken_hours(self.memory.value().as_ref().map(|(d, _)| &**d));
         let keep_from = now - (config.lookback_hours + 48.0) * HOUR;
         let loaded = {
             let inner = self.inner.lock().unwrap();
