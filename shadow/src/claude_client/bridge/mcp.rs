@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::local::Local;
-use super::{App, MAX_MESSAGE, MAX_QUOTE, Request, Sender, Settings, ask, peers};
+use super::{App, MAX_MESSAGE, MAX_QUOTE, Request, Sender, Settings, ask, peers, transfer};
 
 /// The conversation this server runs for: the app from the client's name, and the id each app
 /// gives (Claude Code in the environment, Codex with every call).
@@ -50,6 +50,17 @@ struct StartArgs {
     user_said: Option<String>,
     #[serde(default)]
     expects_reply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferArgs {
+    machine: String,
+    app: Option<App>,
+    conversation_id: Option<String>,
+    folder: String,
+    message: Option<String>,
+    user_said: Option<String>,
 }
 
 /// What each app shows its agents before they look for a tool. Codex cuts a server's text at about
@@ -111,6 +122,24 @@ fn tools() -> Value {
                     "expects_reply": { "type": "boolean", "description": "True to have it report back when it is done: a Codex thread's final message, or a message the Claude session sends. It arrives later as a new message here; do not poll for it." }
                 },
                 "required": ["app", "folder", "title", "message"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        },
+        {
+            "name": "transfer_conversation",
+            "description": "Copy a Claude Code session or ChatGPT (Codex) thread, with what it knows, to another machine of the user's pool, where it goes on in the same app under a new id. Only when the user asked for it. The original stays as it is. Files do not go along: commit and push first what the copy needs, and name a folder there that has the same project. Copying a long ChatGPT thread can take a few minutes; do not start a second copy, look with list_conversations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "The machine it goes to, from other_machines in list_conversations." },
+                    "app": { "type": "string", "enum": ["claude", "chatgpt"], "description": "The app the conversation is in. Leave out with conversation_id for this conversation." },
+                    "conversation_id": { "type": "string", "description": "The conversation on this computer to copy. Leave out for this one; then stop working here once the copy has begun." },
+                    "folder": { "type": "string", "description": "Full path of an existing folder on that machine for it to work in. Claude goes on by itself only in a folder its user has trusted there." },
+                    "message": { "type": "string", "minLength": 1, "maxLength": MAX_MESSAGE, "description": "What the copy should do now; it then starts at once, with that machine's own permission settings and nobody watching. Leave out to have the user open it there." },
+                    "user_said": user_said
+                },
+                "required": ["machine", "folder"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
@@ -193,6 +222,16 @@ impl Server {
                     (None, App::Claude) => request.run(&local, None).await,
                     (None, App::ChatGpt) => self.start_here(&settings, &request).await,
                 }
+            }
+            "transfer_conversation" => {
+                let args: TransferArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                let (app, id) = match (args.app, args.conversation_id) {
+                    (Some(app), Some(id)) => (app, id),
+                    (None, None) => (caller.app, caller.id.clone().ok_or("this conversation has no id to copy it by; name one from list_conversations")?),
+                    _ => return Err("give app and conversation_id together, or neither for this conversation".into()),
+                };
+                let order = transfer::Order { app, id, machine: args.machine, folder: args.folder, message: args.message, user_said: args.user_said };
+                transfer::run(&self.profile, &settings, order).await
             }
             _ => Err(format!("unknown tool {name}")),
         }
