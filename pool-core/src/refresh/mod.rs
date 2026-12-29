@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub mod manual;
 pub mod notify;
 pub mod obj;
+pub mod weekly_start;
 
 use crate::js;
 use crate::providers::{self, PROVIDERS};
@@ -111,6 +112,10 @@ pub trait Io: Sync {
     }
     /// The provider's next announced reset, if the owner recorded one.
     fn known_reset(&self, _provider: &str, _now: f64) -> Option<f64> {
+        None
+    }
+    /// The model that starts an idle Codex account's week ([`weekly_start`]); `None` leaves it idle.
+    fn window_start_model(&self) -> Option<String> {
         None
     }
     /// `drainFirst({ provider, now })`: account id to credit expiry (ms) for planned holders.
@@ -266,6 +271,14 @@ impl<I: Io> Cycle<'_, I> {
     /// `read(file, url, data, extraHeaders)`: a provider call through the proxy, which
     /// replaces the token placeholder with the account's token.
     pub async fn read(&self, file: &Value, url: &str, data: Option<&Value>, extra: Map<String, Value>) -> Result<Value, Failure> {
+        match self.call(file, url, data, extra).await? {
+            Value::String(s) => parse_body(&s),
+            v => Ok(v),
+        }
+    }
+
+    /// The same, with the answer's body as it came: a stream is not JSON.
+    async fn call(&self, file: &Value, url: &str, data: Option<&Value>, extra: Map<String, Value>) -> Result<Value, Failure> {
         let mut header = Map::new();
         header.insert("Content-Type".into(), json!("application/json"));
         header.extend(adapters::headers(self.io, file).await);
@@ -296,11 +309,7 @@ impl<I: Io> Cycle<'_, I> {
             }
             return Err(f);
         }
-        match at(&r, "body") {
-            Some(Value::String(s)) => parse_body(s),
-            Some(v) => Ok(v.clone()),
-            None => Ok(Value::Null),
-        }
+        Ok(at(&r, "body").cloned().unwrap_or(Value::Null))
     }
 
     /// `memo(key, fn)`: a read that does not depend on the account, once per `memoTtlMs`; a
@@ -676,6 +685,10 @@ impl Refresh {
                     }
                 }
             }
+        }
+        match self.start_windows(state, io, &files, &previous).await {
+            Ok(sent) => follow_up |= sent,
+            Err(e) => io.event("window-start-error", json!({ "message": e.message })).await?,
         }
         io.save(state).await?;
         let accounts: Vec<Value> = js::values(at(state, "accounts")).into_iter().cloned().collect();
