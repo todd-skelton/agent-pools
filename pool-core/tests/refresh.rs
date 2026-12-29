@@ -142,6 +142,7 @@ impl Fake {
 
 impl Io for Fake {
     fn plan_weights(&self) -> Option<Value> { self.hook("planWeights") }
+    fn window_start_model(&self) -> Option<String> { self.hook("windowStartModel").and_then(|m| m.as_str().map(str::to_string)) }
     fn now(&self) -> f64 {
         *self.clock.lock().unwrap()
     }
@@ -607,6 +608,94 @@ async fn manual_plan_refresh_bypasses_both_cache_intervals_for_one_account() {
     refresh.refresh(&mut state, &fake).await;
     assert_eq!(state["accounts"][1]["weeklyPlanWeight"]["plan"], "plus");
     assert_eq!(state["accounts"][1]["weeklyPlanWeight"]["weight"], 1.0);
+}
+
+#[tokio::test]
+async fn an_idle_codex_week_is_started_once_and_only_when_asked_for() {
+    use pool_core::refresh::{adapters::CODEX_USAGE_URL, weekly_start::RESPONSES_URL};
+    const WEEK: f64 = 604_800_000.0;
+    let doc = traces();
+    let fixture = &doc["traces"].as_array().unwrap().iter().find(|t| t["name"] == "plan-reads").unwrap()["scenario"];
+    let t0 = doc["t0"].as_f64().unwrap();
+    // The first account idles; the others are in use.
+    let files = fixture["files"].clone();
+    let codex: Vec<String> = files.as_array().unwrap().iter().filter(|f| f["provider"] == "codex")
+        .map(|f| f["auth_index"].as_str().unwrap().to_string()).collect();
+    let idle = codex[0].clone();
+    let fake = Fake {
+        clock: Mutex::new(t0), files: Mutex::new(files),
+        routes: Mutex::new(fixture["routes"].as_object().unwrap().clone()), counts: Default::default(), hooks: Default::default(),
+        trace: Default::default(), uuids: Default::default(), config: json!({}), versions: json!({ "codex": "0.180.0" }), org: None,
+    };
+    let usage = |used: f64, reset: f64| json!({ "rate_limit": { "allowed": true, "limit_reached": false, "primary_window": {
+        "used_percent": used, "limit_window_seconds": 604_800, "reset_at": (reset / 1000.0).floor(),
+    } } });
+    let route = |key: String, value: Value| { fake.routes.lock().unwrap().insert(key, value); };
+    for index in &codex[1..] {
+        route(format!("{index} {CODEX_USAGE_URL}"), usage(30.0, t0 + WEEK / 2.0));
+    }
+    route(RESPONSES_URL.into(), json!({ "status_code": 200, "body": "data: {\"type\":\"response.completed\"}\n\n" }));
+    let mut state = json!({ "accounts": [], "resetAutomation": false });
+    migrate_state(&mut state);
+    let mut refresh = Refresh::new(Options::default(), &state);
+    // A cycle `minutes` later, the idle account's week ending at `reset` (`None`: it floats).
+    let mut cycle = async |minutes: f64, reset: Option<f64>| {
+        *fake.clock.lock().unwrap() += minutes * 60_000.0;
+        let now = fake.now();
+        route(format!("{idle} {CODEX_USAGE_URL}"), usage(0.0, reset.unwrap_or(now + WEEK)));
+        for f in fake.files.lock().unwrap().as_array_mut().unwrap() {
+            f["routing"] = json!({ "status": "ready", "checked_at": js::iso(now), "models": {} });
+        }
+        *fake.trace.lock().unwrap() = Trace::default();
+        let outcome = refresh.refresh(&mut state, &fake).await;
+        let trace = std::mem::take(&mut *fake.trace.lock().unwrap());
+        let sent: Vec<Value> = trace.calls.iter().filter(|c| c["body"]["url"] == RESPONSES_URL).map(|c| c["body"].clone()).collect();
+        let events: Vec<Value> = trace.events.into_iter().filter(|e| e["type"].as_str().unwrap().starts_with("window-start")).collect();
+        (sent, events, trace.toasts.len(), outcome.follow_up, state["windowStarts"].clone(), trace.saves)
+    };
+
+    // Not asked for: it stays idle.
+    for _ in 0..3 {
+        let (sent, events, ..) = cycle(2.0, None).await;
+        assert_eq!((sent.len(), events.len()), (0, 0));
+    }
+
+    fake.hooks.lock().unwrap().insert("windowStartModel".into(), json!("gpt-small"));
+    let (sent, events, _, follow_up, starts, saves) = cycle(2.0, None).await;
+    assert_eq!(sent.len(), 1, "one account, one request");
+    assert_eq!(sent[0]["auth_index"], idle);
+    assert_eq!(sent[0]["header"]["Authorization"], "Bearer $TOKEN$");
+    let asked: Value = serde_json::from_str(sent[0]["data"].as_str().unwrap()).unwrap();
+    assert_eq!((&asked["model"], &asked["stream"], &asked["store"]), (&json!("gpt-small"), &json!(true), &json!(false)));
+    assert_eq!((events[0]["type"].as_str(), follow_up), (Some("window-start"), true));
+    let id = events[0]["accountId"].as_str().unwrap().to_string();
+    assert_eq!(starts[&id]["attempts"], 1);
+    assert_eq!(saves[0]["windowStarts"], starts, "saved before it was sent");
+    let started = fake.now() + 3_000.0;
+
+    // It worked, though the use still rounds to 0%: said once, and nothing more is sent.
+    let (sent, events, _, _, starts, _) = cycle(2.0, Some(started + WEEK)).await;
+    assert_eq!((sent.len(), events.len(), events[0]["type"].as_str()), (0, 1, Some("window-started")));
+    assert_eq!(starts, json!({}));
+    for _ in 0..3 {
+        let (sent, events, ..) = cycle(2.0, Some(started + WEEK)).await;
+        assert_eq!((sent.len(), events.len()), (0, 0));
+    }
+
+    // A week later it floats again, but the provider refuses: retries slow down, one alert.
+    route(RESPONSES_URL.into(), json!({ "status_code": 403, "body": "{}" }));
+    cycle(7.0 * 1440.0, None).await;
+    let mut toasts = 0;
+    let mut tries = Vec::new();
+    for minute in 0..160 {
+        let (sent, events, alerts, ..) = cycle(1.0, None).await;
+        toasts += alerts;
+        if !sent.is_empty() {
+            assert_eq!(events[0]["type"], "window-start-error");
+            tries.push(minute);
+        }
+    }
+    assert_eq!((tries, toasts), (vec![0, 10, 30, 70, 150], 1));
 }
 
 fn sorted(vs: &[Value]) -> Vec<String> {

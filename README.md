@@ -213,6 +213,22 @@ dispatch and the drain order, so idle accounts start their windows instead of wa
 their turn. The first reading after use fixes the reset, and the account returns to its
 ordinary place; a reading still rounding to 0% lets go within ten minutes.
 
+When no new session comes, the pool can start the window itself, so that an idle account's next
+reset is not pushed back by the time nobody used it. `startCodexWindows` in `state/install.json`
+turns this on and names the model that does it, or a family of the model registry for its current model:
+
+```json
+"startCodexWindows": "luna"
+```
+
+It is read again each cycle. Two readings must show the reset moving with the clock; the pool then
+sends that account, and no other, one request for about 150 words. The proxy must allow this call
+(`POST /backend-api/codex/responses` through `api-call`). `logs/pool-events.jsonl` has each request
+(`window-start`, or `window-start-error`) and the reset it led to (`window-started`), which only a
+later reading confirms. While the window still floats it tries again after 10 minutes, then after
+twice as long each time up to 6 hours, and raises an alert when the third request fails too. These
+requests are not in the usage ledger.
+
 For Codex, `resetDispatch` separates what to do now from the shortage forecast. When a
 known reset is projected to lapse and the recommended schedule avoids a lapse on that
 holder by draining it now, prefer eligible queued work on the earliest-expiring ready

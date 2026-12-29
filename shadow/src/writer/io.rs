@@ -382,7 +382,40 @@ impl Io for FileIo {
         self.publisher.known_reset(provider, now)
     }
 
+    /// `startCodexWindows`: a model, or a family of the model registry for its current one.
+    fn window_start_model(&self) -> Option<String> {
+        let settings = self.install()?;
+        let named = settings.get("startCodexWindows")?.as_str().map(str::trim).filter(|m| !m.is_empty())?;
+        let registry = crate::live::read_json(&self.path("state/model-registry.json")).unwrap_or(Value::Null);
+        let family = &registry["families"][named];
+        let current = family["current"].as_str().filter(|_| family["provider"] == "codex");
+        Some(current.unwrap_or(named).to_string())
+    }
+
     fn drain_first(&self, provider: &str, now: f64) -> Option<Result<Option<HashMap<String, f64>>, Failure>> {
         Some(Ok(self.publisher.drain_first(provider, now)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_family_starts_codex_weeks_with_its_current_model() {
+        let root = std::env::temp_dir().join(format!("window-start-model-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let put = |file: &str, v: Value| std::fs::write(root.join("state").join(file), v.to_string()).unwrap();
+        put("install.json", json!({}));
+        let io = FileIo::new(root.clone(), "http://127.0.0.1:1".into(), "key".into());
+        assert_eq!(io.window_start_model(), None, "off unless asked for");
+        put("model-registry.json", json!({ "families": {
+            "luna": { "provider": "codex", "current": "gpt-6-luna" }, "opus": { "provider": "claude", "current": "claude-opus" },
+        } }));
+        for (named, model) in [("luna", Some("gpt-6-luna")), ("gpt-other", Some("gpt-other")), ("opus", Some("opus")), (" ", None)] {
+            put("install.json", json!({ "startCodexWindows": named }));
+            assert_eq!(io.window_start_model().as_deref(), model);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
