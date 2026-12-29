@@ -89,6 +89,20 @@ fn trust_of_a_parent_folder_covers_projects_beneath_it() {
 }
 
 #[test]
+fn trust_is_read_where_claude_keeps_it() {
+    let t = Temp::new();
+    let config = t.0.join(".claude");
+    std::fs::create_dir_all(&config).unwrap();
+    let (inside, beside) = (config.join(".claude.json"), t.0.join(".claude.json"));
+    assert_eq!(state_file_in(&config, Some(&t.0)), inside);
+    std::fs::write(&beside, "{}").unwrap();
+    assert_eq!(state_file_in(&config, Some(&t.0)), beside, "the default profile");
+    assert_eq!(state_file_in(&config, None), inside, "another profile never uses the user's");
+    std::fs::write(&inside, "{}").unwrap();
+    assert_eq!(state_file_in(&config, Some(&t.0)), inside, "CLAUDE_CONFIG_DIR names the default profile");
+}
+
+#[test]
 fn explicit_shared_containers_do_not_require_git_or_grant_trust() {
     let t = Temp::new();
     let path = t.0.join("container");
