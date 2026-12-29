@@ -2022,6 +2022,34 @@ normal permissions, backoff, crash recovery, handover to the next supervisor, re
 adopt a reconfigured or reused process, project removal and owned descendant cleanup.
 Phone login and creating a real mobile session remain interactive acceptance checks.
 
+### Codex Remote Control
+
+On Linux the client also keeps Codex reachable from its user's phone, by keeping Codex's own daemon running
+with remote control on. `"codexRemote": true` in `splitter.json` turns it on; `connect-client.sh install` sets
+it on a new machine, and a client installed before it needs `codex-remote on` once. On Windows a phone connects
+to the ChatGPT app instead, which has to be running; the client does nothing there.
+
+```bash
+pools-rs codex-remote on <client-dir>     # sets it, and does a pass at once
+pools-rs codex-remote off <client-dir>
+pools-rs codex-remote sync <client-dir>   # a pass now; prints the state
+codex remote-control pair                 # the code for the phone, once Codex is signed in
+```
+
+A pass runs every five minutes and logs a change of state as `codex-remote` in `splitter-events.jsonl`:
+
+| State | Meaning |
+|---|---|
+| `connected`, `connecting` | the daemon runs; the word is Codex's own |
+| `needs-login` | Codex is not signed in with ChatGPT; nothing was started |
+| `off: ... not this pool` | Codex's default provider has another address than `poolOrigin` and `catalogOrigin`, so remote control is not turned on, and is turned off again if the client had turned it on |
+| `off: ... requirements` | an administrator's `requirements.toml` does not allow remote control |
+
+The check covers the default provider, which a thread uses unless it asks for another. A thread can ask for
+one, and the state says so, unless Codex's `requirements.toml` names the providers allowed
+(`allowed_model_providers`). The client does not write that file: it is the administrator's and applies to
+every user. Turning remote control off restarts Codex's daemon, which ends the turns running in it.
+
 ## Golden outputs
 
 The outputs are recordings of the JavaScript at Agent Pools commit `5c696f6` (later

@@ -1,6 +1,6 @@
 //! `client-service`: the systemd user unit that runs this client on Linux, as a scheduled task does
-//! on Windows. A stop ends only the splitter: the Remote Control servers it started, and an update
-//! under way, go on (`KillMode=process`).
+//! on Windows. A stop ends only the splitter: the Remote Control servers it started, Codex's daemon, and
+//! an update under way, go on (`KillMode=process`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,7 +52,7 @@ fn start_line(profile: &Path, exe: &Path) -> std::io::Result<String> {
 fn text(profile: &Path, exe: &Path, path: &str) -> std::io::Result<String> {
     Ok(format!(
         "[Unit]\nDescription=Agent Pools client\nStartLimitIntervalSec=0\n\n\
-         [Service]\nType=exec\n{}\nEnvironment={}\nRestart=always\nRestartSec=5\nTimeoutStopSec=30\nKillMode=process\n\n\
+         [Service]\nType=exec\n{}\nEnvironment={}\nRestart=always\nRestartSec=5\nTimeoutStopSec=30\nKillMode=process\nOOMPolicy=continue\n\n\
          [Install]\nWantedBy=default.target\n",
         start_line(profile, exe)?,
         quoted(&format!("PATH={path}"))?,
@@ -147,7 +147,8 @@ async fn remove(profile: &Path) -> std::io::Result<()> {
         return Ok(());
     };
     systemctl(&["disable", &unit.name]).await?;
-    // The Remote Control servers too: without the splitter their sessions reach no model.
+    // The Remote Control servers too: without the splitter their sessions reach no model. And Codex's
+    // daemon, which nothing would keep up any more.
     let _ = systemctl(&["kill", &unit.name]).await;
     systemctl(&["stop", &unit.name]).await?;
     std::fs::remove_file(&unit.file)?;
