@@ -44,7 +44,8 @@ pub struct AppConfig {
     pub session_affinity: bool,
     /// See [`CallerScope::new`].
     pub caller_scope_aliases: BTreeMap<String, String>,
-    /// The most a request body may take, sent or decompressed. The Go proxy has no limit.
+    /// The most a request body may take, sent or decompressed. Codex sends every image of a thread
+    /// again each turn, compaction included, so a thread over the limit could not even be compacted.
     pub body_limit: usize,
     /// How long a body may take to arrive. The answer has no deadline.
     pub body_time: Duration,
@@ -58,7 +59,8 @@ impl AppConfig {
             api_keys,
             session_affinity,
             caller_scope_aliases: BTreeMap::new(),
-            body_limit: 100 << 20,
+            // What OpenAI takes. Requests to Claude are fitted to its lower limit when translated.
+            body_limit: 512 << 20,
             body_time: Duration::from_secs(300),
             // The port is free at once, so the next proxy serves while this one finishes.
             shutdown_grace: Duration::from_secs(300),

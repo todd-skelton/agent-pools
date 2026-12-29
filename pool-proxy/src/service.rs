@@ -82,6 +82,7 @@ use crate::account_runtime::{
     Millis, RoundFailure, RouteQuery, RuntimeError, SelectError, SessionIdentity,
     CODE_CONNECTION_LIFECYCLE, CODE_REQUEST_SCOPED,
 };
+use crate::claude_image;
 use crate::client_versions::ClientVersions;
 use crate::compaction::CallerScope;
 use crate::images::{self, ImageEndpoint};
@@ -1910,6 +1911,8 @@ impl<T: Transport> Service<T> {
                         CredentialKind::Oauth => CacheLifetime::OneHour,
                         CredentialKind::ApiKey => CacheLifetime::FiveMinutes,
                     };
+                    // First, since a breakpoint may go on an image.
+                    claude_image::fit_request(&mut body);
                     translation::ensure_claude_cache_control(&mut body, lifetime);
                     body
                 })
