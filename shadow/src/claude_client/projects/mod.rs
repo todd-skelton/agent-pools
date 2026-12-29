@@ -161,7 +161,7 @@ fn desired(r: &Registry) -> std::io::Result<BTreeMap<String, Project>> {
     let mut found = BTreeMap::new();
     if !r.discover_roots.is_empty() {
         let trust: Value =
-            serde_json::from_slice(&std::fs::read(r.claude_config_dir.join(".claude.json"))?)
+            serde_json::from_slice(&std::fs::read(state_file(&r.claude_config_dir))?)
                 .map_err(|_| invalid("Could not read Claude workspace trust"))?;
         for (path, config) in trust["projects"].as_object().into_iter().flatten() {
             if config["hasTrustDialogAccepted"] != true {
@@ -198,7 +198,7 @@ fn within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
 }
 fn trusted(r: &Registry, p: &Project) -> bool {
-    let Ok(bytes) = std::fs::read(r.claude_config_dir.join(".claude.json")) else {
+    let Ok(bytes) = std::fs::read(state_file(&r.claude_config_dir)) else {
         return false;
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
@@ -214,6 +214,21 @@ fn trusted(r: &Registry, p: &Project) -> bool {
             v["hasTrustDialogAccepted"] == true
                 && canonical(Path::new(path)).is_ok_and(|path| within(&p.directory, &path))
         })
+}
+
+/// Where Claude keeps the workspace trust and consent of the profile `config`: in it when
+/// `CLAUDE_CONFIG_DIR` names the profile, but beside it for the default profile of a user who does
+/// not set that variable.
+fn state_file(config: &Path) -> PathBuf {
+    let beside = super::skill::home().filter(|_| super::skill::users_own(config));
+    state_file_in(config, beside.as_deref())
+}
+fn state_file_in(config: &Path, default_of: Option<&Path>) -> PathBuf {
+    let inside = config.join(".claude.json");
+    match default_of.map(|home| home.join(".claude.json")) {
+        Some(beside) if !inside.exists() && beside.exists() => beside,
+        _ => inside,
+    }
 }
 
 // CLI settings can override inherited environment. Refuse conflicting routing/auth rather
@@ -519,6 +534,10 @@ fn child_command(r: &Registry, p: &Project, profile: &Path) -> std::io::Result<C
         cmd.env_remove(name);
     }
     cmd.envs(env);
+    // With the variable set, Claude would look for its trust and consent in the profile.
+    if state_file(&r.claude_config_dir).parent() != Some(&r.claude_config_dir) {
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+    }
     crate::live::machine::hide_window(&mut cmd);
     Ok(cmd)
 }
