@@ -40,8 +40,8 @@ time = "0.3"
 # The pool log's stamps in the host's own time zone (admission's routing evidence); already in the
 # tree through parquet, with the same features.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# A Claude claim's request id on the copy's write side.
-uuid = { version = "1", features = ["v4"] }
+# A Claude claim's request id on the copy's write side; v7 for a copied Codex thread, as Codex names its own.
+uuid = { version = "1", features = ["v4", "v7"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # The live service's /api/summary, over plain HTTP on loopback; the benchmark snapshots
