@@ -728,7 +728,7 @@ CPU per request, the copy before and after, then live `pool-service.mjs`):
 
 #### Compression
 
-The shadow builds Corten with `compress` (`1149c5a` when measured; `3b19711` now). Pages and JSON are compressed per request (zstd 1,
+The shadow builds Corten with `compress` (`1149c5a` when measured; `ae83e0cf` now). Pages and JSON are compressed per request (zstd 1,
 brotli 2 or gzip 1, by the client's `Accept-Encoding`). The dashboard's live stream is compressed
 as one stream per connection, so a redraw that repeats the last one costs only what changed.
 pool-service.mjs compresses nothing. Measured on 2026-10-28:
@@ -761,7 +761,7 @@ the command line (nothing defaults to the live one):
 `Install::open` accepts the live install only with `--live`, refuses `--live` on any other
 root, and opens any other root only as a rehearsal (`state/rehearsal.json`) apart from the
 live install. `pools-shadow make-rehearsal <dest>` makes one: make-copy's files plus made-up
-secrets and machine key, ports 8340, 8341 and 8344, and this program at `proxy/0.0.0-standin/cli-proxy-api.exe`, which runs as the
+secrets and machine key, ports 8340, 8341 and 8344, and this program at `pool-rs/0.0.0-standin/pool-proxy.exe`, which runs as the
 stand-in when started as the proxy is (`-config <root>\proxy.yaml`) and refuses any other
 config.
 
@@ -936,8 +936,8 @@ the install path unquoted, as the guardian starts it.
 ### Moving the install to a Linux host
 
 `deploy/Move-Pool-Host.ps1` moves a Windows install to a Linux host prepared with
-`deploy/install-pool-rs.sh --units` (and `proxy-build/build-pool-proxy.sh` for the proxy), and
-back. Its Linux half, `deploy/pool-host-remote.sh`, is sent over ssh on each run. The two pools
+`deploy/install-pool-rs.sh --units`, and back.
+Its Linux half, `deploy/pool-host-remote.sh`, is sent over ssh on each run. The two pools
 never run at once, since both would refresh the same tokens.
 
 1. `-Phase Presync`, while the pool runs here: every file of the install but its builds
@@ -1036,13 +1036,16 @@ points Claude Desktop there at the gateway with the key `Remote-Client.ps1 -Add`
 
 ### The proxy build
 
-The pool's proxy is CLIProxyAPI 5b27856 (`<install>\proxy-upstream-5b27856.tar.gz`) with
-`proxy-build/pool.patch`, built from `<install>\proxy-source` with the install's own Go and
-llvm-mingw (`<install>\build`).
+The pool proxy is the `pool-proxy` crate, on the same Corten revision as the gateway and shadow
+binaries. It is a workspace of its own, since it replaces rustls: build it with
+`cargo build --release --manifest-path pool-proxy/Cargo.toml --target-dir target`.
+The installer copies it beside `pools-rs.exe` but does not change
+the selected `state/install.json` `proxyBinary`. Use the explicit cutover command only after the
+canary and token-refresh ownership checks pass.
 
-1. `New-Proxy-Source.ps1 -Target <dir>` writes upstream with the patch applied into a new
-   directory; `-WritePatch` writes `pool.patch` from `proxy-source`, so the repository keeps what
-   each version was built from. The patch includes the 7.2.158-pool.32 Claude Responses message
+1. It replaced a patched Go proxy, CLIProxyAPI, whose patch (`proxy-build/pool.patch`) is in this
+   repository's history up to `109c22a`. [PORTING.md](PORTING.md) says what was ported and what was
+   not. What the later Go versions changed, and why: the 7.2.158-pool.32 Claude Responses message
    phase fix (2026-11-02): completed answers carry `final_answer`; intermediate, tool-use and
    truncated messages carry `commentary`, in both streaming and non-streaming output.
    Regression tests also ensure an earlier text block is not labeled as the final answer.
@@ -1160,8 +1163,7 @@ llvm-mingw (`<install>\build`).
    turn. The limit applies whatever the number of images, so the 21st does not change earlier
    ones and lose the prompt cache; Claude downsizes images to at most 2576 px itself. Shrunk
    images are kept in a 64 MB cache, since Codex resends the history every turn. An image that
-   cannot be read is sent as it is. Claude's own clients are not affected. This adds
-   `golang.org/x/image` to the proxy's modules.
+   cannot be read is sent as it is. Claude's own clients are not affected.
    7.2.158-pool.63 (2026-12-25) lets Claude models in Codex load MCP and app tools on demand, as
    GPT models do. Codex defers those tools only for a model whose catalog entry has
    `supports_search_tool`, which the proxy's Codex catalog now sets when every provider of the
@@ -1177,12 +1179,11 @@ llvm-mingw (`<install>\build`).
    3000 px, as a dense PNG sheet can be: pool.62 passed it on, and every later turn of the Codex
    thread got 400, compaction included. It is re-encoded at its size, as JPEG on white when PNG
    stays too large. An image that cannot be fitted is replaced by a note to the model.
-2. `Build-Pool-Proxy.ps1 -Version 7.2.158-pool.N` runs the proxy's test gate and builds
-   `build\candidate.exe`.
-3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version 7.2.158-pool.N` builds, installs to
-   `proxy\<version>`, points `install.json`'s `proxyBinary` at it and restarts the service, whose
-   takeover plan retires the old proxy and starts the new one; `-Rollback` restores the previous
-   `install.json`. It refuses while requests are held by the outage hold unless `-Force`.
+2. `Build-Pool-Proxy.ps1 -Version <v>` runs the `pool-proxy` test gate and release build.
+3. `Deploy-Pool-Proxy.ps1 -Root <install> -Live -Version <v>` builds and installs the pool
+   binaries without changing the running proxy. Add `-Cutover -CanarySha256 <hash>` only after the
+   canary to select `pool-rs/<v>/pool-proxy.exe` and restart safely. `-Rollback` returns to the
+   recorded proxy before it.
 
 ### The tailnet view
 
@@ -1218,7 +1219,7 @@ text is Rust's, not Node's.
 
 ### The public gateway
 
-`gateway/` (`pools-gateway`; `run-copy` serves it in front of the stand-in) is public-gateway.mjs on Corten (`3b19711`, with
+`gateway/` (`pools-gateway`; `run-copy` serves it in front of the stand-in) is public-gateway.mjs on Corten (`ae83e0cf`, with
 [corten#162 Upgrade and Relay](https://github.com/todd-skelton/corten/pull/162)). Inference routes
 take a machine key and relay the pool's answer as it streams, sent with the pool's key. The
 dashboard routes take a session cookie signed as Agent Pools signs it (the same secret keeps
@@ -1232,8 +1233,10 @@ a form body, from the public origin, sent on to the service from its own origin,
 machine can refresh and connect accounts as this PC can. A redirect the service answers goes to
 the browser as it is. The summary and parity pages and the service's JSON writes stay closed.
 Everything else is closed.
-`cargo test -p pools-gateway` runs Agent Pools' 12 gateway tests over real sockets, plus four of
-the port's own and three for the dashboard's pages, files and forms: the session token, a client that leaves a stream (the upstream request ends
+An event stream ends with its client, also while it is quiet. At shutdown a stream in progress has
+20 seconds to finish (`SHUTDOWN_GRACE`), then is closed.
+`cargo test -p pools-gateway` runs Agent Pools' 12 gateway tests over real sockets, plus five of
+the port's own and three for the dashboard's pages, files and forms: the session token, a client that leaves a stream, busy or quiet (the upstream request ends
 with it), one that holds Corten's own failures under `/v1` to the gateway's shape, and one that holds a
 relayed page to its own CSP.
 
@@ -1275,7 +1278,7 @@ The pool still owns account selection, session affinity and quota failover. The 
 replays a turn or falls back to inference on the control account.
 
 The authenticated proxy binds IPv4 loopback (default 8326). Corten serves the CONNECT surface
-and the decrypted HTTP API, with hyper/rustls handing the upgraded connection between them.
+and the decrypted HTTP API, with rustls between them.
 Only `api.anthropic.com:443` is TLS-intercepted. Every other `host:port` is tunneled blind,
 because a session's own tools (git, gh, doctl, MCP servers) inherit the same `HTTPS_PROXY`;
 the local proxy credential is still required for every CONNECT. A private profile CA
@@ -1383,8 +1386,9 @@ credentials, session URLs or query strings. Image-generation endpoints and other
 
 ### Hard-quota fallback
 
-The proxy can route a self-contained Messages or Responses request (including token counting,
-Responses compaction and Responses WebSockets) to a different model **before dispatch**.
+While every account for a model is out of quota, the proxy can send a Messages or Responses
+request (including Responses compaction, not token counting) to the other provider's model of
+the same tier, so that the session is not blocked.
 This is off by default. It applies to inference sent through Agent Pools, not to hosted
 desktop chats that bypass it. The client keeps its requested model selection.
 
@@ -1393,7 +1397,6 @@ to send conversations to the other provider:
 
 ```yaml
 quota-fallback:
-  pool-state: /path/to/install/state/pool-state.json
   model-registry: /path/to/install/state/model-registry.json
   tier-scopes:
     "<caller-scope>": true
@@ -1401,34 +1404,33 @@ quota-fallback:
 
 The pairs work in both directions: **Fable / Astra**, **Opus / Sol**, **Sonnet / Terra**,
 and **Haiku / Luna**. Each side resolves through its family's current registry entry.
-If a peer is absent, retired, or has no usable account for the requested effort, the
-proxy does not cross tiers or change the effort. A promoted successor in the same family
-needs no configuration change.
+While there is no current Terra, Sonnet goes to Sol. An effort the other model is not admitted
+for becomes the nearest one that is, rather less than more, and an older model goes where its
+family goes. A promoted successor in the same family needs no configuration change.
 
 Use the actual proxy key's caller scope (lowercase hex SHA-256 of
 `cli-proxy-api:caller-scope:v1`, one NUL byte, then the key), **not** the API key in this
 mapping. An ingress relay that replaces clients' keys with one shared key opts in **all**
 clients of that relay: do not enable that scope for callers with different data-sharing
-requirements. Keep WebSocket authentication enabled. Do not change a client's sign-in.
+requirements. Do not change a client's sign-in.
 The local Claude splitter can use a dedicated key in its DPAPI store. Opt in that ingress key
 instead of the general API or public gateway key. To retain earlier portable checkpoints, alias the new caller scope to the old effective
 checkpoint scope; tier opt-in itself uses the unaliased ingress scope.
-Remove the scope to disable tier fallback. The older one-way exact-ID mappings under
-`scopes.<caller-scope>` remain supported for callers not using tier fallback. An enabled
-tier scope takes precedence over any exact-ID mapping for the same key.
+Remove the scope to disable tier fallback. The proxy refuses to start with the older exact-ID
+mappings under `scopes`.
 
-The decision uses the pool's measurements, not a forecast or an arbitrary HTTP 429. All
-enabled accounts of the preferred provider must have a fresh, exhausted, blocked *common*
-quota window that has not reset; the destination needs a fresh ready account. Measurements
-older than three minutes, partial/model-only limits and unreadable files do not trigger a
-switch. Both models must be current and admitted; an explicit effort must be admitted for
-the destination. Recheck on every request: after recovery, a self-contained turn uses the
-preferred model again. A first rejection before the quota poll catches up is not retried.
+The decision uses the accounts' own refusals, not a forecast or the pool's measurements: a
+request moves when none of the enabled accounts for its model can take it and at least one of
+them is at a quota limit, of the whole account or of that model. A limit that ends within a minute
+is waited for instead. Every request asks for its own model first, so a session returns to it as
+soon as one account recovers. If the other provider cannot answer either, the client gets the
+quota error of its own model, with the reason. When Codex compacts with a model it is about to
+leave, that request does not move.
 
-No partial reply or issued tool call is replayed. Stateless HTTP clients using a mapped
-selection (or a tier-enabled key) must supply full history instead of a previous response or thread handle, even
-after recovery; a live WebSocket can keep its own provider affinity. Nonportable context (such as signed thinking or
-provider-owned resources) or unsupported tools cannot be handed off unchanged. For an
+No partial reply or issued tool call is replayed. A continued Claude message thread that has to
+move is answered with `thread_not_found`, which makes Claude Code send the whole conversation.
+Provider-owned resources and unsupported tools cannot be handed off. Reasoning of one provider is
+left out for the other. For an
 existing Claude Messages conversation falling back to Codex, the proxy builds a temporary
 visible-history copy. It omits assistant thinking and signatures, keeps visible text and
 completed direct client tool calls/results in order, and renders deferred tool references inside those
@@ -1437,12 +1439,9 @@ system-message tool additions/removals to the request's client-tool definitions,
 without fetching missing definitions. Expired one-turn reminders are omitted; current
 reminders stay at their original position. A declaration of Claude's optional hosted
 advisor is omitted on Sol when unused, and the routing note says it is unavailable.
-Required advisor calls and provider-owned advisor results are not transferable.
-Open, duplicate or unmatched calls and
+Required advisor calls and provider-owned advisor results are not transferable, and
 unknown provider-owned blocks still stop the handoff. The proxy never edits the original
-thread, repeats a tool execution, or uses a generated summary for this conversion. A Responses request
-can include the desktop's standard web-search declaration when the destination speaks
-native Codex Responses; prior provider-owned search calls still cannot be transferred. A checkpoint
+thread, repeats a tool execution, or uses a generated summary for this conversion. A checkpoint
 still requires the normal portable-compaction configuration and caller scope. Proxy logs
 record the requested and routed model; routed HTTP responses carry
 `X-Agent-Pools-Effective-Model` at the proxy. On Claude-to-Codex handoff the Messages
@@ -1535,7 +1534,7 @@ and ask for a previously supplied marker. Then request two differently named pro
 Cloud-created Code environments do not use this machine's splitter. Native CLI/SDK success
 alone does not establish first-party mobile picker support.
 
-Offline checks: `cargo test --workspace`, `ops/tests/ClaudeSplitConfig.Tests.ps1`, and
+Offline checks: `cargo test --workspace` (and `--manifest-path pool-proxy/Cargo.toml`), `ops/tests/ClaudeSplitConfig.Tests.ps1`, and
 `remote-client/Test-ClaudeCode.ps1 -Exe <built-pools-rs.exe>`. The Windows lifecycle test uses
 only a fake loopback pool, temporary profiles and a uniquely named fixture task. It verifies
 legacy RSA trust retention, DPAPI migration, native TLS/model checks, duplicate-instance

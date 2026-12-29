@@ -11,7 +11,7 @@
 //! install with `--live` (only at cutover, from its scheduled tasks), or a rehearsal: a
 //! directory `make-rehearsal` built, apart from the live install and marked by
 //! `state/rehearsal.json`, whose secrets are made up and whose proxy is the stand-in
-//! (`fake_proxy`, as its own process at `proxy/0.0.0-standin/cli-proxy-api.exe`). A rehearsal
+//! (`fake_proxy`, as its own process at `pool-rs/0.0.0-standin/pool-proxy.exe`). A rehearsal
 //! differs from the live install in one place only: toasts go to `logs/toasts.jsonl`.
 
 pub mod admission;
@@ -116,14 +116,82 @@ impl Install {
         format!("http://127.0.0.1:{}", self.supervisor_port())
     }
 
-    /// `path.resolve(root, install.proxyBinary ?? "proxy/7.2.158/cli-proxy-api.exe")`; on Unix
-    /// the default build has no `.exe` and the name keeps its slashes.
+    /// `install.proxyBinary` as it is set: installing a version never changes which proxy runs.
+    /// Without a setting, the current build is the default. On Unix that has no `.exe` and the
+    /// name keeps its slashes.
     pub fn proxy_binary(&self) -> PathBuf {
-        let default = if cfg!(windows) { "proxy/7.2.158/cli-proxy-api.exe" } else { "proxy/7.2.158/cli-proxy-api" };
-        let rel = self.settings().get("proxyBinary").and_then(Value::as_str).unwrap_or(default).to_string();
-        let rel = if cfg!(windows) { rel.replace('/', "\\") } else { rel };
-        let p = PathBuf::from(rel);
-        if p.is_absolute() { p } else { self.root.join(p) }
+        let default = if cfg!(windows) {
+            "pool-rs/current/pool-proxy.exe"
+        } else {
+            "pool-rs/current/pool-proxy"
+        };
+        self.at_root(
+            self.settings()
+                .get("proxyBinary")
+                .and_then(Value::as_str)
+                .unwrap_or(default),
+        )
+    }
+
+    /// A path from the install's documents, from the root unless it is a whole one.
+    fn at_root(&self, path: &str) -> PathBuf {
+        let p = PathBuf::from(if cfg!(windows) {
+            path.replace('/', "\\")
+        } else {
+            path.to_string()
+        });
+        if p.is_absolute() {
+            p
+        } else {
+            self.root.join(p)
+        }
+    }
+
+    /// Whether the service may start `exe` (from [`Install::proxy_binary`]) and retire the proxy
+    /// that runs now, or why not. The file must be there. On the live install it also needs what
+    /// the installer checked when it was selected, still true now:
+    ///
+    /// 1. [`CUTOVER`] names it, with the SHA-256 of the build that passed the canary, and the file
+    ///    is that build. A rollback to the build before is also accepted when it matches
+    ///    `legacyProxyBinary` and `legacySha256` in that record.
+    /// 2. `proxy.yaml` has `token-refresh-owner: true`. Without it nothing refreshes the tokens
+    ///    in `auth-dir`.
+    pub fn check_proxy(&self, exe: &Path) -> Result<(), String> {
+        if !exe.is_file() {
+            return Err(format!("{} is not there", exe.display()));
+        }
+        if self.rehearsal {
+            return Ok(());
+        }
+        let record = read_json(&self.root.join(CUTOVER))
+            .map_err(|e| format!("no cutover is recorded: {e}"))?;
+        let field = |k: &str| record.get(k).and_then(Value::as_str);
+        let selected = field("proxyBinary").map(|p| self.at_root(p)).as_deref() == Some(exe);
+        let legacy = field("legacyProxyBinary")
+            .map(|p| self.at_root(p))
+            .as_deref()
+            == Some(exe);
+        if !selected && !legacy {
+            return Err(format!("{CUTOVER} does not name {}", exe.display()));
+        }
+        let build = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let expected = if selected {
+            field("canarySha256")
+        } else {
+            field("legacySha256")
+        };
+        if expected != Some(crate::client_release::sha256(&build).as_str()) {
+            return Err(format!(
+                "{} is not the build that passed the canary ({CUTOVER})",
+                exe.display()
+            ));
+        }
+        let yaml =
+            std::fs::read_to_string(self.proxy_config()).map_err(|e| format!("proxy.yaml: {e}"))?;
+        if !owns_token_refresh(&yaml) {
+            return Err("proxy.yaml does not have the line `token-refresh-owner: true`".into());
+        }
+        Ok(())
     }
 
     pub fn proxy_config(&self) -> PathBuf {
@@ -142,6 +210,24 @@ impl Install {
     /// One line in `logs/<file>`.
     pub fn event(&self, file: &str, kind: &str, details: Value) {
         let _ = crate::writer::io::append_event(&self.root.join("logs").join(file), kind, details);
+    }
+}
+
+/// What the installer writes when a proxy is selected: `proxyBinary`, `canarySha256`, and
+/// `legacyProxyBinary` and `legacySha256`, the build before, which a rollback goes back to.
+pub const CUTOVER: &str = "state/proxy-cutover.json";
+
+/// Whether `proxy.yaml` has the one top-level line `token-refresh-owner: true`, as the installers
+/// look for it. The proxy parses the file itself; another spelling it would take is refused here.
+fn owns_token_refresh(yaml: &str) -> bool {
+    let mut values = yaml
+        .lines()
+        .filter_map(|line| line.strip_prefix("token-refresh-owner:"));
+    match (values.next(), values.next()) {
+        (Some(value), None) => {
+            value.starts_with(' ') && value.split(" #").next().is_some_and(|v| v.trim() == "true")
+        }
+        _ => false,
     }
 }
 

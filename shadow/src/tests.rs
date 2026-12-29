@@ -4,8 +4,7 @@
 
 use std::time::Duration;
 
-use corten::axum::body::Body;
-use corten::axum::http::{Request, StatusCode};
+use corten::http::{Body, Request, StatusCode};
 use http_body_util::BodyExt;
 use pool_core::js;
 use serde_json::Value;
@@ -332,7 +331,7 @@ fn usage_shows_prompt_cache_and_flags_a_regressed_pair() {
     assert!(!fragments["attention"].as_str().unwrap().contains("Prompt cache"));
 }
 
-async fn get(app: corten::axum::Router, path: &str) -> (StatusCode, String) {
+async fn get(app: corten::Router, path: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .uri(path)
         .header("host", "localhost")
@@ -367,7 +366,7 @@ async fn claude_project_status_is_opt_in_metadata_with_staleness() {
     std::fs::remove_dir(profile).unwrap();
 }
 
-fn router(t: &crate::testing::TempInstall) -> corten::axum::Router {
+fn router(t: &crate::testing::TempInstall) -> corten::Router {
     let shadow = Shadow::new(
         t.install(),
         "http://127.0.0.1:9".into(),
@@ -588,8 +587,18 @@ async fn a_rebound_host_is_refused() {
     assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
 }
 
-async fn send_json(app: corten::axum::Router, method: &str, path: &str, origin: Option<&str>, body: &str) -> (StatusCode, Value) {
-    let mut req = Request::builder().method(method).uri(path).header("host", "localhost").header("content-type", "application/json");
+async fn send_json(
+    app: corten::Router,
+    method: &str,
+    path: &str,
+    origin: Option<&str>,
+    body: &str,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("content-type", "application/json");
     if let Some(o) = origin {
         req = req.header("origin", o);
     }
@@ -662,23 +671,37 @@ fn enc(s: &str) -> String {
 
 #[tokio::test]
 async fn claude_signin_retries_only_a_callback_listener_failure() {
-    use corten::axum::{self, Json, Router, http::Uri, routing::get};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     let t = snapshot("signin-fallback", false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!("http://{}", listener.local_addr().unwrap());
-    let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let replies = Arc::new(Mutex::new(std::collections::VecDeque::<(
+        &str,
+        StatusCode,
+        Value,
+    )>::new()));
     let expected = replies.clone();
-    let stub = Router::new().route("/v0/management/{endpoint}", get(move |uri: Uri| {
-        let (path, status, body) = expected.lock().unwrap().pop_front().expect("unexpected retry");
+    let stub = tower::service_fn(move |req: Request<Body>| {
+        let (path, status, body) = expected
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected retry");
         async move {
-            assert_eq!(uri.path_and_query().unwrap().as_str(), path);
-            (status, Json(body))
+            assert_eq!(req.uri().path_and_query().unwrap().as_str(), path);
+            let res = corten::http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            Ok::<_, std::convert::Infallible>(res.body(Body::from(body.to_string())).unwrap())
         }
-    }));
-    let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    });
+    let server = tokio::spawn(corten::Server::default().serve_on(
+        vec![listener],
+        stub,
+        std::future::pending(),
+    ));
     // Bound but not listening: this test owns the port, but redirects cannot connect.
     let callback = tokio::net::TcpSocket::new_v4().unwrap();
     callback.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -721,7 +744,11 @@ async fn claude_signin_retries_only_a_callback_listener_failure() {
     server.abort();
 }
 
-async fn send_form(app: corten::axum::Router, path: &str, body: &str) -> (StatusCode, String, Option<String>) {
+async fn send_form(
+    app: corten::Router,
+    path: &str,
+    body: &str,
+) -> (StatusCode, String, Option<String>) {
     let req = Request::builder()
         .method("POST")
         .uri(path)
@@ -895,7 +922,9 @@ async fn the_tailnet_reads_and_only_its_owner_writes() {
         }
         req.body(Body::from(body)).unwrap()
     };
-    let status = |app: corten::axum::Router, req: Request<Body>| async move { app.oneshot(req).await.unwrap().status() };
+    let status = |app: corten::Router, req: Request<Body>| async move {
+        app.oneshot(req).await.unwrap().status()
+    };
     let form = "application/x-www-form-urlencoded";
 
     assert_eq!(status(app.clone(), send("GET", "/", Some("guest@example.com"), form, "")).await, StatusCode::OK, "anyone on the tailnet reads");

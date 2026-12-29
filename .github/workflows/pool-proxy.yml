@@ -1,0 +1,34 @@
+# Tests the pool's proxy, which is a workspace of its own, so the client release's tests do not
+# cover it. Nothing is published: the proxy is deployed by hand (PORTING.md, "Which proxy runs").
+name: Pool proxy
+
+on:
+  pull_request:
+    paths: ['pool-proxy/**', '.github/workflows/pool-proxy.yml']
+  push:
+    branches: [main]
+    paths: ['pool-proxy/**', '.github/workflows/pool-proxy.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pool-proxy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pool-proxy
+      - name: Test
+        run: cargo test --locked --manifest-path pool-proxy/Cargo.toml

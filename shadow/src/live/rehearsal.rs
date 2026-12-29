@@ -9,7 +9,7 @@
 //! | `state/secrets.json` | `managementKey`, `clientKey` (also `remoteDesktopKey`: the stand-in takes one key), `publicGatewaySessionSecret` |
 //! | `state/install.json` | the copy's settings, ports clear of the live install's and the copy's ([`PORTS`]), `proxyBinary` the stand-in, `publicGateway` an `.invalid` host |
 //! | `proxy.yaml` | the stand-in's port |
-//! | `proxy/0.0.0-standin/cli-proxy-api.exe` | this program, which runs as the stand-in proxy when started as the proxy is (`-config <root>\proxy.yaml`) |
+//! | `pool-rs/0.0.0-standin/pool-proxy.exe` | this program, which runs as the stand-in proxy when started as the proxy is (`-config <root>\proxy.yaml`) |
 //! | `state/remote-clients.json` | one machine, `rehearsal`, by its key's hash |
 //! | `stand-in/keys.json` | the plain keys, for a smoke test to present |
 //!
@@ -24,9 +24,9 @@ use super::MARKER;
 /// The rehearsal's ports: proxy, service, gateway. The live install's are 8317, 8318 and 8330
 /// (the tailnet proxy 8327); the copy's 8320-8324.
 pub const PORTS: [u16; 3] = [8340, 8341, 8344];
-/// The stand-in's place, as `<root>\proxy\<version>\cli-proxy-api.exe` (`ownedProxy`), without
+/// The stand-in's place, as `<root>\pool-rs\<version>\pool-proxy.exe` (`ownedProxy`), without
 /// the `.exe` on Unix.
-pub const STAND_IN: &str = if cfg!(windows) { "proxy/0.0.0-standin/cli-proxy-api.exe" } else { "proxy/0.0.0-standin/cli-proxy-api" };
+pub const STAND_IN: &str = if cfg!(windows) { "pool-rs/0.0.0-standin/pool-proxy.exe" } else { "pool-rs/0.0.0-standin/pool-proxy" };
 pub const GATEWAY_HOST: &str = "pool.rehearsal.invalid";
 
 fn made_up(kind: &str) -> String {
@@ -100,7 +100,7 @@ pub fn make(live: &crate::sources::Install, dest: &Path, exe: &Path) -> std::io:
     Ok(written)
 }
 
-/// The stand-in proxy, as the service starts the proxy (`cli-proxy-api.exe -config <root>\proxy.yaml`):
+/// The stand-in proxy, as the service starts the proxy (`pool-proxy.exe -config <root>\proxy.yaml`):
 /// only for a rehearsal's config (its directory opens as one), on its `proxyPort`, with its
 /// management and client keys, until it is ended.
 pub async fn stand_in(config: &Path, live_root: &Path) -> std::io::Result<()> {

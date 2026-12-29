@@ -23,9 +23,9 @@ path = "src/bin/pools-rs.rs"
 pool-core = { path = "../pool-core" }
 # The public gateway and the Claude Code splitter, on the same Corten revision.
 pools-gateway = { path = "../gateway" }
-# main with Upgrade and Relay (corten#162), ClientIp (corten#145), serve_on (corten#137) and per-area deadlines (corten#135).
+# The gateway's revision.
 # `compress`: pages, JSON and the dashboard's live stream compressed per connection (zstd, brotli).
-corten = { git = "https://github.com/todd-skelton/corten", rev = "3b19711", features = ["json", "compress"] }
+corten = { package = "corten-run", git = "https://github.com/corten-run/corten", rev = "ae83e0cf9bac878fae940332af46a656dd40e5f3", features = ["json", "compress"] }
 # The dashboard's live stream (corten::live takes a Stream).
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process", "signal", "io-std"] }
@@ -54,9 +54,7 @@ base64 = "0.22"
 sha2 = "0.10"
 # The benchmark name matching (already in the tree through pool-core).
 regex = "1"
-# The stand-in's WebSocket for /v1/responses (all three already in Corten's and the gateway's tree).
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# The stand-in's WebSocket for /v1/responses.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 # Backups (live::ops): the zip's deflate and CRC (already in Corten's tree for compress).
 flate2 = "1"

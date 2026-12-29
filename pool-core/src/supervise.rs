@@ -142,18 +142,17 @@ fn normalize_path_as(v: Option<&Value>, unix: bool) -> String {
     if unix { s } else { s.replace('/', "\\").to_lowercase() }
 }
 
-/// `ownedProxy(actual, poolRoot, configPath)`: one of the pool's own proxy builds
-/// (`<root>\proxy\<version>\cli-proxy-api.exe`, or `<root>/proxy/<version>/cli-proxy-api` for
-/// an install on Unix) running the pool's config.
+/// `ownedProxy(actual, poolRoot, configPath)`: one of the pool's own proxy builds,
+/// `<root>/pool-rs/<version>/pool-proxy` (`.exe` on Windows), running the pool's config.
 pub fn owned_proxy(actual: Option<&Value>, pool_root: &str, config_path: &str) -> bool {
     let Some(actual) = actual.filter(|a| js::truthy(Some(*a))) else { return false };
     let unix = unix_style(pool_root);
-    let (sep, name) = if unix { ('/', "/cli-proxy-api") } else { ('\\', "\\cli-proxy-api.exe") };
+    let (sep, suffix) = if unix { ('/', "") } else { ('\\', ".exe") };
     let exe = normalize_path_as(actual.get("ExecutablePath"), unix);
-    let builds = format!("{}{sep}proxy{sep}", normalize_path_as(Some(&json!(pool_root)), unix).trim_end_matches(sep));
-    exe.starts_with(&builds)
-        && exe.ends_with(name)
-        && !exe[builds.len()..].contains("..")
+    let root = normalize_path_as(Some(&json!(pool_root)), unix);
+    let root = root.trim_end_matches(sep);
+    exe.strip_prefix(&format!("{root}{sep}pool-rs{sep}")).is_some_and(|build| !build.contains(".."))
+        && exe.ends_with(&format!("{sep}pool-proxy{suffix}"))
         && uses_config(actual.get("CommandLine"), config_path)
 }
 

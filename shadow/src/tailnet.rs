@@ -17,7 +17,7 @@
 //! service's JSON writes (`/api/refresh`, `/api/login`, `/api/callback`) stay on this PC, since
 //! the pages' own forms do those writes.
 
-use corten::axum::http::{HeaderMap, header, request::Parts};
+use corten::http::{HeaderMap, header, request::Parts};
 use corten::{Identify, Refused};
 
 use crate::watch::Shared;

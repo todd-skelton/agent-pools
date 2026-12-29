@@ -16,7 +16,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use corten::axum::body::Bytes;
+use corten::http::Bytes;
 use pool_core::{js, resets::ResetPolicy, status, summary};
 use serde_json::{Value, json};
 

@@ -75,12 +75,13 @@ listening() {
     END { exit !found }'
 }
 
-# The root's own processes: its pools-rs builds and its proxies, by executable path.
+# The root's own processes: its pools-rs builds and its proxies, by executable path. One left out
+# would go on refreshing the tokens beside the other host's pool.
 own_pids() {
   local p exe
   for p in /proc/[0-9]*; do
     exe=$(readlink "$p/exe" 2>/dev/null) || continue
-    case "$exe" in "$root"/pool-rs/*/pools-rs|"$root"/pool-rs/*/pools-shadow|"$root"/proxy/*/cli-proxy-api) echo "${p#/proc/}" ;; esac
+    case "$exe" in "$root"/pool-rs/*/pools-rs|"$root"/pool-rs/*/pools-shadow|"$root"/pool-rs/*/pool-proxy) echo "${p#/proc/}" ;; esac
   done
 }
 

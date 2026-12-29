@@ -135,10 +135,12 @@ pub fn run() -> std::io::Result<()> {
                 _ => runtime.block_on(live::services::serve_gateway(install)),
             };
         }
-        // Started as the proxy is (`cli-proxy-api.exe -config <root>\proxy.yaml`): a rehearsal's
+        // Started as the proxy is (`pool-proxy.exe -config <root>\proxy.yaml`): a rehearsal's
         // stand-in (live::rehearsal), refused on any other config.
         Some("-config" | "--config") => {
-            let config = std::env::args().nth(2).ok_or_else(|| std::io::Error::other("usage: cli-proxy-api.exe -config <rehearsal>\\proxy.yaml"))?;
+            let config = std::env::args().nth(2).ok_or_else(|| {
+                std::io::Error::other("usage: pool-proxy.exe -config <rehearsal>\\proxy.yaml")
+            })?;
             let live = env_or("AGENT_POOLS_ROOT", LIVE_ROOT);
             return tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -446,4 +448,3 @@ async fn check_status_once() -> std::io::Result<()> {
     );
     Ok(())
 }
-
