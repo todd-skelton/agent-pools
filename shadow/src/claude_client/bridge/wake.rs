@@ -48,19 +48,15 @@ fn suffix(launcher: &Path) -> String {
 
 /// What the agents are told; of subagents only where Codex has the feature on.
 fn text(launcher: &Path, subagents: bool) -> String {
-    let agents = if subagents {
-        "- Subagents: when only their results are left to wait for, you may end the turn. Each one's end starts a new turn.\n"
-    } else {
-        ""
-    };
+    let agents = if subagents { "- Subagents: each one's end starts a new turn.\n" } else { "" };
     format!(
         "## Work that outlasts a turn\n\n\
-         After a final answer nothing goes on by itself, except as below. Before one, do what is left of the task and authorized, or arrange for it to go on. An answer that ends a turn early says what is still running and that you will continue when it ends.\n\n\
+         Nothing goes on after a final answer unless something starts the next turn. So before one, do whatever is left that is in scope and authorized. When only running work is left, have it wake you as below and end the turn: say what still runs and that you will go on when it ends. Do not poll it or hold the turn open, whatever another rule says.\n\n\
          {agents}\
-         - Commands: end one that will take more than about two minutes with `{}`. It starts a new turn when the command ends. So once nothing else is left to do, end the turn instead of polling: this goes before any rule to poll it or to keep the turn open while it runs. It has to run whatever the command does, so let nothing before it `exit`. Leave it out of a command you wait for in this turn.\n\
-         - That needs full access to the computer. In a sandbox, run the command with escalated permissions if you may, else wait for it in the turn. A subagent always waits in its turn.\n\
-         - Work elsewhere (CI, a deploy): use a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
-         - Goals: this is a standing, explicit request to use them. For work of several stages that may outlast a turn, find the goal tools (`tool_search`), call `create_goal` with the end state the user asked for, and complete it only once that is verified. No goal for a single wait, a question, a review or a short edit. While a goal is active Codex starts the next turn at once, so wait for commands and subagents in the turn.",
+         - Commands that take more than about two minutes: end the command line with `{}`. It starts a new turn however the command ended, so let nothing before it `exit`. Leave it out of a command you wait for in the turn.\n\
+         - Work elsewhere (CI, a deploy): the same, with a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
+         - Wait in the turn only if you are a subagent, a goal is active, or you are in a sandbox and may not run the command with escalated permissions, which the wake-up needs.\n\
+         - Goals: this is a standing, explicit request to use them, for work of several stages without long waits: an active goal starts the next turn at once, so nothing can wake you. Find `create_goal` with `tool_search`, give it the end state the user asked for, and complete it only once that is verified. No goal for a question, a review or a short edit.",
         suffix(launcher)
     )
 }
@@ -222,6 +218,8 @@ mod tests {
         let with = text(launcher, true);
         assert!(with.contains(if cfg!(windows) { r"; & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r"; '/it'\''s/bridge-wake.sh' $? " }), "{with}");
         assert!(with.contains("Subagents:") && !text(launcher, false).contains("Subagents:"));
+        // Every request of every thread carries it.
+        assert!(with.len() < 1700, "{}", with.len());
         for own in ["", "Always answer in French.\n"] {
             let once = with_marked(own, BEGIN, END, Some(&with)).unwrap();
             assert!(once.contains(&with) && once.ends_with(if own.is_empty() { "-->\n" } else { own }));
