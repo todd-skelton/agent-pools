@@ -33,6 +33,9 @@ const MAX_END: u64 = 128 << 20;
 const FORGET: Duration = Duration::from_secs(24 * 3600);
 /// How long the model may take to write out a summary only this machine's key opens.
 const RESTATE: Duration = Duration::from_secs(240);
+/// How often, and how far apart, a part is tried: longer than the gateway takes to restart.
+const TRIES: usize = 8;
+const AGAIN: Duration = Duration::from_secs(3);
 const INCOMING: &str = "bridge-incoming";
 /// What the pool's own compaction summaries start with. They open only under the key they were made with.
 const SEALED: &str = "pool-compact-";
@@ -69,12 +72,16 @@ pub(super) async fn run(profile: &Path, settings: &Settings, order: Order) -> Re
         App::Claude => {
             let claude = claude_directory(profile)?;
             let id = id.clone();
-            tokio::task::spawn_blocking(move || pack_claude(&claude, &id)).await.map_err(|e| e.to_string())??
+            aside(move || pack_claude(&claude, &id)).await?
         }
         App::ChatGpt => pack_codex(&settings.program("codex"), &id).await?,
     };
-    let bytes = squeeze(&packed.records).map_err(|e| format!("could not pack the conversation: {e}"))?;
-    let data = STANDARD.encode(&bytes);
+    let Packed { records, title: named, folder: was_in, restated } = packed;
+    let (data, sha256) = aside(move || {
+        let bytes = squeeze(&records).map_err(|e| format!("could not pack the conversation: {e}"))?;
+        Ok((STANDARD.encode(&bytes), hex(&bytes)))
+    })
+    .await?;
     let parts = data.len().div_ceil(PART);
     if parts > MAX_PARTS {
         return Err("the conversation is too large to send; compact it and try again".into());
@@ -85,22 +92,22 @@ pub(super) async fn run(profile: &Path, settings: &Settings, order: Order) -> Re
         let mut tries = 0;
         while let Err(error) = to(part.clone()).await {
             tries += 1;
-            if tries == 3 {
+            if tries == TRIES {
                 return Err(format!("part {} of {parts} did not arrive: {error}", index + 1));
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(AGAIN).await;
         }
     }
-    let name = title(packed.title.as_deref());
-    let imported = to(Request::Import { transfer, title: name.clone(), parts, sha256: hex(&bytes) }).await?;
+    let name = title(named.as_deref());
+    let imported = to(Request::Import { transfer, title: name.clone(), parts, sha256 }).await?;
     let new = imported["conversation_id"].as_str().ok_or("that computer did not name the copy")?.to_string();
-    let left = match &packed.folder {
+    let left = match &was_in {
         Some(folder) => left_behind(folder).await,
         None => None,
     };
     let mut done = json!({
         "status": "copied", "app": app, "machine": machine, "conversation_id": new, "title": name, "folder": imported["folder"],
-        "sent_bytes": data.len(), "summary_restated": packed.restated, "left_behind": left,
+        "sent_bytes": data.len(), "summary_restated": restated, "left_behind": left,
         "note": "The original is unchanged and still here. Go on in only one of the two, or both may do the same work. Files, processes and subagents did not go along.",
     });
     if let Some(message) = message {
@@ -112,6 +119,12 @@ pub(super) async fn run(profile: &Path, settings: &Settings, order: Order) -> Re
         }
     }
     Ok(done)
+}
+
+/// Runs work on a whole conversation off the async threads: on the receiving side they are the
+/// splitter's, which carry every Claude session's traffic.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?
 }
 
 /// A conversation as records any machine can take.
@@ -265,12 +278,11 @@ async fn pack_codex(program: &str, id: &str) -> Result<Packed, String> {
         return Err("that thread is a subagent's; copy the thread it works for".into());
     }
     let file = PathBuf::from(thread["path"].as_str().ok_or("Codex keeps no file of that thread")?);
-    let (mut head, mut records, asked) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    let (mut head, mut records, asked) = aside(move || {
         let (head, asked) = codex_start(&file)?;
         Ok((head, end_of(&file, FIRST, codex_end)?, asked))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await?;
     records.retain(|r| r["type"] != "session_meta");
     let compacted = records.iter().position(|r| r["type"] == "compacted");
     let meta = head["payload"].as_object_mut().ok_or("the thread's file does not start as expected")?;
@@ -409,7 +421,8 @@ async fn import_codex(program: &str, folder: &str, title: &str, mut records: Vec
     let now = chrono::Local::now();
     let file = codex.home.join("sessions").join(now.format("%Y").to_string()).join(now.format("%m").to_string()).join(now.format("%d").to_string());
     let file = file.join(format!("rollout-{}-{id}.jsonl", now.format("%Y-%m-%dT%H-%M-%S")));
-    write(&file, &records)?;
+    let to = file.clone();
+    aside(move || write(&to, &records)).await?;
 
     resume["threadId"] = id.as_str().into();
     let resumed = match codex.request("thread/resume", resume).await {
@@ -469,12 +482,17 @@ impl Incoming<'_> {
 
     pub(super) async fn import(&self, transfer: &str, name: &str, parts: usize, sha256: &str) -> Result<Value, String> {
         let offer = self.offered(transfer)?;
-        let here = self.folder(transfer);
-        let records = unpack(&here, parts, sha256);
-        let _ = std::fs::remove_dir_all(&here);
-        let (records, folder) = (records?, offer["folder"].as_str().unwrap_or_default());
+        let (here, sha256) = (self.folder(transfer), sha256.to_string());
+        let records = aside(move || {
+            let records = unpack(&here, parts, &sha256);
+            let _ = std::fs::remove_dir_all(&here);
+            records
+        })
+        .await?;
+        let folder = offer["folder"].as_str().unwrap_or_default();
         let id = if offer["app"] == json!(App::Claude) {
-            import_claude(&claude_directory(&self.local.profile)?, folder, name, records)?
+            let (claude, folder, name) = (claude_directory(&self.local.profile)?, folder.to_string(), name.to_string());
+            aside(move || import_claude(&claude, &folder, &name, records)).await?
         } else {
             import_codex(&self.local.codex, folder, name, records).await?
         };
