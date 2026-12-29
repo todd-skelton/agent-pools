@@ -297,12 +297,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_update_is_recorded_with_what_came_of_it() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("client-maintenance-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let program = root.join("app");
-        std::fs::write(&program, "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n[ \"$1\" = update ] || { cat version 2>/dev/null || echo 1; exit; }\n[ ! -f broken ] || { echo 'no network' >&2; exit 1; }\necho 2 > version\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        private::write_test_program(&program, "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\n[ \"$1\" = update ] || { cat version 2>/dev/null || echo 1; exit; }\n[ ! -f broken ] || { echo 'no network' >&2; exit 1; }\necho 2 > version\n");
         let done = update(&root, "codex", &program).await.unwrap();
         assert_eq!((&done["version"], &done["error"]), (&json!("2"), &Value::Null));
         std::fs::write(root.join("broken"), "").unwrap();

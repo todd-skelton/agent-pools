@@ -585,7 +585,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("client's {}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&profile).unwrap();
         let file = launcher_file(&profile, "update");
-        private::write_program(&file, script(&profile, Path::new("/bin/echo"), "update").as_bytes()).unwrap();
+        private::write_test_program(&file, &script(&profile, Path::new("/bin/echo"), "update"));
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o700);
         let out = std::process::Command::new(&file).args(["--check", "a b"]).output().unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("update {} --check a b\n", profile.display()));

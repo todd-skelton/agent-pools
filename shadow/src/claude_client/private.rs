@@ -74,6 +74,21 @@ pub fn write_program(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     put(path, bytes, 0o700)
 }
 
+/// [`write_program`], for one that a test starts at once. Unix refuses to run a file that is open for
+/// writing, and a process that another test starts meanwhile briefly holds every file open here. So
+/// `cp` writes this one, which is then never open in this process.
+#[cfg(test)]
+pub fn write_test_program(path: &Path, text: &str) {
+    if cfg!(windows) {
+        return write_program(path, text.as_bytes()).unwrap();
+    }
+    let draft = path.with_extension("draft");
+    write_program(&draft, text.as_bytes()).unwrap();
+    let _ = std::fs::remove_file(path);
+    assert!(std::process::Command::new("cp").arg("-p").args([&draft, path]).status().unwrap().success());
+    std::fs::remove_file(draft).unwrap();
+}
+
 /// A secret from a file that only this user can read, and that is not a link to another.
 #[cfg(unix)]
 pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
