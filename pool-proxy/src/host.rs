@@ -84,13 +84,13 @@ pub struct HostConfig {
     pub model_catalog: PathBuf,
     /// Whether this process reads the lists in `model_catalog` again. Off by default.
     pub model_lists: ModelListConfig,
-    /// What those reads say the client is.
+    /// What those reads, and requests of other clients to Claude, say the client is.
     pub client_versions: ClientVersions,
     /// Go's `codex_client_models.json`, which Codex's model list needs (see [`Models::new`]).
     pub codex_templates: Option<PathBuf>,
     pub multi_agent_v2: bool,
     pub runtime: RuntimeConfig,
-    /// `models` is replaced with what the catalog says.
+    /// `models` is replaced with what the catalog says, `client_versions` with the ones above.
     pub service: ServiceConfig,
     /// Whether this process refreshes tokens. Off by default: see [`crate::token_refresh`].
     pub refresh: RefreshConfig,
@@ -248,6 +248,7 @@ impl<T: Transport + Clone + 'static> Host<T> {
         };
         catalog.apply(&mut loaded.credentials);
         service.models = model_info(&catalog, &loaded.credentials);
+        service.client_versions = client_versions.clone();
 
         let mut runtime = AccountRuntime::new(runtime);
         let now = clock.now();

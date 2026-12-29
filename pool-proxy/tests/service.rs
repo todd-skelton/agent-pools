@@ -7,11 +7,13 @@ use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use pool_proxy::account_runtime::{
     AccountProfile, AccountRuntime, Credential, HoldConfig, Millis, RuntimeConfig, SessionIdentity,
 };
+use pool_proxy::client_versions::ClientVersions;
 use pool_proxy::images::ImageEndpoint;
 use pool_proxy::service::*;
 use pool_proxy::translation;
@@ -637,6 +639,37 @@ fn a_claude_oauth_request_binds_the_credential_identity() {
         identity["system"][1]["text"],
         "You are Claude Code, Anthropic's official CLI for Claude."
     );
+}
+
+/// Anthropic refuses newer models to an older Claude Code.
+#[test]
+fn a_codex_request_to_claude_names_the_installed_claude_code() {
+    let versions =
+        ClientVersions::with_runner("claude", "", |_| Ok("2.1.358 (Claude Code)".into()), NOW);
+    versions.wait(Duration::from_secs(10));
+    let serving = ServiceConfig {
+        client_versions: versions,
+        ..ServiceConfig::default()
+    };
+    let metadata = json!({"access_token": "secret-a", "refresh_token": "refresh", "account_uuid": "account-a", "claude_device_ids": ["device-a"]});
+    let profile = AccountProfile {
+        credential: Credential::from_metadata(metadata.as_object().unwrap().clone()),
+        ..claude("a")
+    };
+    let replies = vec![stream(&claude_events())];
+    let pool = pool_serving(
+        serving,
+        RuntimeConfig::default(),
+        false,
+        vec![profile],
+        replies,
+    );
+    assert_eq!(pool.ask(ask_codex(OPUS, true)).0, 200);
+    let agent = "claude-cli/2.1.358 (external, cli)";
+    assert_eq!(pool.sent()[0].headers["user-agent"], agent);
+    let body = pool.sent_json(0);
+    let billing = body["system"][0]["text"].as_str().unwrap();
+    assert!(billing.contains("cc_version=2.1.358."), "{billing}");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! `GET client-versions`: the versions of the installed Claude Code and Codex, which pool-core
-//! names in its own provider reads.
+//! names in its own provider reads. Requests of Codex clients to Claude name that Claude Code too.
 //!
 //! Ported from CLIProxyAPI `5b27856` with `proxy-build/pool.patch` (`internal/clientversion`).
 //! Each configured binary is run with `--version` on a thread of its own; nobody waits for it, and
@@ -24,6 +24,7 @@ const REREAD: Millis = 6 * 60 * 60 * 1000;
 /// The same after a failure, such as a client in the middle of an update.
 const RETRY: Millis = 60 * 1000;
 const RUN_TIME: Duration = Duration::from_secs(15);
+const CLAUDE_CODE_NAME: &str = "claude-code";
 /// What the Go proxy presents while no version is known.
 const CLAUDE_CODE: &str = "2.1.280";
 const CODEX: &str = "0.154.0";
@@ -80,7 +81,7 @@ impl ClientVersions {
             seen: Arc::default(),
         };
         let clients = [
-            client("claude-code", CLAUDE_CODE, claude_code),
+            client(CLAUDE_CODE_NAME, CLAUDE_CODE, claude_code),
             client("codex", CODEX, codex),
         ];
         let versions = ClientVersions {
@@ -112,6 +113,22 @@ impl ClientVersions {
             return None;
         }
         Some(seen.version.as_deref().unwrap_or(client.default).into())
+    }
+
+    /// The Claude Code version to present now.
+    pub(crate) fn claude_code(&self, now: Millis) -> String {
+        self.effective(CLAUDE_CODE_NAME, Millis::MIN, now)
+            .unwrap_or_else(|| CLAUDE_CODE.into())
+    }
+
+    /// Wait until each binary was run once, so that the first requests name the right version.
+    /// Blocks, for `at_most` that long.
+    pub fn wait(&self, at_most: Duration) {
+        let deadline = Instant::now() + at_most;
+        let unread = |c: &Client| !c.binary.is_empty() && lock(&c.seen).checked_at.is_none();
+        while self.clients.iter().any(unread) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn reread(&self, now: Millis) {

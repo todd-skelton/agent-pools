@@ -27,6 +27,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use corten::security::Policy;
 use pool_proxy::client_versions::ClientVersions;
@@ -36,6 +37,8 @@ use pool_proxy::token_refresh::RefreshConfig;
 use pool_proxy::usage::UsageQueue;
 use serde_json::Value;
 
+/// How long the first request may be kept waiting for the installed clients' versions.
+const VERSION_WAIT: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: pool-proxy -config <proxy.yaml>";
 
 #[tokio::main]
@@ -86,6 +89,7 @@ async fn run(args: Vec<OsString>) -> Result<(), String> {
             file.reason
         );
     }
+    versions.wait(VERSION_WAIT);
     let accounts = host.service().runtime().accounts().count();
     if settings.management_key.is_empty() {
         eprintln!(
