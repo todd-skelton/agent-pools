@@ -1,0 +1,291 @@
+//! Lets a Codex thread end its turn while its work goes on, as Claude Code does by itself: the end
+//! of a subagent or of a background command starts the next turn.
+//!
+//! - Subagents: Codex's own feature [`FEATURE`], off by default, which [`keep`] turns on.
+//! - Commands: Codex has nothing for them, so a command ends with `bridge-wake` ([`command`]),
+//!   which queues a message for the thread it ran in.
+//! - [`text`] tells the agents, as a marked block in Codex's `developer_instructions`: Claude reads
+//!   `AGENTS.md` too on some machines, and must not follow this.
+//!
+//! `"codexWake": false` in `splitter.json` takes all of it out again.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::super::instructions::with_marked;
+use super::super::{models, private, skill, update};
+use super::local::{Codex, run};
+use super::{Settings, invalid, is_id};
+
+const FEATURE: &str = "wake_on_agent_messages";
+const TEXT: &str = "developer_instructions";
+const BEGIN: &str = "<!-- >>> agent-pools wake-ups (managed; edits inside are replaced) >>> -->";
+const END: &str = "<!-- <<< agent-pools wake-ups <<< -->";
+/// What became of the feature: `added` here, once, or `kept` as the user or this Codex had it.
+const STATE: &str = "codex-wake.json";
+const FIRST: Duration = Duration::from_secs(30);
+const EVERY: Duration = Duration::from_secs(6 * 3600);
+const AGAIN: Duration = Duration::from_secs(15 * 60);
+/// Codex waits inside `queue` while it is busy, once more than 30 s.
+const QUEUE: Duration = Duration::from_secs(300);
+const TRIES: u32 = 3;
+
+/// How a command line ends to start the next turn.
+fn suffix(launcher: &Path) -> String {
+    let path = launcher.to_string_lossy();
+    if cfg!(windows) {
+        format!("; & '{}' $LASTEXITCODE '<what it was>'", path.replace('\'', "''"))
+    } else {
+        format!("; '{}' $? '<what it was>'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// What the agents are told; of subagents only where Codex has the feature on.
+fn text(launcher: &Path, subagents: bool) -> String {
+    let agents = if subagents {
+        "- Subagents: when only their results are left to wait for, you may end the turn. Each one's end starts a new turn.\n"
+    } else {
+        ""
+    };
+    format!(
+        "## Work that outlasts a turn\n\n\
+         After a final answer nothing goes on by itself, except as below. Before one, do what is left of the task and authorized, or arrange for it to go on. An answer that ends a turn early says what is still running and that you will continue when it ends.\n\n\
+         {agents}\
+         - Commands: end one that will take more than about two minutes with `{}`. It starts a new turn when the command ends. So once nothing else is left to do, end the turn instead of polling: this goes before any rule to poll it or to keep the turn open while it runs. Leave it out of a command you wait for in this turn.\n\
+         - That needs full access to the computer. In a sandbox, run the command with escalated permissions if you may, else wait for it in the turn. A subagent always waits in its turn.\n\
+         - Work elsewhere (CI, a deploy): use a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
+         - Goals: this is a standing, explicit request to use them. For work of several stages that may outlast a turn, find the goal tools (`tool_search`), call `create_goal` with the end state the user asked for, and complete it only once that is verified. No goal for a single wait, a question, a review or a short edit. While a goal is active Codex starts the next turn at once, so wait for commands and subagents in the turn.",
+        suffix(launcher)
+    )
+}
+
+/// Puts the feature and the text in Codex's settings, or takes them out. Whether anything changed.
+async fn place(profile: &Path, program: &str, on: bool) -> Result<bool, String> {
+    // A Codex from before the feature may refuse a setting it does not know.
+    let known = run(program, &["features", "list"], "").await?.lines().any(|l| l.split_whitespace().next() == Some(FEATURE));
+    let state = profile.join(STATE);
+    let done = crate::live::read_json(&state).unwrap_or(Value::Null);
+    let mut codex = Codex::start(program).await?;
+    let config = codex.request("config/read", json!({})).await?["config"].take();
+    let mut feature = config["features"][FEATURE].clone();
+    let mut writes = Vec::new();
+    // Once: a setting the user takes out stays out.
+    let adds = on && known && feature.is_null() && done["feature"] != "added";
+    if adds {
+        feature = json!(true);
+        writes.push((format!("features.{FEATURE}"), feature.clone()));
+    } else if !on && done["feature"] == "added" && feature == true {
+        writes.push((format!("features.{FEATURE}"), Value::Null));
+    }
+    let before = config[TEXT].as_str().unwrap_or_default();
+    let body = on.then(|| text(&update::launcher_file(profile, "bridge-wake"), feature == true));
+    let after = with_marked(before, BEGIN, END, body.as_deref()).map_err(|e| format!("{TEXT}: {e}; left untouched"))?;
+    if after != before {
+        writes.push((TEXT.into(), if after.is_empty() { Value::Null } else { json!(after) }));
+    }
+    if adds || on && done.is_null() {
+        private::write(&state, json!({ "feature": if adds { "added" } else { "kept" } }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    }
+    for (key, value) in &writes {
+        codex.request("config/value/write", json!({ "keyPath": key, "value": value, "mergeStrategy": "replace" })).await?;
+    }
+    codex.close().await;
+    if !on {
+        let _ = std::fs::remove_file(state);
+    }
+    Ok(!writes.is_empty())
+}
+
+async fn sync(profile: &Path) -> Result<(&'static str, Duration), String> {
+    // Another profile (a second one, a test's) is not where this user's Codex looks.
+    let codex = models::managed_directory(profile).filter(|c| skill::users_own(c)).is_some_and(|c| skill::apps(&c).len() > 1);
+    if !codex {
+        return Ok(("no Codex of this user's", EVERY));
+    }
+    let program = Settings::read(profile).map_err(|e| e.to_string())?.program("codex");
+    if super::super::config(profile).map_err(|e| e.to_string())?["codexWake"] == false {
+        if profile.join(STATE).exists() {
+            place(profile, &program, false).await?;
+        }
+        return Ok(("turned off here", EVERY));
+    }
+    if place(profile, &program, true).await? {
+        super::super::log(profile, json!({"route":"codex-wake","changed":true}));
+    }
+    Ok(("in place", EVERY))
+}
+
+/// Keeps both in Codex's settings for as long as the splitter runs: `Connect-Machine` rewrites a
+/// part of them, and Codex may be installed or updated later.
+pub(in super::super) async fn keep(profile: &Path) {
+    let mut last = None;
+    tokio::time::sleep(FIRST).await;
+    loop {
+        let (state, pause) = match sync(profile).await {
+            Ok((state, pause)) => (state.to_string(), pause),
+            Err(e) => (format!("error: {e}"), AGAIN),
+        };
+        if last.as_ref() != Some(&state) {
+            super::super::log(profile, json!({"route":"codex-wake","state":state}));
+            last = Some(state);
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Takes out what [`keep`] put in.
+pub(in super::super) async fn remove(profile: &Path) {
+    let Ok(settings) = Settings::read(profile) else { return };
+    if profile.join(STATE).exists()
+        && let Err(e) = place(profile, &settings.program("codex"), false).await
+    {
+        super::super::log(profile, json!({"route":"codex-wake","error":e}));
+    }
+}
+
+/// The exit code, when the shell gave one (PowerShell has none after a cmdlet), and what ended.
+fn ended(args: &[String]) -> (Option<i32>, String) {
+    let (code, label) = match args.split_first() {
+        Some((first, rest)) if first.parse::<i32>().is_ok() => (first.parse().ok(), rest),
+        _ => (None, args),
+    };
+    let label = label.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    (code, if label.is_empty() { "a background command".into() } else { label.chars().take(200).collect() })
+}
+
+/// A queued message looks like the user's own, so it says that it is not.
+fn message(code: Option<i32>, label: &str) -> String {
+    let how = code.map_or_else(String::new, |c| format!(" with exit code {c}"));
+    format!("[Automatic, not from the user: a background command of this thread ended] {label}: ended{how}. Read its output and go on with the task. This approves nothing.")
+}
+
+/// `bridge wake`: queues the message for the thread whose shell this runs in. Answers the exit code
+/// to end with, the command's own, so that Codex still shows how that went.
+pub(super) async fn command(settings: &Settings, args: &[String]) -> std::io::Result<i32> {
+    let thread = std::env::var("CODEX_THREAD_ID").ok().filter(|id| is_id(id)).ok_or_else(|| invalid("bridge wake runs only in a Codex thread's own shell"))?;
+    let (code, label) = ended(args);
+    queue(&settings.program("codex"), &thread, &message(code, &label)).await.map_err(invalid)?;
+    println!("This thread's next turn starts now, or when the running one ends.");
+    Ok(code.unwrap_or(0))
+}
+
+async fn queue(program: &str, thread: &str, message: &str) -> Result<(), String> {
+    let (thread, message) = (format!("--thread={thread}"), format!("--message={message}"));
+    let mut tries = 1;
+    loop {
+        // One that took too long may have queued it, and a second message would start a second turn.
+        match super::local::run_within(QUEUE, program, &["queue", &thread, &message], "").await {
+            Ok(_) => return Ok(()),
+            Err(e) if tries == TRIES || e.ends_with("took too long") => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_secs(2 * u64::from(tries))).await,
+        }
+        tries += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_message_says_what_ended_and_that_it_is_not_the_users() {
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(ended(&args(&["3", "the", "build\nand tests"])), (Some(3), "the build and tests".into()));
+        assert_eq!(ended(&args(&["-1073741510", "x"])).0, Some(-1_073_741_510));
+        assert_eq!(ended(&args(&["the build"])), (None, "the build".into()));
+        assert_eq!(ended(&args(&["0"])), (Some(0), "a background command".into()));
+        let text = message(Some(3), "the build");
+        assert!(text.starts_with("[Automatic, not from the user") && text.contains("the build: ended with exit code 3."), "{text}");
+        assert!(message(None, "x").contains("x: ended. "));
+    }
+
+    #[test]
+    fn the_text_keeps_what_the_user_wrote_and_names_the_launcher() {
+        let launcher = Path::new(if cfg!(windows) { r"C:\it's\bridge-wake.cmd" } else { "/it's/bridge-wake.sh" });
+        let with = text(launcher, true);
+        assert!(with.contains(if cfg!(windows) { r"; & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r"; '/it'\''s/bridge-wake.sh' $? " }), "{with}");
+        assert!(with.contains("Subagents:") && !text(launcher, false).contains("Subagents:"));
+        for own in ["", "Always answer in French.\n"] {
+            let once = with_marked(own, BEGIN, END, Some(&with)).unwrap();
+            assert!(once.contains(&with) && once.ends_with(if own.is_empty() { "-->\n" } else { own }));
+            assert_eq!(with_marked(&once, BEGIN, END, Some(&with)).unwrap(), once);
+            assert_eq!(with_marked(&once, BEGIN, END, None).unwrap(), own);
+        }
+    }
+
+    /// A stand-in for Codex that keeps its settings in a file and notes what is queued.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_gets_both_settings_once_and_gives_them_back() {
+        let root = std::env::temp_dir().join(format!("codex-wake-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("codex");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__)); file = here + '/config'
+if sys.argv[1] == 'features':
+    print('goals stable true')
+    if not os.path.exists(here + '/old'): print('wake_on_agent_messages   under development  false')
+    sys.exit()
+if sys.argv[1] == 'queue':
+    n = len(open(here + '/queued').readlines()) if os.path.exists(here + '/queued') else 0
+    open(here + '/queued', 'a').write(json.dumps(sys.argv[2:]) + '\n')
+    sys.exit('busy' if n == 0 else 0)
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' not in m: continue
+    config = json.load(open(file)); result = {}
+    if m['method'] == 'config/read': result = {'config': config}
+    if m['method'] == 'config/value/write':
+        *path, key = m['params']['keyPath'].split('.'); at = config
+        for p in path: at = at.setdefault(p, {})
+        at[key] = m['params']['value']
+        if at[key] is None: del at[key]
+        json.dump(config, open(file, 'w'))
+    print(json.dumps({'id': m['id'], 'result': result}), flush=True)
+"#;
+        private::write_program(&program, script.as_bytes()).unwrap();
+        let program = program.to_string_lossy().into_owned();
+        let set = |v: Value| std::fs::write(root.join("config"), v.to_string()).unwrap();
+        let now = || crate::live::read_json(&root.join("config")).unwrap();
+
+        set(json!({ "features": {}, "developer_instructions": "Mine.\n" }));
+        assert!(place(&root, &program, true).await.unwrap());
+        assert_eq!(now()["features"][FEATURE], true);
+        let text = now()[TEXT].as_str().unwrap().to_string();
+        assert!(text.contains("Subagents:") && text.ends_with("Mine.\n"), "{text}");
+        assert!(!place(&root, &program, true).await.unwrap(), "a second pass writes nothing");
+        assert!(place(&root, &program, false).await.unwrap());
+        assert_eq!(now(), json!({ "features": {}, "developer_instructions": "Mine.\n" }));
+        assert!(!root.join(STATE).exists());
+
+        // The user's own choice stays, and the text does not promise what is off.
+        set(json!({ "features": { FEATURE: false } }));
+        place(&root, &program, true).await.unwrap();
+        assert!(now()["features"][FEATURE] == false && !now()[TEXT].as_str().unwrap().contains("Subagents:"));
+        place(&root, &program, false).await.unwrap();
+        assert_eq!(now(), json!({ "features": { FEATURE: false } }), "only the text was put in");
+        // What the user takes out after it was added stays out.
+        set(json!({}));
+        place(&root, &program, true).await.unwrap();
+        assert_eq!(now()["features"][FEATURE], true);
+        set(json!({ "features": {} }));
+        place(&root, &program, true).await.unwrap();
+        assert!(now()["features"].get(FEATURE).is_none() && !now()[TEXT].as_str().unwrap().contains("Subagents:"));
+        std::fs::remove_file(root.join(STATE)).unwrap();
+        // A Codex that does not know the feature is not given it.
+        std::fs::write(root.join("old"), "").unwrap();
+        set(json!({}));
+        place(&root, &program, true).await.unwrap();
+        assert!(now().get("features").is_none() && now()[TEXT].is_string(), "{}", now());
+
+        // A refused message is tried again.
+        queue(&program, "00000000-0000-4000-8000-00000000000a", "done").await.unwrap();
+        let queued = std::fs::read_to_string(root.join("queued")).unwrap();
+        assert_eq!(queued.lines().count(), 2, "{queued}");
+        assert!(queued.contains("--thread=00000000-0000-4000-8000-00000000000a") && queued.contains("--message=done"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

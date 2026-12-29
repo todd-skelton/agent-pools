@@ -1842,6 +1842,31 @@ each conversation one line for each provider whose part changed since it was las
   that hook, Codex threads only hear of it when they read the advice.
 - A machine that reaches the pool by a public name has no dashboard address, and gets no news.
 
+### Codex turns that wait for work
+
+Claude Code starts a new turn by itself when a background command or a subagent ends. Codex 0.180.0 does
+neither by default, so a thread that ends its turn early stops there. The splitter sets up the same in the
+user's Codex, 30 s after it starts and again every 6 hours:
+
+| Setting in `config.toml` | What it does |
+|---|---|
+| `features.wake_on_agent_messages = true` | the end of a subagent starts its parent's next turn. OpenAI marks the feature as under development. It is set only where Codex knows it and the user has not set it, and once: taken out, it stays out |
+| a marked block in `developer_instructions` | tells the agents when they may end a turn, and to end a long command with `bridge-wake`; the user's own text there stays |
+
+`bridge-wake.cmd` (`bridge-wake.sh` on Linux), in the client directory, takes the command's exit code and a
+name for it, and queues a message for the thread whose shell it runs in (`CODEX_THREAD_ID`) with
+`codex queue`. The message starts the next turn, or waits for the running one to end, and says that it is
+not from the user. The launcher ends with the command's own exit code.
+
+- The thread must still be open in Codex: a closed one reads the message when it is next opened.
+- Codex's sandbox does not let the command write Codex's queue, so there it needs escalated permissions.
+  The text tells agents to wait in the turn otherwise.
+- A command that is killed with its shell sends nothing.
+- Threads get both settings when they start. Restart the ChatGPT app if new ones do not have them.
+- `"codexWake": false` in `splitter.json` takes both out at the next pass, and so does
+  `claude-models disable`. A machine without the client (macOS) has neither; `codex features enable
+  wake_on_agent_messages` there turns on the part for subagents.
+
 ### The agents' guide
 
 Agents learn how to use the pool from three places, so that no user has to write it down:

@@ -375,11 +375,12 @@ pub(super) fn standalone() -> bool {
     std::env::args().nth(1).as_deref() == Some("serve-claude-split")
 }
 
-/// `<client>/update.cmd` (`update.sh` on Linux), `bridge` for the apps' MCP settings and `bridge-hook` for their hooks: commands by a
+/// `<client>/update.cmd` (`update.sh` on Linux), `bridge` for the apps' MCP settings `bridge-hook` for their
+/// hooks and `bridge-wake` for the end of a Codex thread's background command: commands by a
 /// name that stays the same as builds come and go. A batch file also waits for the windowless program, which a prompt does not.
 pub(super) fn write_launchers(profile: &Path) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    for (name, command) in [("update", "update"), ("bridge", "bridge mcp"), ("bridge-hook", "bridge hook")] {
+    for (name, command) in [("update", "update"), ("bridge", "bridge mcp"), ("bridge-hook", "bridge hook"), ("bridge-wake", "bridge wake")] {
         let text = if cfg!(windows) { launcher(profile, &exe, command) } else { script(profile, &exe, command) };
         let file = launcher_file(profile, name);
         if !std::fs::read_to_string(&file).is_ok_and(|now| now == text) {

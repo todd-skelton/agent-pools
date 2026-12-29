@@ -45,14 +45,18 @@ fn invalid(message: impl Into<String>) -> std::io::Error {
 
 /// `text` with `body` as its managed block, or without one. Everything else stays as it is.
 fn with_block(text: &str, body: Option<&str>) -> Result<String, String> {
-    let (begin, end) = (begin(), end());
+    with_marked(text, &begin(), &end(), body)
+}
+
+/// The same with a block between other markers.
+pub(super) fn with_marked(text: &str, begin: &str, end: &str, body: Option<&str>) -> Result<String, String> {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let block = body.map(|b| format!("{begin}\n{}\n{end}\n", b.trim()).replace('\n', nl));
-    let (before, after) = match (text.matches(&begin).count(), text.matches(&end).count()) {
+    let (before, after) = match (text.matches(begin).count(), text.matches(end).count()) {
         (0, 0) => ("", text),
         (1, 1) => {
-            let (before, rest) = text.split_once(&begin).unwrap_or_default();
-            let (_, after) = rest.split_once(&end).ok_or("the managed block's markers are out of order")?;
+            let (before, rest) = text.split_once(begin).unwrap_or_default();
+            let (_, after) = rest.split_once(end).ok_or("the managed block's markers are out of order")?;
             (before, after)
         }
         _ => return Err("the managed block's markers are damaged".into()),
