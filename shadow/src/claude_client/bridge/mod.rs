@@ -11,6 +11,7 @@
 //! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
 //! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
+//! | [`wake`] | the splitter; a Codex thread's shell (`bridge wake`) | has the end of a subagent or a background command start a Codex thread's next turn |
 //!
 //! Every machine registered with the pool may send, unless `splitter.json` says otherwise: the
 //! owner registers only machines they trust. A message starts work in an agent with this user's
@@ -21,6 +22,7 @@ mod mcp;
 mod programs;
 pub(super) mod tools;
 mod transfer;
+pub(super) mod wake;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,7 +35,7 @@ pub(super) use local::Codex;
 pub(super) use programs::installed;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]";
+const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]\n       bridge wake <client-dir> [exit-code] [what ended]";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -415,6 +417,9 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
     let profile = std::path::absolute(profile)?;
     if command == "transfer" {
         return transfer_command(&profile, more).await;
+    }
+    if command == "wake" {
+        std::process::exit(wake::command(&Settings::read(&profile)?, more).await?);
     }
     if !more.is_empty() {
         return Err(invalid(USAGE));

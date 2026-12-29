@@ -448,10 +448,14 @@ fn command(program: &str) -> Command {
 }
 
 pub(super) async fn run(program: &str, args: &[&str], input: &str) -> Result<String, String> {
+    run_within(COMMAND, program, args, input).await
+}
+
+pub(super) async fn run_within(limit: Duration, program: &str, args: &[&str], input: &str) -> Result<String, String> {
     let what = format!("{program} {}", args.first().copied().unwrap_or_default());
     let mut cmd = command(program);
     cmd.args(args);
-    tokio::time::timeout(COMMAND, finish(cmd, what.clone(), input.into())).await.unwrap_or_else(|_| Err(format!("{what} took too long")))
+    tokio::time::timeout(limit, finish(cmd, what.clone(), input.into())).await.unwrap_or_else(|_| Err(format!("{what} took too long")))
 }
 
 /// Runs `cmd`, which errors call `what`, to its end; its output.

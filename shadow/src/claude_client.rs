@@ -279,6 +279,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             _ = signal.aborted() => {}
         }
     });
+    let wake_profile = profile.to_path_buf();
+    let app = app.task("codex-wake", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                bridge::wake::keep(&wake_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
     let remote_profile = profile.to_path_buf();
     let app = app.task("codex-remote", move |signal| async move {
         tokio::select! {
