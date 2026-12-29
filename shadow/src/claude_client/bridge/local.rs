@@ -45,9 +45,9 @@ const SENDER: [(&str, &str); 3] = [
 ];
 
 pub(super) struct Local {
-    profile: PathBuf,
+    pub(super) profile: PathBuf,
     claude: String,
-    codex: String,
+    pub(super) codex: String,
     sender: PathBuf,
     /// An empty file `<thread>.<queued message>` for each message the hook may take off a queue.
     /// What the user queued has none and stays there.
@@ -104,12 +104,19 @@ impl Local {
     /// A new conversation in `folder`, with this machine's own settings and permissions. Answers when
     /// its first turn has begun, not when it is done.
     pub(super) async fn start(&self, app: App, folder: &str, name: &str, text: &str, reply: Option<Reply>) -> Result<Value, String> {
-        if !Path::new(folder).is_absolute() || !Path::new(folder).is_dir() {
-            return Err(format!("there is no folder {folder} on that computer; give the full path of one that exists, such as a folder list_conversations shows there"));
-        }
+        self.begin(app, folder, name, text, reply, None).await
+    }
+
+    /// Goes on with the conversation `id`, which nothing has open, as [`Local::start`] does with a new one.
+    pub(super) async fn resume(&self, app: App, id: &str, folder: &str, name: &str, text: &str) -> Result<Value, String> {
+        self.begin(app, folder, name, text, None, Some(id)).await
+    }
+
+    async fn begin(&self, app: App, folder: &str, name: &str, text: &str, reply: Option<Reply>, resume: Option<&str>) -> Result<Value, String> {
+        check_folder(folder)?;
         let (id, status, note) = match app {
-            App::Claude => (self.new_session(folder, name, text).await?, "started", "It runs in the background with that computer's permission settings, and waits there if it needs an approval. `claude agents` there shows it."),
-            App::ChatGpt => match self.new_thread(NewThread { folder: folder.into(), name: name.into(), text: text.into(), reply }).await? {
+            App::Claude => (self.new_session(folder, name, text, resume).await?, "started", "It runs in the background with that computer's permission settings, and waits there if it needs an approval. `claude agents` there shows it."),
+            App::ChatGpt => match self.new_thread(NewThread { folder: folder.into(), name: name.into(), text: text.into(), reply, resume: resume.map(String::from) }).await? {
                 (id, true) => (Some(id), "started", "It runs with that computer's permission settings; whatever needs an approval is declined, as nobody is there to ask. The ChatGPT app there lists it."),
                 (id, false) => (Some(id), "starting", "Codex is slow and has not begun the work yet. It keeps trying, so do not start another."),
             },
@@ -174,10 +181,14 @@ impl Local {
     }
 
     /// Its id, unless Claude Code started it without listing it soon.
-    async fn new_session(&self, folder: &str, name: &str, text: &str) -> Result<Option<String>, String> {
+    async fn new_session(&self, folder: &str, name: &str, text: &str, resume: Option<&str>) -> Result<Option<String>, String> {
         let mut start = command(&self.claude);
+        start.arg("--bg");
+        if let Some(id) = resume {
+            start.args(["--resume", id]);
+        }
         // The text starts with the envelope's bracket, so it cannot be taken for an option.
-        start.args(["--bg", &format!("--name={name}"), text]).current_dir(folder);
+        start.args([&format!("--name={name}"), text]).current_dir(folder);
         let out = tokio::time::timeout(COMMAND, finish(start, format!("{} --bg", self.claude), String::new()))
             .await
             .map_err(|_| "claude --bg took too long; the session may still start")??;
@@ -348,6 +359,15 @@ struct NewThread {
     text: String,
     /// Gets the first turn's final message.
     reply: Option<Reply>,
+    /// The thread to go on with, instead of a new one.
+    resume: Option<String>,
+}
+
+pub(super) fn check_folder(folder: &str) -> Result<(), String> {
+    if !Path::new(folder).is_absolute() || !Path::new(folder).is_dir() {
+        return Err(format!("there is no folder {folder} on that computer; give the full path of one that exists, such as a folder list_conversations shows there"));
+    }
+    Ok(())
 }
 
 /// `bridge hold`: starts the thread stdin describes, says on stdout how that goes, a line each (`id`,
@@ -373,7 +393,10 @@ pub(super) async fn hold(profile: &Path, settings: &Settings) -> std::io::Result
 async fn run_thread(program: &str, thread: &NewThread, linger: Duration, say: impl Fn(Value), report: impl AsyncFnOnce(String)) -> Result<(), String> {
     let mut codex = Codex::start(program).await?;
     codex.patience = PATIENCE;
-    let started = codex.request("thread/start", json!({ "cwd": thread.folder })).await?;
+    let started = match &thread.resume {
+        Some(id) => codex.request("thread/resume", json!({ "threadId": id, "excludeTurns": true })).await?,
+        None => codex.request("thread/start", json!({ "cwd": thread.folder })).await?,
+    };
     let id = started["thread"]["id"].as_str().filter(|id| super::is_id(id)).ok_or("codex did not name the new thread")?;
     say(json!({ "id": id }));
     let input = json!([{ "type": "text", "text": thread.text, "text_elements": [] }]);
@@ -405,7 +428,7 @@ fn background_id(output: &str) -> Option<String> {
     rest.split_whitespace().find(|w| w.len() == 8 && w.bytes().all(|b| b.is_ascii_hexdigit())).map(String::from)
 }
 
-fn thread_title(thread: &Value) -> Option<String> {
+pub(super) fn thread_title(thread: &Value) -> Option<String> {
     ["name", "preview"].iter().find_map(|k| thread[k].as_str().filter(|t| !t.trim().is_empty())).map(String::from)
 }
 
@@ -456,15 +479,18 @@ pub(in crate::claude_client) struct Codex {
     /// Its notifications and own requests that came while [`Codex::request`] waited for an answer.
     passed: VecDeque<Value>,
     patience: Duration,
+    /// Where it keeps its threads.
+    pub(super) home: PathBuf,
 }
 
 impl Codex {
     pub(in crate::claude_client) async fn start(program: &str) -> Result<Codex, String> {
         let mut child = command(program).arg("app-server").stderr(Stdio::null()).spawn().map_err(|e| format!("could not start {program}: {e}"))?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let mut codex = Codex { child, stdin, lines: BufReader::new(stdout).lines(), next: 0, passed: VecDeque::new(), patience: COMMAND };
+        let mut codex = Codex { child, stdin, lines: BufReader::new(stdout).lines(), next: 0, passed: VecDeque::new(), patience: COMMAND, home: PathBuf::new() };
         let client = json!({ "clientInfo": { "name": "agent-pools-bridge", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } });
-        codex.request("initialize", client).await?;
+        let begun = codex.request("initialize", client).await?;
+        codex.home = begun["codexHome"].as_str().unwrap_or_default().into();
         codex.write(&json!({ "method": "initialized" })).await?;
         Ok(codex)
     }
@@ -483,7 +509,7 @@ impl Codex {
 
     /// Waits until thread `id`, `busy` or not now, has been idle for `linger`, and answers what Codex
     /// asks on the way. The last message its agent wrote meanwhile.
-    async fn until_idle(&mut self, id: &str, mut busy: bool, linger: Duration) -> Result<Option<String>, String> {
+    pub(super) async fn until_idle(&mut self, id: &str, mut busy: bool, linger: Duration) -> Result<Option<String>, String> {
         let mut last = None;
         loop {
             let message = match self.passed.pop_front() {
@@ -624,7 +650,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 Add-Content -LiteralPath "$PSScriptRoot\codex-got" -Value 'closed'
 "#,
         );
-        let thread = NewThread { folder: folder.to_string_lossy().into(), name: "Fix it".into(), text: "do it".into(), reply: None };
+        let thread = NewThread { folder: folder.to_string_lossy().into(), name: "Fix it".into(), text: "do it".into(), reply: None, resume: None };
         let said = std::cell::RefCell::new(Vec::new());
         let say = |line| said.borrow_mut().push(line);
         run_thread(&codex, &thread, Duration::from_millis(500), say, async |report| say(json!(report))).await.unwrap();

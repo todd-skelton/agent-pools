@@ -1868,8 +1868,8 @@ and a change reaches them all at once, without an update of any machine.
 
 An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app, send one a
 message, and start a new one, on its own machine or on another machine of the pool. Both apps run the
-same MCP server, `pools-rs bridge mcp <client-dir>`, which has three tools: `list_conversations`,
-`send_message` and `start_conversation`.
+same MCP server, `pools-rs bridge mcp <client-dir>`, which has four tools: `list_conversations`,
+`send_message`, `start_conversation` and `transfer_conversation`.
 
 | Part | Where | What |
 |---|---|---|
@@ -1963,6 +1963,30 @@ app lists the thread like any other. Nobody is there to approve anything, so an 
 the user under that machine's settings is declined, and the agent is told. Codex asks before
 `send_message` too, so when a report is wanted the same process sends the first turn's final message
 back. After that, a message waits until the thread is opened there.
+
+**Copying a conversation to another machine (prototype).** `transfer_conversation` takes a machine, a
+folder there and, for another conversation than the one that asks, its app and id. By hand:
+
+```powershell
+pools-shadow bridge transfer <client-dir> claude <session-id> <machine> <folder-there> ["what to do now"]
+```
+
+It is a copy: the original is only read, and the copy has an id of its own, so go on in only one of them.
+The machine that has the conversation sends the part the app still gives the model, from the last
+compaction on, compressed and in parts of 180,000 characters through the gateway, which keeps none of it.
+The other machine checks the whole against its SHA-256, sets its own folder, model provider and, for
+Codex, the permissions a new thread in that folder has, and writes it where the app looks. Without a
+message it waits there: `claude --resume <id>` in that folder, or `codex resume <id>`. With one it starts
+at once, as `start_conversation` does, and is first told that it moved, and what git had there that was
+not pushed or committed.
+
+- Files, uncommitted changes, processes, subagents and rewind points do not go along. Push first.
+- The pool's own Codex compaction summaries open only with the key of the machine that made them. The
+  source has the model write such a summary out and sends the text. Its length is checked against the
+  sealed one, its wording is not. This takes a request to the model and up to some minutes.
+- Both machines need a client that knows the request; an older one refuses it before anything is sent.
+- A Codex subagent's thread is refused. So is a conversation with over 128 MB since its last compaction.
+- Both apps' files are undocumented. This was tried with Claude Code 2.1.358 and Codex 0.180.0.
 
 **Limits.** A machine that is off is an error for the sender, not a queue. macOS clients
 have no splitter, so they can neither send nor receive. Regular chats, outside Claude's Code tab and
