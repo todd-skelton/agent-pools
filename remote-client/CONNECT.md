@@ -175,6 +175,12 @@ as the systemd user unit `agent-pools-client.service`. It updates itself like th
 `~/.agent-pools/claude-split/update.sh` updates at once. On a machine nobody stays signed in to, also run
 `sudo loginctl enable-linger <user>`, as it says.
 
+It also keeps Codex reachable from the user's phone once step 4 is done and the user signed Codex in with
+ChatGPT: Codex's remote control is on as long as Codex uses the pool by default. Tell the user so, and that
+`"codexRemote": false` in `~/.agent-pools/claude-split/splitter.json` turns it off. They pair the phone
+themselves with `codex remote-control pair`. See `Codex Remote Control` in the
+[README](../README.md#codex-remote-control).
+
 macOS: not supported yet. Go on to step 4.
 
 ## 4. Codex

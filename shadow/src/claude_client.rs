@@ -9,6 +9,7 @@ pub mod instructions;
 mod key;
 mod notice;
 mod private;
+pub mod remote;
 pub mod service;
 pub mod settings;
 mod skill;
@@ -48,6 +49,9 @@ fn config(profile: &Path) -> std::io::Result<Value> {
     }
     if c.get("instructions").is_some_and(|o| !o.is_boolean()) {
         return Err(std::io::Error::other("Invalid splitter.json instructions; it must be true or false"));
+    }
+    if c.get("codexRemote").is_some_and(|o| !o.is_boolean()) {
+        return Err(std::io::Error::other("Invalid splitter.json codexRemote; it must be true or false"));
     }
     Ok(c)
 }
@@ -270,6 +274,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
                     return std::future::pending().await;
                 }
                 instructions::keep(instructions_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
+    let remote_profile = profile.to_path_buf();
+    let app = app.task("codex-remote", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                remote::keep(remote_profile).await
             } => {}
             _ = signal.aborted() => {}
         }

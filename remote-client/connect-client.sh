@@ -103,7 +103,7 @@ install_client() {
   if [[ -f $client/splitter.json ]]; then
     [[ $(jq -r .poolOrigin "$client/splitter.json") == "$url" ]] || die 'The installed client belongs to another pool; uninstall it first.'
   else
-    jq -n --arg url "$url" --argjson port "$port" '{schema:"claude-splitter/v1", poolOrigin:$url, port:$port}' > "$client/splitter.json"
+    jq -n --arg url "$url" --argjson port "$port" '{schema:"claude-splitter/v1", poolOrigin:$url, port:$port, codexRemote:true}' > "$client/splitter.json"
   fi
   "$exe" init-claude-split "$client"
   # It answers and reaches the pool before Claude's settings name it.
@@ -122,6 +122,7 @@ install_client() {
 uninstall_client() {
   local exe
   exe=$(installed) || die 'No client is installed here.'
+  "$exe" codex-remote off "$client" || printf 'Turn Codex remote control off yourself: codex app-server daemon disable-remote-control\n'
   "$exe" claude-models disable "$client" "$claude" >/dev/null
   "$exe" claude-settings restore "$client" "$claude"
   "$exe" client-service remove "$client"
