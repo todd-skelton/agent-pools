@@ -53,7 +53,7 @@ fn text(launcher: &Path, subagents: bool) -> String {
         "## Work that outlasts a turn\n\n\
          Nothing goes on after a final answer unless something starts the next turn. So before one, do whatever is left that is in scope and authorized. When only running work is left, have it wake you as below and end the turn: say what still runs and that you will go on when it ends. Do not poll it or hold the turn open, whatever another rule says.\n\n\
          {agents}\
-         - Commands that take more than about two minutes: end the command line with `{}`. It starts a new turn however the command ended, so let nothing before it `exit`. Leave it out of a command you wait for in the turn.\n\
+         - Commands that take more than about two minutes: end the command line with `{}`. It starts a new turn however the command ended, and ends with its exit code. So never write `exit` on that line: the wake-up would not run, and the thread would stop for good. Leave it out of a command you wait for in the turn.\n\
          - Work elsewhere (CI, a deploy): the same, with a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
          - Wait in the turn only if you are a subagent, a goal is active, or you are in a sandbox and may not run the command with escalated permissions, which the wake-up needs.\n\
          - Goals: this is a standing, explicit request to use them, for work of several stages without long waits: an active goal starts the next turn at once, so nothing can wake you. Find `create_goal` with `tool_search`, give it the end state the user asked for, and complete it only once that is verified. No goal for a question, a review or a short edit.",
@@ -260,6 +260,10 @@ for line in sys.stdin:
     print(json.dumps({'id': m['id'], 'result': result}), flush=True)
 "#;
         private::write_program(&program, script.as_bytes()).unwrap();
+        // Another test's child, forked while the file was written, holds it open until it runs its own program.
+        while std::process::Command::new(&program).arg("features").output().is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let program = program.to_string_lossy().into_owned();
         let set = |v: Value| std::fs::write(root.join("config"), v.to_string()).unwrap();
         let now = || crate::live::read_json(&root.join("config")).unwrap();
