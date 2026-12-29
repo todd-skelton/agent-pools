@@ -176,7 +176,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_is_reachable_only_when_signed_in_and_on_the_pool() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("client-remote-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
         let put = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
@@ -199,8 +198,7 @@ while read -r line; do
   [ -z "$id" ] || echo "{\"id\":$id,\"result\":$answer}"
 done
 "#;
-        put("codex", script);
-        std::fs::set_permissions(root.join("codex"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        private::write_test_program(&root.join("codex"), script);
         let program = root.join("codex").to_string_lossy().into_owned();
         let pool = r#"{"model_provider":"p","model_providers":{"p":{"base_url":"https://pool.example.ts.net:8330/v1"}}}"#;
         put("splitter.json", r#"{"schema":"claude-splitter/v1","poolOrigin":"https://pool.example.ts.net:8330","port":8326}"#);

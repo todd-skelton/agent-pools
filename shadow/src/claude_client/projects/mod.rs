@@ -231,9 +231,8 @@ fn state_file_in(config: &Path, default_of: Option<&Path>) -> PathBuf {
     }
 }
 
-// CLI settings can override inherited environment. Refuse conflicting routing/auth rather
-// than silently sending inference outside the pool or rewriting project/user policy.
-fn settings_safe(r: &Registry, p: &Project, expected: &BTreeMap<String, String>) -> bool {
+/// The settings files that apply to a session in the project, whether they exist or not.
+fn settings_files(r: &Registry, p: &Project) -> Vec<PathBuf> {
     let mut paths = vec![
         r.claude_config_dir.join("settings.json"),
         r.claude_config_dir.join("settings.local.json"),
@@ -248,7 +247,13 @@ fn settings_safe(r: &Registry, p: &Project, expected: &BTreeMap<String, String>)
     }
     #[cfg(target_os = "linux")]
     paths.push("/etc/claude-code/managed-settings.json".into());
-    paths.into_iter().all(|path| {
+    paths
+}
+
+// CLI settings can override inherited environment. Refuse conflicting routing/auth rather
+// than silently sending inference outside the pool or rewriting project/user policy.
+fn settings_safe(files: Vec<PathBuf>, expected: &BTreeMap<String, String>) -> bool {
+    files.into_iter().all(|path| {
         if !path.exists() {
             return true;
         }
@@ -509,9 +514,14 @@ fn child_command(r: &Registry, p: &Project, profile: &Path) -> std::io::Result<C
         return Err(invalid("Project directory moved, is not a directory, or worktree mode has no repository"));
     }
     let env = routing_environment(profile, &r.claude_config_dir)?;
-    if !settings_safe(r, p, &env) {
+    if !settings_safe(settings_files(r, p), &env) {
         return Err(invalid("Conflicting Claude routing settings"));
     }
+    Ok(launch_command(r, p, env))
+}
+
+/// [`child_command`] after its checks.
+fn launch_command(r: &Registry, p: &Project, env: BTreeMap<String, String>) -> Command {
     let mut cmd = Command::new(&r.claude_binary);
     cmd.args([
         "remote-control",
@@ -539,7 +549,7 @@ fn child_command(r: &Registry, p: &Project, profile: &Path) -> std::io::Result<C
         cmd.env_remove("CLAUDE_CONFIG_DIR");
     }
     crate::live::machine::hide_window(&mut cmd);
-    Ok(cmd)
+    cmd
 }
 
 fn valid_id(id: &str) -> bool {
@@ -592,7 +602,7 @@ pub async fn worker(args: &[String]) -> std::io::Result<()> {
         emit(State::NeedsTrust, None);
         return Ok(());
     }
-    if !settings_safe(&r, &p, &routing_environment(profile, &r.claude_config_dir)?) {
+    if !settings_safe(settings_files(&r, &p), &routing_environment(profile, &r.claude_config_dir)?) {
         emit(State::NeedsConfiguration, None);
         return Ok(());
     }

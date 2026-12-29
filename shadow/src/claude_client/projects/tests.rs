@@ -22,6 +22,11 @@ impl Temp {
             projects: vec![],
         }
     }
+    /// Those of the project's settings files that are the test's: this machine's own apply to it
+    /// too, where the temporary folder is in the user's.
+    fn settings(&self, r: &Registry, p: &Project) -> Vec<PathBuf> {
+        settings_files(r, p).into_iter().filter(|f| f.starts_with(&self.0)).collect()
+    }
     fn trust(&self, paths: &[(&Path, bool)]) {
         let mut projects = serde_json::Map::new();
         for (p, trusted) in paths {
@@ -183,16 +188,27 @@ fn configuration_conflicts_fail_closed_without_mutating_settings() {
     let r = t.registry();
     let p = project(&t.repo("a"), None).unwrap();
     let expected = BTreeMap::from([("HTTPS_PROXY".into(), "http://local".into())]);
-    assert!(settings_safe(&r, &p, &expected));
-    let path = t.0.join("settings.json");
-    for value in [
+    let safe = || settings_safe(t.settings(&r, &p), &expected);
+    let conflicts = [
         json!({"env":{"ANTHROPIC_API_KEY":"test-only"}}),
         json!({"env":{"https_proxy":"other"}}),
         json!({"apiKeyHelper":"echo test-only"}),
-    ] {
+    ];
+    assert!(safe());
+    // A folder above the project counts as much as the project's own.
+    for folder in [&p.directory, &t.0] {
+        let file = folder.join(".claude/settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, conflicts[0].to_string()).unwrap();
+        assert!(!safe());
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(settings_files(&r, &p).contains(&t.0.parent().unwrap().join(".claude/settings.json")));
+    let path = t.0.join("settings.json");
+    for value in conflicts {
         let bytes = value.to_string();
         std::fs::write(&path, &bytes).unwrap();
-        assert!(!settings_safe(&r, &p, &expected));
+        assert!(!safe());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
     }
     std::fs::write(
@@ -201,7 +217,7 @@ fn configuration_conflicts_fail_closed_without_mutating_settings() {
             .to_string(),
     )
     .unwrap();
-    assert!(settings_safe(&r, &p, &expected));
+    assert!(safe());
 }
 
 #[cfg(windows)]
@@ -222,13 +238,13 @@ fn equivalent_windows_certificate_paths_are_not_configuration_conflicts() {
         json!({"env":{"NODE_EXTRA_CA_CERTS":alternate}}).to_string(),
     )
     .unwrap();
-    assert!(settings_safe(&r, &p, &expected));
+    assert!(settings_safe(t.settings(&r, &p), &expected));
     std::fs::write(
         t.0.join("settings.json"),
         json!({"env":{"NODE_EXTRA_CA_CERTS":t.0.join("other.pem")}}).to_string(),
     )
     .unwrap();
-    assert!(!settings_safe(&r, &p, &expected));
+    assert!(!settings_safe(t.settings(&r, &p), &expected));
 }
 
 #[tokio::test]
@@ -303,7 +319,8 @@ fn child_uses_normal_permissions_and_removes_gateway_auth() {
         "test-key-with-at-least-thirty-two-characters",
     )
     .unwrap();
-    let cmd = child_command(&r, &p, &t.0).unwrap();
+    let routing = || routing_environment(&t.0, &r.claude_config_dir).unwrap();
+    let cmd = launch_command(&r, &p, routing());
     let args: Vec<_> = cmd
         .as_std()
         .get_args()
@@ -330,13 +347,15 @@ fn child_uses_normal_permissions_and_removes_gateway_auth() {
     let directory = t.0.join("non-git-container");
     std::fs::create_dir_all(&directory).unwrap();
     let mut shared = project_mode(&directory, None, "same-dir").unwrap();
-    let cmd = child_command(&r, &shared, &t.0).unwrap();
+    let cmd = launch_command(&r, &shared, routing());
     assert_eq!(cmd.as_std().get_current_dir(), Some(directory.as_path()));
     let args: Vec<_> = cmd.as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
     assert!(args.windows(2).any(|w| w == ["--spawn", "same-dir"]));
     assert!(args.windows(2).any(|w| w == ["--permission-mode", "default"]));
     shared.spawn = "worktree".into();
-    assert!(child_command(&r, &shared, &t.0).is_err());
+    assert!(child_command(&r, &shared, &t.0).unwrap_err().to_string().contains("no repository"));
+    std::fs::write(t.0.join("settings.json"), json!({"env":{"HTTPS_PROXY":"other"}}).to_string()).unwrap();
+    assert!(child_command(&r, &p, &t.0).unwrap_err().to_string().contains("Conflicting"));
 }
 
 

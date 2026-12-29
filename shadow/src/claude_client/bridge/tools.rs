@@ -100,7 +100,7 @@ mod tests {
         } else {
             format!("#!/bin/sh\necho \"{name} $*\" >> \"$(dirname \"$0\")/calls\"\n{script}\n")
         };
-        private::write_program(&file, text.as_bytes()).unwrap();
+        private::write_test_program(&file, &text);
         file.to_string_lossy().into_owned()
     }
 
