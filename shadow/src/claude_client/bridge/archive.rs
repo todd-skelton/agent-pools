@@ -31,8 +31,14 @@ fn age(wish: &Value) -> f64 {
     now_ms() - wish["at"].as_f64().unwrap_or(0.0)
 }
 
-/// The thread's last turn; `None` when Codex has no such thread any more.
+/// The thread's last turn; `None` when Codex has no such thread any more, or has it archived.
 async fn last_turn(codex: &mut Codex, id: &str) -> Result<Option<Value>, String> {
+    // Codex still lists the turns of an archived thread; only where its file is tells.
+    if let Ok(read) = codex.request("thread/read", json!({ "threadId": id })).await
+        && read["thread"]["path"].as_str().is_some_and(|p| p.split(['/', '\\']).any(|part| part == "archived_sessions"))
+    {
+        return Ok(None);
+    }
     match codex.request("thread/turns/list", json!({ "threadId": id, "limit": 1, "sortDirection": "desc" })).await {
         Ok(mut turns) => Ok(Some(turns["data"][0].take())),
         Err(e) if e.contains("not loaded") || e.contains("no rollout found") => Ok(None),
@@ -122,6 +128,7 @@ for line in sys.stdin:
     m = json.loads(line)
     if 'id' not in m: continue
     answer = {'result': {}}
+    if m['method'] == 'thread/read' and os.path.exists(here + '/by-hand'): answer = {'result': {'thread': {'path': 'C:\\\\x\\\\archived_sessions\\\\a.jsonl'}}}
     if m['method'] == 'thread/turns/list':
         if os.path.exists(here + '/turn'): answer = {'result': {'data': json.load(open(here + '/turn'))}}
         else: answer = {'error': {'message': 'thread not loaded: x'}}
@@ -157,6 +164,14 @@ for line in sys.stdin:
         ask(&root, &program, ID).await.unwrap();
         pass(&root, false).await;
         assert!(!waits() && archived());
+        // The user archived it in the app meanwhile, and may take it out again.
+        std::fs::remove_file(root.join("archived")).unwrap();
+        turn("three", json!(3));
+        ask(&root, &program, ID).await.unwrap();
+        std::fs::write(root.join("by-hand"), "").unwrap();
+        pass(&root, false).await;
+        assert!(!waits() && !archived() && ask(&root, &program, ID).await.is_err());
+        std::fs::remove_file(root.join("by-hand")).unwrap();
         // An old request waits for the slow pass, and ends one day after it was made.
         turn("three", json!(3));
         std::fs::write(root.join("open"), "").unwrap();
