@@ -4337,7 +4337,8 @@ impl ResponsesWriter {
             StopReason::Other(reason) if reason == "refusal" => Some(
                 "Claude declined to answer this (stop reason: refusal). Put it another way, or switch this thread to another model.",
             ),
-            StopReason::EndTurn if self.output.is_empty() => Some(
+            // Codex does not show thinking as an answer either.
+            StopReason::EndTurn if self.output.iter().all(|item| item["type"] == "reasoning") => Some(
                 "Claude ended its turn without an answer. Send the message again in other words, or switch this thread to another model.",
             ),
             _ => None,

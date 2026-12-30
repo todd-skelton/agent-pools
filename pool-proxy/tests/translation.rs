@@ -854,7 +854,14 @@ fn a_turn_without_an_answer_is_an_error_codex_shows() {
         json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "I"}}),
         json!({"type": "content_block_stop", "index": 0}),
     ];
+    let thinking = [
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Hm."}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+    ];
     for (events, stop, says) in [
+        (&thinking[..], "end_turn", "without an answer"),
         (&[][..], "refusal", "declined to answer"),
         (&text[..], "refusal", "declined to answer"),
         (&[][..], "end_turn", "without an answer"),
