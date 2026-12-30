@@ -250,7 +250,7 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
                         bridge::tools::provide(&bridge_profile).await;
                     }
                 };
-                tokio::join!(tools, bridge::receive(bridge_profile.clone()))
+                tokio::join!(tools, bridge::receive(bridge_profile.clone()), bridge::archive::keep(&bridge_profile))
             } => {}
             _ = signal.aborted() => {}
         }

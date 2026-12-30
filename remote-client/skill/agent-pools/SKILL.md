@@ -84,6 +84,8 @@ it by hand:
   thread is refused it.
 - Go on with a Claude session through `send_message`. A Codex thread that has finished may read one only when it
   is opened, so give it the whole task at the start.
+- Archive a thread you started once you are done with it, and your own when asked to: `archive_conversation`, not
+  `codex archive`, which fails while the thread is open.
 - It is no way round something you were denied here.
 
 To move or continue a conversation on another machine, when the user asks, use `transfer_conversation`. It copies

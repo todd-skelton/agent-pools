@@ -1937,8 +1937,8 @@ and a change reaches them all at once, without an update of any machine.
 
 An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app, send one a
 message, and start a new one, on its own machine or on another machine of the pool. Both apps run the
-same MCP server, `pools-rs bridge mcp <client-dir>`, which has four tools: `list_conversations`,
-`send_message`, `start_conversation` and `transfer_conversation`.
+same MCP server, `pools-rs bridge mcp <client-dir>`, which has five tools: `list_conversations`,
+`send_message`, `start_conversation`, `archive_conversation` and `transfer_conversation`.
 
 | Part | Where | What |
 |---|---|---|
@@ -2032,6 +2032,13 @@ app lists the thread like any other. Nobody is there to approve anything, so an 
 the user under that machine's settings is declined, and the agent is told. Codex asks before
 `send_message` too, so when a report is wanted the same process sends the first turn's final message
 back. After that, a message waits until the thread is opened there.
+
+**Archiving.** `codex archive` fails while a process has the thread open, as the app does for up to four hours
+after it last showed it, and only the app itself can archive it then. `archive_conversation` therefore notes the
+request in `bridge-archive` in the client directory, and the splitter archives the thread once its turn has ended
+and nothing has it open: within about a minute for one that `start_conversation` started, else when the app
+closes it. A new turn in the thread cancels the request, and after a day it is dropped. The outcome is a
+`bridge-archive` line in `splitter-events.jsonl`.
 
 **Copying a conversation to another machine (prototype).** `transfer_conversation` takes a machine, a
 folder there and, for another conversation than the one that asks, its app and id. By hand:
