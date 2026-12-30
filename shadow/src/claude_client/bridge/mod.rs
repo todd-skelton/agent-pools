@@ -35,7 +35,7 @@ pub(super) use local::Codex;
 pub(super) use programs::installed;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]\n       bridge wake <client-dir> [exit-code] [what ended]";
+const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]\n       bridge wake <client-dir> [exit-code] [what ended]\n       bridge wake <client-dir> after <shell-pid> [what ends]";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -419,7 +419,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
         return transfer_command(&profile, more).await;
     }
     if command == "wake" {
-        std::process::exit(wake::command(&Settings::read(&profile)?, more).await?);
+        std::process::exit(wake::command(&profile, &Settings::read(&profile)?, more).await?);
     }
     if !more.is_empty() {
         return Err(invalid(USAGE));

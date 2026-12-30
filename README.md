@@ -1863,18 +1863,24 @@ user's Codex, 30 s after it starts and again every 6 hours:
 |---|---|
 | `features.wake_on_agent_messages = true` | the end of a subagent starts its parent's next turn. OpenAI marks the feature as under development. It is set only where Codex knows it and the user has not set it, and once: taken out, it stays out |
 | `thread_unload_delay_secs = 14400` | a thread that no app has open stays loaded for four hours. By default Codex closes it after about a minute and ends its commands, so nothing is left to wake it. Set as the feature is |
-| a marked block in `developer_instructions` | tells the agents when they may end a turn, and to run a long command inside a line that calls `bridge-wake` when it ends; the user's own text there stays |
+| a marked block in `developer_instructions` | tells the agents when they may end a turn, and to run a long command in a line with `bridge-wake`; the user's own text there stays |
 
-`bridge-wake.cmd` (`bridge-wake.sh` on Linux), in the client directory, takes the command's exit code and a
-name for it, and queues a message for the thread whose shell it runs in (`CODEX_THREAD_ID`) with
-`codex queue`. The message starts the next turn, or waits for the running one to end, and says that it is
-not from the user. The launcher ends with the command's own exit code.
+`bridge-wake.sh` (`bridge-wake.cmd` on Windows), in the client directory, queues a message for the thread
+whose shell it runs in (`CODEX_THREAD_ID`) with `codex queue`. The message starts the next turn, or waits
+for the running one to end, and says that it is not from the user.
 
-- A restart of Codex or of the computer ends the commands and subagents that run. A message that was queued
-  is read when the thread is next opened.
+- **Linux:** `bridge-wake.sh after $$ '<what>'; <command>` starts a process of its own that waits for the shell
+  to end in any way. It then has Codex's daemon open the thread if it is closed (`codex queue --resume`), and
+  waits up to 10 minutes for a daemon that restarts. So the thread goes on after it was closed or Codex was
+  updated. The command itself is lost then, and the message tells the agent to check what it did. An archived
+  thread stays closed. Each wake-up is a `codex-wake-up` line in `splitter-events.jsonl`.
+- **Windows:** `bridge-wake.cmd <exit code> '<what>'` runs in a `finally` after the command and ends with the
+  command's exit code. A command that is killed with its shell sends nothing. Codex ran no daemon on the
+  Windows machine where this was tried, so nothing there could open a closed thread.
+- A restart of the computer ends the commands, subagents and wake-ups that run. A message that was queued is
+  read when the thread is next opened.
 - Codex's sandbox does not let the command write Codex's queue, so there it needs escalated permissions.
   The text tells agents to wait in the turn otherwise.
-- A command that is killed with its shell sends nothing.
 - Threads get the settings when they start. Restart the ChatGPT app if new ones do not have them.
 - `"codexWake": false` in `splitter.json` takes them out at the next pass, and so does
   `claude-models disable`. A machine without the client (macOS) has none of them; `codex features enable
