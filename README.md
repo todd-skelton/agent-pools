@@ -1874,9 +1874,10 @@ for the running one to end, and says that it is not from the user.
   waits up to 10 minutes for a daemon that restarts. So the thread goes on after it was closed or Codex was
   updated. The command itself is lost then, and the message tells the agent to check what it did. An archived
   thread stays closed. Each wake-up is a `codex-wake-up` line in `splitter-events.jsonl`.
-- **Windows:** `bridge-wake.cmd <exit code> '<what>'` runs in a `finally` after the command and ends with the
-  command's exit code. A command that is killed with its shell sends nothing. Codex ran no daemon on the
-  Windows machine where this was tried, so nothing there could open a closed thread.
+- **Windows:** `bridge-wake.cmd <exit code> '<what>'` runs in a `finally` after the command. The message
+  names the command's exit code; the launcher itself ends with 0 or 1, so Codex shows 1 for any failure. A
+  command that is killed with its shell sends nothing. Codex ran no daemon on the Windows machine where this
+  was tried, so nothing there could open a closed thread.
 - A restart of the computer ends the commands, subagents and wake-ups that run. A message that was queued is
   read when the thread is next opened.
 - Codex's sandbox does not let the command write Codex's queue, so there it needs escalated permissions.
