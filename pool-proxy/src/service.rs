@@ -1671,7 +1671,11 @@ impl<T: Transport> Service<T> {
                 .map(|session| session.id.as_str()),
             &body,
         );
-        let body = if from == Protocol::Claude && picked.kind == CredentialKind::Oauth {
+        // Anthropic refuses `metadata`, where the identity goes, in a count.
+        let body = if from == Protocol::Claude
+            && picked.kind == CredentialKind::Oauth
+            && call.operation != Operation::CountTokens
+        {
             claude_identity_body(body, picked, &session_id)
         } else {
             body

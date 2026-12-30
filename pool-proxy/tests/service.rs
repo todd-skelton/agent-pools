@@ -1801,6 +1801,34 @@ fn a_count_is_answered_by_anthropic() {
     );
 }
 
+/// Anthropic refuses `metadata` in a count, so the identity a message carries stays out of it.
+#[test]
+fn a_count_with_a_signed_in_account_carries_no_metadata() {
+    let credential = Credential::from_metadata(
+        json!({
+            "access_token": "secret-a",
+            "refresh_token": "refresh",
+            "account_uuid": "account-a",
+            "claude_device_ids": ["device-a"]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let profile = AccountProfile {
+        credential,
+        ..claude("a")
+    };
+    let pool = pool(
+        vec![profile],
+        vec![refusal(200, &[], json!({"input_tokens": 34}))],
+    );
+    let request = count(OPUS);
+    let body = request.body.clone();
+    assert_eq!(read(pool.service.count_tokens(request)).0, 200);
+    assert_eq!(pool.sent()[0].body, body);
+}
+
 #[test]
 fn a_gpt_count_is_refused_and_never_guessed() {
     let pool = pool(vec![claude("a"), codex("b")], vec![]);
