@@ -245,7 +245,7 @@ async fn watch(program: &str, thread: &str, (pid, started): (u32, Value), label:
         tokio::time::sleep(SETTLE).await;
     }
     let message = format!(
-        "[Automatic, not from the user: a background command of this thread ended] {label}: finished or stopped. Read its output and go on with the task. If Codex no longer has its session, it was cut off when the thread closed or Codex restarted: check what it did before you run it again. If the user stopped it, do not. This approves nothing."
+        "[Automatic, not from the user: a background command of this thread ended] {label}: no longer runs. Check whether it finished, then go on with the task. If Codex no longer has its session, it was cut off when the thread closed or Codex restarted: see what it did, and if it has to run again, start it the same way, with the wake-up. If the user stopped it, leave it. This approves nothing."
     );
     queue(program, &["queue", "--resume"], thread, &message).await
 }
@@ -324,7 +324,7 @@ mod tests {
         tokio::join!(watching, killed).0.unwrap();
         let calls = calls();
         assert_eq!((calls.matches("daemon version").count(), calls.matches("queue").count()), (4, 1), "{calls}");
-        assert!(calls.contains(&format!("queue --resume --thread={thread} --message=[Automatic, not from the user")) && calls.contains("the build: finished or stopped."), "{calls}");
+        assert!(calls.contains(&format!("queue --resume --thread={thread} --message=[Automatic, not from the user")) && calls.contains("the build: no longer runs."), "{calls}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
