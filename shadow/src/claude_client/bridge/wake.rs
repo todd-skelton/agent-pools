@@ -8,6 +8,8 @@
 //!   thread a command ran in. On Linux a process of its own does it ([`watch`]), which outlives the
 //!   command, the thread and Codex, and has Codex open the thread again. On Windows the command's own shell
 //!   does it: Codex ran no daemon there that could open a thread.
+//! - Approvals: with nobody there Codex refuses what it would ask the user, a wake-up from a sandbox
+//!   too. [`REVIEWER`] has Codex's own reviewer model decide instead.
 //! - [`text`] tells the agents, as a marked block in Codex's `developer_instructions`: Claude reads
 //!   `AGENTS.md` too on some machines, and must not follow this.
 //!
@@ -26,6 +28,8 @@ use super::{Settings, invalid, is_id};
 const FEATURE: &str = "wake_on_agent_messages";
 const DELAY: &str = "thread_unload_delay_secs";
 const OPEN: u64 = 4 * 3600;
+const REVIEWER: &str = "approvals_reviewer";
+const REVIEW: &str = "auto_review";
 const TEXT: &str = "developer_instructions";
 const BEGIN: &str = "<!-- >>> agent-pools wake-ups (managed; edits inside are replaced) >>> -->";
 const END: &str = "<!-- <<< agent-pools wake-ups <<< -->";
@@ -85,9 +89,9 @@ async fn place(profile: &Path, program: &str, on: bool) -> Result<bool, String> 
     let feature = format!("features.{FEATURE}");
     // An older Codex may refuse a setting it does not know. It names those it does, also unset.
     let knows_feature = features.lines().any(|l| l.split_whitespace().next() == Some(FEATURE));
-    let knows_delay = config.get(DELAY).is_some();
+    let knows = |key: &str| config.get(key).is_some();
     let mut writes = Vec::new();
-    for (key, value, known) in [(feature.as_str(), json!(true), knows_feature), (DELAY, json!(OPEN), knows_delay)] {
+    for (key, value, known) in [(feature.as_str(), json!(true), knows_feature), (DELAY, json!(OPEN), knows(DELAY)), (REVIEWER, json!(REVIEW), knows(REVIEWER))] {
         let ours = added.iter().any(|a| a == key);
         // Once: a setting the user takes out stays out.
         if on && known && !ours && at(&config, key).is_null() {
@@ -402,6 +406,16 @@ for line in sys.stdin:
         place(&root, &program, true).await.unwrap();
         place(&root, &program, false).await.unwrap();
         assert_eq!(now()[DELAY], 60);
+        // So does the reviewer of approvals; one who chose to be asked still is.
+        set(json!({ REVIEWER: null }));
+        place(&root, &program, true).await.unwrap();
+        assert_eq!(now()[REVIEWER], REVIEW);
+        place(&root, &program, false).await.unwrap();
+        assert!(now()[REVIEWER].is_null());
+        set(json!({ REVIEWER: "user" }));
+        place(&root, &program, true).await.unwrap();
+        assert_eq!(now()[REVIEWER], "user");
+        place(&root, &program, false).await.unwrap();
         // A Codex that does not know the feature is not given it.
         std::fs::write(root.join("old"), "").unwrap();
         set(json!({}));

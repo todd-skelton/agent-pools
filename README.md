@@ -1863,6 +1863,7 @@ user's Codex, 30 s after it starts and again every 6 hours:
 |---|---|
 | `features.wake_on_agent_messages = true` | the end of a subagent starts its parent's next turn. OpenAI marks the feature as under development. It is set only where Codex knows it and the user has not set it, and once: taken out, it stays out |
 | `thread_unload_delay_secs = 14400` | a thread that no app has open stays loaded for four hours. By default Codex closes it after about a minute and ends its commands, so nothing is left to wake it. Set as the feature is |
+| `approvals_reviewer = "auto_review"` | Codex's own reviewer model decides on approval requests instead of the user, also in a thread nobody watches, where they were refused. It can approve what the user would not have. The sandbox and the approval policy stay as they are. Set as the feature is, so `"user"` there keeps asking |
 | a marked block in `developer_instructions` | tells the agents when they may end a turn, and to run a long command in a line with `bridge-wake`; the user's own text there stays |
 
 `bridge-wake.sh` (`bridge-wake.cmd` on Windows), in the client directory, queues a message for the thread
