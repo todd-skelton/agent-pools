@@ -19,6 +19,8 @@ const FILE: &str = "quota-notice.json";
 /// A file `<conversation>.<digest>` for the advice each conversation was last told, which it holds.
 const TOLD: &str = "quota-notice-told";
 const EVERY: Duration = Duration::from_secs(300);
+/// After a refused key, which counts towards the gateway's lockout of this address.
+const REFUSED: Duration = Duration::from_secs(3600);
 /// Advice this old is not told: the splitter has stopped, or the pool has not answered for as long.
 const FRESH_MS: f64 = 3_600_000.0;
 /// The least time between two lines to one conversation, so advice that wavers costs little.
@@ -40,32 +42,44 @@ const PROVIDERS: [(&str, &str); 2] = [("claude", "Claude"), ("codex", "Codex (GP
 pub(super) async fn watch(profile: std::path::PathBuf) {
     let mut last = None;
     loop {
-        let state = check(&profile).await.map_or_else(|e| e.to_string(), |()| "watching".into());
+        let (state, pause) = match check(&profile).await {
+            Ok(()) => ("watching".into(), EVERY),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (e.to_string(), REFUSED),
+            Err(e) => (e.to_string(), EVERY),
+        };
         // A change of state once, not every pass.
         if last.as_ref() != Some(&state) {
             super::log(&profile, json!({"route":"quota-notice","state":state}));
             last = Some(state);
         }
         forget(&profile.join(TOLD));
-        tokio::time::sleep(EVERY).await;
+        tokio::time::sleep(pause).await;
     }
 }
 
 async fn check(profile: &Path) -> std::io::Result<()> {
     let config = super::config(profile)?;
-    let dashboard = skill::dashboard(super::models::catalog_origin(&config)).ok_or_else(|| std::io::Error::other("this machine's pool address names no dashboard"))?;
-    let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(std::io::Error::other)?;
-    let answer = http.get(format!("{dashboard}/api/work")).send().await.map_err(|_| std::io::Error::other("the pool's dashboard did not answer"))?;
-    if !answer.status().is_success() {
-        return Err(std::io::Error::other(format!("the pool's dashboard answered HTTP {}", answer.status().as_u16())));
-    }
-    let work: Value = answer.json().await.map_err(|_| std::io::Error::other("the pool's advice did not read"))?;
+    let work = match skill::dashboard(super::models::catalog_origin(&config)) {
+        Some(dashboard) => from_dashboard(&dashboard).await?,
+        // The pool's public name shows the dashboard to a session only; this machine's key reads its data.
+        None => super::data::read(profile, "work").await?,
+    };
+    let work: Value = serde_json::from_slice(&work).map_err(|_| std::io::Error::other("the pool's advice did not read"))?;
     if work["format"] != "work-advice/v1" {
         return Err(std::io::Error::other("the pool's advice has another format"));
     }
     let file = profile.join(FILE);
     let before = crate::live::read_json(&file).unwrap_or(Value::Null);
     private::write(&file, keep(&work, &before, crate::watch::now_ms()).to_string().as_bytes())
+}
+
+async fn from_dashboard(dashboard: &str) -> std::io::Result<Vec<u8>> {
+    let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().map_err(std::io::Error::other)?;
+    let answer = http.get(format!("{dashboard}/api/work")).send().await.map_err(|_| std::io::Error::other("the pool's dashboard did not answer"))?;
+    if !answer.status().is_success() {
+        return Err(std::io::Error::other(format!("the pool's dashboard answered HTTP {}", answer.status().as_u16())));
+    }
+    Ok(answer.bytes().await.map_err(|_| std::io::Error::other("the pool's advice did not read"))?.to_vec())
 }
 
 /// What [`FILE`] holds after `work`: `providers` with the advice there is now, `shares` with how much
@@ -151,7 +165,11 @@ const EVENTS: [&str; 2] = ["PostToolUse", "UserPromptSubmit"];
 
 /// The command, for the shell Claude runs hooks with (Git Bash on Windows).
 fn command(profile: &Path) -> String {
-    let path = super::update::launcher_file(profile, "bridge-hook").to_string_lossy().replace('\\', "/");
+    shell(&super::update::launcher_file(profile, "bridge-hook"))
+}
+
+pub(super) fn shell(file: &Path) -> String {
+    let path = file.to_string_lossy().replace('\\', "/");
     if path.contains(' ') { format!("\"{path}\"") } else { path }
 }
 

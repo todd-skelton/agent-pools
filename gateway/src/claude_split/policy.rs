@@ -59,6 +59,9 @@ pub fn control_endpoint(method: &Method, path: &str) -> Option<&'static str> {
         (&Method::POST, "/api/claude_code/metrics") => return Some("/api/claude_code/metrics"),
         _ => {}
     }
+    if let Some(endpoint) = artifact_endpoint(method, path) {
+        return Some(endpoint);
+    }
     if matches!(*method, Method::GET | Method::POST | Method::DELETE)
         && path.strip_prefix("/v2/ccr-sessions/").and_then(|p| p.strip_suffix("/mcp")).is_some_and(id)
     {
@@ -90,6 +93,51 @@ pub fn control_endpoint(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
+/// The user's own claude.ai artifacts, which Claude Code lists, reads and publishes with the
+/// session's login: the `claude-artifacts` MCP server and the built-in Artifact tool's calls. They
+/// store pages and are no inference. Only the services Claude Code names (2.1.358) are let through.
+fn artifact_endpoint(method: &Method, path: &str) -> Option<&'static str> {
+    const FRAME: &[(&str, &str)] = &[
+        ("artifacts", "/api/frame/artifacts"),
+        ("blob", "/api/frame/blob"),
+        ("comments", "/api/frame/comments"),
+        ("content", "/api/frame/content"),
+        ("db", "/api/frame/db"),
+        ("deploy", "/api/frame/deploy"),
+        ("diag", "/api/frame/diag"),
+        ("favorite", "/api/frame/favorite"),
+        ("frames", "/api/frame/frames"),
+        ("perm", "/api/frame/perm"),
+        ("read", "/api/frame/read"),
+        ("retitle", "/api/frame/retitle"),
+        ("subscribe", "/api/frame/subscribe"),
+        ("sync", "/api/frame/sync"),
+        ("track", "/api/frame/track"),
+        ("types", "/api/frame/types"),
+        ("undo-reply", "/api/frame/undo-reply"),
+        ("unsubscribe", "/api/frame/unsubscribe"),
+        ("upload", "/api/frame/upload"),
+        ("user", "/api/frame/user"),
+        ("versions", "/api/frame/versions"),
+        ("watch-token", "/api/frame/watch-token"),
+    ];
+    let part = |s: &str| !s.is_empty() && s.len() <= 256 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c));
+    if path == "/api/artifacts/mcp" {
+        return matches!(*method, Method::GET | Method::POST | Method::DELETE).then_some("/api/artifacts/mcp");
+    }
+    if let Some(upload) = path.strip_prefix("/api/artifacts/mcp/pre-publish/") {
+        return (matches!(*method, Method::POST | Method::PUT) && part(upload)).then_some("/api/artifacts/mcp/pre-publish/:upload");
+    }
+    if !matches!(*method, Method::GET | Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+        return None;
+    }
+    let mut parts = path.strip_prefix("/api/frame/")?.split('/');
+    let service = parts.next()?;
+    let endpoint = FRAME.iter().find(|(name, _)| *name == service)?.1;
+    let rest: Vec<_> = parts.collect();
+    (rest.len() <= 4 && rest.iter().all(|p| part(p))).then_some(endpoint)
+}
+
 /// Bounded static vocabulary only: unknown route components may be private handles.
 pub fn diagnostic_endpoint(path: &str) -> String {
     const WORDS: &[&str] = &[
@@ -97,6 +145,7 @@ pub fn diagnostic_endpoint(path: &str) -> String {
         "environments", "environment_providers", "sessions", "session_ingress", "session", "code", "bridge",
         "work", "poll", "ack", "stop", "heartbeat", "offline", "reconnect", "archive", "metrics", "oauth",
         "messages", "compact", "count_tokens", "files", "file_upload", "agent-proxy", "settings", "profile",
+        "artifacts", "mcp", "frame",
     ];
     let mut parts = path.split('/').skip(1);
     let mut result = String::new();
@@ -317,6 +366,43 @@ mod tests {
         assert_eq!(classify(&Method::POST, "/mcp-registry/v0/servers"), Route::Unsupported);
         assert_eq!(classify(&Method::POST, "/api/directory/plugins"), Route::Unsupported);
         assert_eq!(classify(&Method::DELETE, "/api/directory/plugins"), Route::Unsupported);
+    }
+
+    #[test]
+    fn artifacts_go_to_the_users_own_account_and_nothing_beside_them_does() {
+        for (method, path) in [
+            (Method::POST, "/api/artifacts/mcp"),
+            (Method::GET, "/api/artifacts/mcp"),
+            (Method::DELETE, "/api/artifacts/mcp"),
+            (Method::PUT, "/api/artifacts/mcp/pre-publish/up_1-a"),
+            (Method::GET, "/api/frame/frames"),
+            (Method::DELETE, "/api/frame/frames/3f0c9a1e-1"),
+            (Method::POST, "/api/frame/deploy/direct"),
+            (Method::POST, "/api/frame/artifacts/search"),
+            (Method::GET, "/api/frame/content/slug_1/index.html"),
+        ] {
+            assert_eq!(classify(&method, path), Route::Control, "{method} {path}");
+        }
+        assert_eq!(control_endpoint(&Method::GET, "/api/frame/read/private-slug"), Some("/api/frame/read"));
+        assert_eq!(control_endpoint(&Method::PUT, "/api/artifacts/mcp/pre-publish/private"), Some("/api/artifacts/mcp/pre-publish/:upload"));
+        for (method, path) in [
+            (Method::PUT, "/api/artifacts/mcp"),
+            (Method::GET, "/api/artifacts/mcp/pre-publish/up_1"),
+            (Method::POST, "/api/artifacts/mcp/pre-publish/"),
+            (Method::POST, "/api/artifacts/mcp/pre-publish/a/b"),
+            (Method::POST, "/api/artifacts"),
+            (Method::POST, "/api/artifacts/mcp/other"),
+            (Method::POST, "/api/frame"),
+            (Method::POST, "/api/frame/"),
+            (Method::POST, "/api/frame/messages"),
+            (Method::POST, "/api/frame/framesx"),
+            (Method::GET, "/api/frame/read/"),
+            (Method::GET, "/api/frame/read/a%2fb"),
+            (Method::GET, "/api/frame/read/a/b/c/d/e"),
+            (Method::OPTIONS, "/api/frame/frames"),
+        ] {
+            assert_eq!(classify(&method, path), Route::Unsupported, "{method} {path}");
+        }
     }
 
     #[test]

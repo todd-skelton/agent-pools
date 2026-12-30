@@ -29,20 +29,38 @@ pub(super) fn dashboard(origin: &str) -> Option<String> {
     }
 }
 
-fn text(source: &str, origin: &str) -> String {
-    let dashboard = dashboard(origin).unwrap_or_else(|| "<the pool's dashboard: ask the user for its address>".into());
-    format!("{}\n\n{MARKER}\n", source.replace("{{dashboard}}", &dashboard).trim_end())
+/// `source` for this machine. Where the dashboard asks for a sign-in (the pool's public name), an
+/// agent reads its data with the `pool` command, which uses the machine's key without showing it.
+fn text(source: &str, origin: &str, profile: &Path) -> String {
+    let text = match dashboard(origin) {
+        Some(dashboard) => source.replace("{{dashboard}}", &dashboard),
+        None => {
+            let pool = super::notice::shell(&super::update::launcher_file(profile, "pool"));
+            let origin = origin.trim_end_matches('/');
+            source
+                .replace(DATA, &format!("- Data: run `{pool} <name>`, with `work`, `model-guide`, `summary`, `status`, `capacity` or `value`. If it fails, say so and carry on.\n- Dashboard, for the user, who signs in there: {origin}."))
+                .replace(DECLARE, "- This machine cannot declare work, as it reaches the pool by its public name; skip this. Elsewhere, declare each body of work with `POST /api/work`")
+                .replace("`GET {{dashboard}}/api/", &format!("`{pool} "))
+                .replace("`{{dashboard}}/api/", &format!("`{pool} "))
+                .replace("{{dashboard}}", origin)
+        }
+    };
+    format!("{}\n\n{MARKER}\n", text.trim_end())
 }
 
+/// The lines of the skill that read otherwise without an open dashboard.
+const DATA: &str = "- Dashboard and data, no key needed: {{dashboard}}. If it does not answer, say so and carry on.";
+const DECLARE: &str = "- Declare each body of work with `POST /api/work`";
+
 /// Writes the skill to `<app>/skills/agent-pools`; whether it did, or the user has one of that name.
-fn install(app: &Path, origin: &str) -> std::io::Result<bool> {
+fn install(app: &Path, origin: &str, profile: &Path) -> std::io::Result<bool> {
     let directory = app.join("skills").join(NAME);
     if !ours(&directory)? {
         return Ok(false);
     }
     std::fs::create_dir_all(&directory)?;
     for (name, source) in FILES {
-        let (file, text) = (directory.join(name), text(source, origin));
+        let (file, text) = (directory.join(name), text(source, origin, profile));
         if !std::fs::read_to_string(&file).is_ok_and(|now| now == text) {
             private::write(&file, text.as_bytes())?;
         }
@@ -86,7 +104,7 @@ pub(super) fn provide(profile: &Path, claude: &Path) {
     let Ok(config) = super::config(profile) else { return };
     let origin = super::models::catalog_origin(&config);
     for app in apps(claude) {
-        let state = match install(&app, origin) {
+        let state = match install(&app, origin, profile) {
             Ok(true) => continue,
             Ok(false) => "the user has a skill of this name; left untouched".to_string(),
             Err(e) => e.to_string(),
@@ -119,15 +137,22 @@ mod tests {
         let app = root.join("claude");
         let skill = app.join("skills").join(NAME);
         let read = |name: &str| std::fs::read_to_string(skill.join(name)).unwrap();
-        assert!(install(&app, "https://pool.example.ts.net:8330").unwrap());
+        assert!(install(&app, "https://pool.example.ts.net:8330", &root).unwrap());
         for (name, _) in FILES {
             assert!(read(name).contains("https://pool.example.ts.net:8443/api/work") && !read(name).contains("{{"), "{name}");
         }
         assert!(read("SKILL.md").starts_with("---\nname: agent-pools\ndescription: \""));
         // An earlier build's text is replaced.
         std::fs::write(skill.join("SKILL.md"), format!("old\n{MARKER}\n")).unwrap();
-        assert!(install(&app, "https://pool.example.com").unwrap());
-        assert!(read("SKILL.md").contains("ask the user for its address"));
+        // The public name's dashboard asks for a sign-in, so the data comes from the command.
+        assert!(install(&app, "https://pool.example.com", &root).unwrap());
+        let pool = super::super::notice::shell(&super::super::update::launcher_file(&root, "pool"));
+        for (name, _) in FILES {
+            let text = read(name);
+            assert!(text.contains(&format!("`{pool} work`")) && !text.contains("{{") && !text.contains("example.com/api/"), "{name}: {text}");
+        }
+        assert!(read("SKILL.md").contains(&format!("`{pool} model-guide`")) && !read("SKILL.md").contains("no key needed"));
+        assert!(read("capacity.md").contains("This machine cannot declare work"));
         // A profile that is not this user's own brings no Codex.
         assert_eq!(apps(&app), std::slice::from_ref(&app));
         remove(&app);
@@ -135,7 +160,7 @@ mod tests {
 
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(skill.join("SKILL.md"), "mine").unwrap();
-        assert!(!install(&app, "http://127.0.0.1:8317").unwrap());
+        assert!(!install(&app, "http://127.0.0.1:8317", &root).unwrap());
         remove(&app);
         assert_eq!(read("SKILL.md"), "mine");
         std::fs::remove_dir_all(root).unwrap();

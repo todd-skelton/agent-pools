@@ -425,6 +425,8 @@ async fn remote_control_bridge_lifecycle_preserves_control_auth_without_logging_
         (reqwest::Method::GET, "/api/directory/server-urls"),
         (reqwest::Method::POST, "/api/oauth/file_upload?session_received=yes"),
         (reqwest::Method::GET, "/api/frame/contract/latest"),
+        (reqwest::Method::POST, "/api/artifacts/mcp"),
+        (reqwest::Method::GET, "/api/frame/read/slug_private"),
         (reqwest::Method::GET, "/mcp-registry/v0/servers"),
         (reqwest::Method::GET, "/v2/ccr-sessions/session_private/mcp"),
         (reqwest::Method::POST, "/v2/ccr-sessions/session_private/mcp"),
@@ -450,7 +452,7 @@ async fn remote_control_bridge_lifecycle_preserves_control_auth_without_logging_
     }
     assert!(f.pool.lock().unwrap().is_empty());
     let control = f.control.lock().unwrap();
-    assert_eq!(control.len(), 21);
+    assert_eq!(control.len(), 23);
     assert!(control.iter().any(|r| r.path == "/api/oauth/files/file_private/content?model_copy=inference_highres"));
     assert!(control.iter().any(|r| r.path == "/api/oauth/file_upload?session_received=yes"));
     for request in control.iter() {
@@ -467,7 +469,7 @@ async fn remote_control_bridge_lifecycle_preserves_control_auth_without_logging_
         assert!(events.iter().any(|e| e["endpoint"] == endpoint && e["route"] == "anthropic-control" && e["status"] == 200), "{endpoint}");
     }
     let logs = serde_json::to_string(&*events).unwrap();
-    for secret in ["control-secret", "fixture-pool-key", "env_private", "work_private", "session_private", "file_private", "model_copy", "session_received", "private=query", "private-directory"] {
+    for secret in ["control-secret", "fixture-pool-key", "env_private", "work_private", "session_private", "file_private", "slug_private", "model_copy", "session_received", "private=query", "private-directory"] {
         assert!(!logs.contains(secret));
     }
 }

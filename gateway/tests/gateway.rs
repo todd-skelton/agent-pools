@@ -1235,3 +1235,24 @@ async fn shared_instructions_go_only_to_the_machines_named_for_them() {
     assert_eq!(f.call("GET", INSTRUCTIONS, &[("x-api-key", MACHINE_KEY)], None).await.status, 500);
     std::fs::remove_file(file).unwrap();
 }
+
+#[tokio::test]
+async fn a_machine_key_reads_the_dashboards_data_and_nothing_else_of_it() {
+    let f = fixture().await;
+    let key = [("x-api-key", MACHINE_KEY)];
+    for name in pools_gateway::DASHBOARD_DATA {
+        let r = f.call("GET", &format!("/v1/agent-pools/dashboard/{name}"), &key, None).await;
+        assert_eq!((r.status, serde_json::from_str::<Value>(&r.body).unwrap()), (200, json!({ "path": format!("/api/{name}") })));
+    }
+    let seen = f.service_seen();
+    assert_eq!(seen.len(), pools_gateway::DASHBOARD_DATA.len());
+    assert!(seen.iter().all(|s| !s.headers.contains_key("x-api-key") && !s.headers.contains_key("authorization")), "the key stays here");
+    for name in ["health", "refresh", "known-resets", "work%2F..", "Work"] {
+        assert_eq!(f.call("GET", &format!("/v1/agent-pools/dashboard/{name}"), &key, None).await.status, 404, "{name}");
+    }
+    assert_eq!(f.call("POST", "/v1/agent-pools/dashboard/work", &key, Some("{}")).await.status, 405);
+    assert_eq!(f.call("GET", "/v1/agent-pools/dashboard/work", &[], None).await.status, 401);
+    let cookie = f.login().await;
+    assert_eq!(f.call("GET", "/v1/agent-pools/dashboard/work", &[("cookie", &cookie)], None).await.status, 401);
+    assert_eq!(f.service_seen().len(), seen.len());
+}

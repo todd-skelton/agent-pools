@@ -11,6 +11,7 @@
 //! | `GET /v1/agent-pools/client/{version}/{file}` | a machine key | a file that manifest names |
 //! | `/v1/agent-pools/bridge`, `/requests`, `/inbox`, `/inbox/{id}` | a machine key | messages between the agents on two registered machines ([`bridge`]) |
 //! | `GET /v1/agent-pools/instructions` | a machine key | the owner's shared instructions, for the machines that get them ([`instructions`]) |
+//! | `GET /v1/agent-pools/dashboard/{name}` | a machine key | the service's `/api/{name}`, for the names in [`DASHBOARD_DATA`]: a machine that knows only the public name reads the pool's advice and model guide here |
 //! | `GET /login`, `POST /login` | anyone | the sign-in form; a machine key gives a signed session cookie (30 days) |
 //! | `/logout` | anyone | clears the cookie |
 //! | `GET /`, `/api/status`, `/api/capacity`, `/api/model-guide`, `/api/value`, `/api/summary`, `/api/health` | a session | the service's answer |
@@ -529,6 +530,11 @@ pub mod v1 {
     #[route("/v1/agent-pools/instructions", get = shared_instructions)]
     pub struct SharedInstructions;
 
+    #[route("/v1/agent-pools/dashboard/{name}", get = dashboard_data)]
+    pub struct DashboardData<'a> {
+        pub name: &'a str,
+    }
+
     #[route("/v1/agent-pools/bridge", get = bridge_peers)]
     pub struct BridgePeers;
 
@@ -613,6 +619,20 @@ async fn shared_instructions(State(gw): State<Gw>, corten::Caller(Machine(client
         Ok(None) => error(StatusCode::NOT_FOUND, "This machine gets no shared instructions", "not_found_error"),
         Ok(Some(Err(_))) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "The shared instructions did not read", "api_error"),
     }
+}
+
+/// What a machine may read of the dashboard with its key. It is no more than the key shows after
+/// signing in at `/login`; everything that writes still needs that session.
+pub const DASHBOARD_DATA: &[&str] = &["capacity", "model-guide", "status", "summary", "value", "work"];
+const DASHBOARD: &str = "/v1/agent-pools/dashboard/";
+
+async fn dashboard_data(_: Params<v1::DashboardData<'_>>, State(gw): State<Gw>, _: corten::Caller<Machine>, req: Request) -> Out {
+    let name = req.uri().path().strip_prefix(DASHBOARD).unwrap_or_default();
+    if !DASHBOARD_DATA.contains(&name) {
+        return error(StatusCode::NOT_FOUND, "Not found", "not_found_error");
+    }
+    let headers = gw.read_headers(req.headers());
+    gw.forward(&gw.0.service, Method::GET, &format!("/api/{name}"), headers, reqwest::Body::from(""), |_| {}).await
 }
 
 /// This machine's registered name and the machines that take requests from it now.
