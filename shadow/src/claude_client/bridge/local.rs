@@ -405,10 +405,14 @@ async fn run_thread(program: &str, thread: &NewThread, linger: Duration, say: im
     // Without it the app shows the start of the text.
     let _ = codex.request("thread/name/set", json!({ "threadId": id, "name": thread.name })).await;
     let last = codex.until_idle(id, true, Duration::ZERO).await?;
-    report(last.unwrap_or_else(|| "The thread's turn ended without a final message. It may have failed; look at it there.".into())).await;
-    codex.until_idle(id, false, linger).await?;
-    codex.close().await;
-    Ok(())
+    let report = report(last.unwrap_or_else(|| "The thread's turn ended without a final message. It may have failed; look at it there.".into()));
+    // A report that has to wait for its receiver does not keep the thread open.
+    let ((), closed) = tokio::join!(report, async {
+        codex.until_idle(id, false, linger).await?;
+        codex.close().await;
+        Ok(())
+    });
+    closed
 }
 
 /// What a client with no user answers to a request of Codex's; `None` when it has no answer.
