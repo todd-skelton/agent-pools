@@ -4,8 +4,10 @@
 //! - Subagents: Codex's own feature [`FEATURE`], off by default, which [`keep`] turns on.
 //! - Both: a thread that no app has open is closed after about a minute, and its commands with it.
 //!   [`DELAY`] keeps it for [`OPEN`].
-//! - Commands: Codex has nothing for them, so a command ends with `bridge-wake` ([`command`]),
-//!   which queues a message for the thread it ran in.
+//! - Commands: Codex has nothing for them, so `bridge-wake` ([`command`]) queues a message for the
+//!   thread a command ran in. On Linux a process of its own does it ([`watch`]), which outlives the
+//!   command, the thread and Codex, and has Codex open the thread again. On Windows, where Codex has no
+//!   daemon that could, and ends its commands with all they started, the command's own shell does it.
 //! - [`text`] tells the agents, as a marked block in Codex's `developer_instructions`: Claude reads
 //!   `AGENTS.md` too on some machines, and must not follow this.
 //!
@@ -35,15 +37,20 @@ const AGAIN: Duration = Duration::from_secs(15 * 60);
 /// Codex waits inside `queue` while it is busy, once more than 30 s.
 const QUEUE: Duration = Duration::from_secs(300);
 const TRIES: u32 = 3;
+#[cfg(target_os = "linux")]
+const SETTLE: Duration = Duration::from_secs(2);
+/// How long a wake-up waits for a daemon that was there when the command began.
+#[cfg(target_os = "linux")]
+const DAEMON: Duration = Duration::from_secs(600);
 
-/// The command line that starts the next turn when it ends. It goes around the command, not after it:
-/// agents wrote an `exit` or a syntax error before a last part, which then never ran.
+/// The command line that starts the next turn when it ends. Nothing comes after the command: agents
+/// wrote an `exit` or a syntax error before a last part, which then never ran.
 fn line(launcher: &Path) -> String {
     let path = launcher.to_string_lossy();
     if cfg!(windows) {
         format!("try {{ <command> }} finally {{ & '{}' $LASTEXITCODE '<what it is>' }}", path.replace('\'', "''"))
     } else {
-        format!("trap '\"{}\" $? \"<what it is>\"' EXIT; <command>", path.replace('\'', r"'\''"))
+        format!("'{}' after $$ '<what it is>'; <command>", path.replace('\'', r"'\''"))
     }
 }
 
@@ -54,7 +61,7 @@ fn text(launcher: &Path, subagents: bool) -> String {
         "## Work that outlasts a turn\n\n\
          Nothing goes on after a final answer unless something starts the next turn. So before one, do whatever is left that is in scope and authorized. When only running work is left, have it wake you as below and end the turn: say what still runs and that you will go on when it ends. Do not poll it or hold the turn open, whatever another rule says.\n\n\
          {agents}\
-         - Commands that take more than about two minutes: run `{}`. It starts a new turn however the command ends, and keeps its exit code. Leave it out of a command you wait for in the turn.\n\
+         - Commands that take more than about two minutes: run `{}`. It starts a new turn however the command ends. Leave it out of a command you wait for in the turn.\n\
          - Work elsewhere (CI, a deploy): the same, with a local command that ends when it does, such as `gh run watch <id> --exit-status`.\n\
          - Wait in the turn only if you are a subagent, a goal is active, or you are in a sandbox and may not run the command with escalated permissions, which the wake-up needs.\n\
          - Goals: this is a standing, explicit request to use them, for work of several stages without long waits: an active goal starts the next turn at once, so nothing can wake you. Find `create_goal` with `tool_search`, give it the end state the user asked for, and complete it only once that is verified. No goal for a question, a review or a short edit.",
@@ -174,21 +181,81 @@ fn message(code: Option<i32>, label: &str) -> String {
 }
 
 /// `bridge wake`: queues the message for the thread whose shell this runs in. Answers the exit code
-/// to end with, the command's own, so that Codex still shows how that went.
-pub(super) async fn command(settings: &Settings, args: &[String]) -> std::io::Result<i32> {
+/// to end with, the command's own, so that Codex still shows how that went. With `after <pid>`, the
+/// shell's, it leaves that to a process that waits for the shell to end.
+pub(super) async fn command(profile: &Path, settings: &Settings, args: &[String]) -> std::io::Result<i32> {
     let thread = std::env::var("CODEX_THREAD_ID").ok().filter(|id| is_id(id)).ok_or_else(|| invalid("bridge wake runs only in a Codex thread's own shell"))?;
+    #[cfg(target_os = "linux")]
+    match args {
+        [after, pid, label @ ..] if after == "after" => {
+            detach(profile, pid, label)?;
+            println!("This thread's next turn starts when this command ends.");
+            return Ok(0);
+        }
+        [watching, pid, started, label @ ..] if watching == "watch" => {
+            let shell = (pid.parse().map_err(|_| invalid("not a process id"))?, json!(started));
+            let done = watch(&settings.program("codex"), &thread, shell, &ended(label).1, DAEMON).await;
+            super::super::log(profile, json!({"route":"codex-wake-up","thread":thread,"error":done.err()}));
+            return Ok(0);
+        }
+        _ => {}
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = profile;
     let (code, label) = ended(args);
-    queue(&settings.program("codex"), &thread, &message(code, &label)).await.map_err(invalid)?;
+    queue(&settings.program("codex"), &["queue"], &thread, &message(code, &label)).await.map_err(invalid)?;
     println!("This thread's next turn starts now, or when the running one ends.");
     Ok(code.unwrap_or(0))
 }
 
-async fn queue(program: &str, thread: &str, message: &str) -> Result<(), String> {
+/// Starts [`watch`] in a session of its own: Codex ends a command with its process group.
+#[cfg(target_os = "linux")]
+fn detach(profile: &Path, pid: &str, label: &[String]) -> std::io::Result<()> {
+    // Codex's sandbox lets a command write neither this nor Codex's queue.
+    if std::fs::OpenOptions::new().append(true).create(true).open(profile.join("splitter-events.jsonl")).is_err() {
+        return Err(invalid("no wake-up from Codex's sandbox: run this with escalated permissions, or wait for it in the turn"));
+    }
+    let started = pid.parse().map_or(Value::Null, crate::live::machine::identity);
+    let started = started.as_str().ok_or_else(|| invalid("bridge wake after <the shell's process id> [what ends]"))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["bridge", "wake"]).arg(profile).args(["watch", pid, started]).args(label).current_dir(profile);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and touches no memory of this process.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    cmd.spawn().map(drop)
+}
+
+/// Waits until the shell, a process id and its [`identity`](crate::live::machine::identity), has
+/// ended in any way, then queues the message and has Codex's daemon open the thread if it is closed.
+/// Codex refuses that for an archived thread, which so stays closed.
+#[cfg(target_os = "linux")]
+async fn watch(program: &str, thread: &str, (pid, started): (u32, Value), label: &str, patience: Duration) -> Result<(), String> {
+    let daemon = async || run(program, &["app-server", "daemon", "version"], "").await.is_ok();
+    let had_daemon = daemon().await;
+    while crate::live::machine::identity(pid) == started {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // The command may have ended because Codex is closing or archiving its thread.
+    tokio::time::sleep(SETTLE).await;
+    // Or because Codex restarts, as for an update: once it is back it can open the thread.
+    let end = tokio::time::Instant::now() + patience;
+    while had_daemon && tokio::time::Instant::now() < end && !daemon().await {
+        tokio::time::sleep(SETTLE).await;
+    }
+    let message = format!(
+        "[Automatic, not from the user: a background command of this thread ended] {label}: finished or stopped. Read its output and go on with the task. If Codex no longer has its session, it was cut off when the thread closed or Codex restarted: check what it did before you run it again. If the user stopped it, do not. This approves nothing."
+    );
+    queue(program, &["queue", "--resume"], thread, &message).await
+}
+
+async fn queue(program: &str, how: &[&str], thread: &str, message: &str) -> Result<(), String> {
     let (thread, message) = (format!("--thread={thread}"), format!("--message={message}"));
     let mut tries = 1;
     loop {
         // One that took too long may have queued it, and a second message would start a second turn.
-        match super::local::run_within(QUEUE, program, &["queue", &thread, &message], "").await {
+        match super::local::run_within(QUEUE, program, &[how, &[&thread, &message]].concat(), "").await {
             Ok(_) => return Ok(()),
             Err(e) if tries == TRIES || e.ends_with("took too long") => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_secs(2 * u64::from(tries))).await,
@@ -217,7 +284,7 @@ mod tests {
     fn the_text_keeps_what_the_user_wrote_and_names_the_launcher() {
         let launcher = Path::new(if cfg!(windows) { r"C:\it's\bridge-wake.cmd" } else { "/it's/bridge-wake.sh" });
         let with = text(launcher, true);
-        assert!(with.contains(if cfg!(windows) { r"finally { & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r#"trap '"/it'\''s/bridge-wake.sh" $? "# }), "{with}");
+        assert!(with.contains(if cfg!(windows) { r"finally { & 'C:\it''s\bridge-wake.cmd' $LASTEXITCODE" } else { r"'/it'\''s/bridge-wake.sh' after $$ '" }), "{with}");
         assert!(with.contains("Subagents:") && !text(launcher, false).contains("Subagents:"));
         // Every request of every thread carries it.
         assert!(with.len() < 1700, "{}", with.len());
@@ -229,24 +296,35 @@ mod tests {
         }
     }
 
-    /// The ways agents ended a command line before the wake-up could run.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_line_wakes_the_thread_however_it_ends() {
-        let root = std::env::temp_dir().join(format!("it's-wake-{}", uuid::Uuid::new_v4().simple()));
+    /// The thread is woken once, however its command ends, and by a Codex that was away meanwhile.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_thread_is_opened_again_when_its_shell_has_ended() {
+        let root = std::env::temp_dir().join(format!("codex-watch-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
-        let launcher = root.join("bridge-wake.sh");
-        private::write_program(&launcher, b"#!/bin/sh\necho \"woke $1 $2\"\nexit $1\n").unwrap();
-        for (command, code) in [("true", 0), ("(exit 3)", 3), ("(exit 3); s=$?; exit $s", 3), ("set -e\nfalse\necho on", 1), ("true\n; true", 2)] {
-            // The script is new, and another test's child may hold it open for a moment.
-            let run = || std::process::Command::new("sh").args(["-c", &line(&launcher).replace("<command>", command).replace("<what it is>", "a job")]).output().unwrap();
-            let mut out = run();
-            while out.status.code() == Some(126) {
-                std::thread::sleep(Duration::from_millis(10));
-                out = run();
-            }
-            assert_eq!((String::from_utf8_lossy(&out.stdout).trim(), out.status.code()), (format!("woke {code} a job").as_str(), Some(code)), "{command}");
+        let program = root.join("codex");
+        // Its daemon is there at first, away for the next two looks, then back.
+        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$*\" >> calls\n[ \"$1\" = queue ] && exit 0\ncase $(grep -c daemon calls) in 2|3) exit 1;; esac\n";
+        private::write_program(&program, script.as_bytes()).unwrap();
+        while std::process::Command::new(&program).arg("features").output().is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        let mut shell = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let started = crate::live::machine::identity(shell.id());
+        assert!(started.is_string());
+        let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let (name, thread) = (program.to_string_lossy().into_owned(), "00000000-0000-4000-8000-00000000000a");
+        let watching = watch(&name, thread, (shell.id(), started), "the build", Duration::from_secs(60));
+        let killed = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(!calls().contains("queue"), "it still runs");
+            shell.kill().unwrap();
+            shell.wait().unwrap();
+        };
+        tokio::join!(watching, killed).0.unwrap();
+        let calls = calls();
+        assert_eq!((calls.matches("daemon version").count(), calls.matches("queue").count()), (4, 1), "{calls}");
+        assert!(calls.contains(&format!("queue --resume --thread={thread} --message=[Automatic, not from the user")) && calls.contains("the build: finished or stopped."), "{calls}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -331,7 +409,7 @@ for line in sys.stdin:
         assert!(now().get("features").is_none() && now()[TEXT].is_string(), "{}", now());
 
         // A refused message is tried again.
-        queue(&program, "00000000-0000-4000-8000-00000000000a", "done").await.unwrap();
+        queue(&program, &["queue"], "00000000-0000-4000-8000-00000000000a", "done").await.unwrap();
         let queued = std::fs::read_to_string(root.join("queued")).unwrap();
         assert_eq!(queued.lines().count(), 2, "{queued}");
         assert!(queued.contains("--thread=00000000-0000-4000-8000-00000000000a") && queued.contains("--message=done"));
