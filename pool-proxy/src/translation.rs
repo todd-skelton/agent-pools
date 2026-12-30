@@ -4136,7 +4136,16 @@ impl ResponsesWriter {
             Event::BlockStopped { .. } => self.finish_reasoning_text(&mut out),
             Event::Finished { stop, usage, .. } => {
                 self.close_items(Some(stop), &mut out);
-                self.finish(stop, *usage, &mut out);
+                match self.no_answer(stop) {
+                    Some(why) => {
+                        let error = json!({"code": "invalid_prompt", "message": why});
+                        self.finish("failed", error, *usage, &mut out);
+                    }
+                    None if *stop == StopReason::MaxTokens => {
+                        self.finish("incomplete", Value::Null, *usage, &mut out)
+                    }
+                    None => self.finish("completed", Value::Null, *usage, &mut out),
+                }
             }
             Event::Failed(error) => {
                 // The Go proxy numbers this event with the count of frames before it.
@@ -4321,7 +4330,21 @@ impl ResponsesWriter {
         self.close_output(index, item, out);
     }
 
-    fn finish(&mut self, stop: &StopReason, usage: Option<Usage>, out: &mut Vec<Value>) {
+    /// Why the user got no answer. Codex shows nothing at all for a completed response without
+    /// output; an error with the code `invalid_prompt` it shows at once, without trying again.
+    fn no_answer(&self, stop: &StopReason) -> Option<&'static str> {
+        match stop {
+            StopReason::Other(reason) if reason == "refusal" => Some(
+                "Claude declined to answer this (stop reason: refusal). Put it another way, or switch this thread to another model.",
+            ),
+            StopReason::EndTurn if self.output.is_empty() => Some(
+                "Claude ended its turn without an answer. Send the message again in other words, or switch this thread to another model.",
+            ),
+            _ => None,
+        }
+    }
+
+    fn finish(&mut self, status: &str, error: Value, usage: Option<Usage>, out: &mut Vec<Value>) {
         const ECHOED: [&str; 20] = [
             "instructions",
             "max_output_tokens",
@@ -4344,17 +4367,11 @@ impl ResponsesWriter {
             "user",
             "metadata",
         ];
-        let incomplete = *stop == StopReason::MaxTokens;
-        let status = if incomplete {
-            "incomplete"
-        } else {
-            "completed"
-        };
         let mut response = json!({
             "id": self.response_id, "object": "response", "created_at": self.created_at,
-            "status": status, "background": false, "error": null,
+            "status": status, "background": false, "error": error,
         });
-        if incomplete {
+        if status == "incomplete" {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
         }
         for key in ECHOED {

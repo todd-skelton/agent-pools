@@ -2698,7 +2698,7 @@ impl<B: UpstreamBody> Source<B> {
                         let index = event["output_index"].as_u64().unwrap_or(items.len() as u64);
                         items.insert(index, event["item"].take());
                     }
-                    Some("response.completed" | "response.incomplete") => {
+                    Some("response.completed" | "response.incomplete" | "response.failed") => {
                         response = Some(event["response"].take())
                     }
                     _ => {}
