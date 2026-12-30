@@ -1266,7 +1266,7 @@ stylesheets the gateway does not have itself (`/assets/..`, `/corten/..`, a 404 
 session), and the dashboard's forms (`/refresh`, `/signin`, `/signin/finish`, `/signin/cancel`):
 a form body, from the public origin, sent on to the service from its own origin, so a signed-in
 machine can refresh and connect accounts as this PC can. A redirect the service answers goes to
-the browser as it is. The summary and parity pages and the service's JSON writes stay closed.
+the browser as it is. A machine key alone reads the JSON behind it, at `/v1/agent-pools/dashboard/{name}`. The summary and parity pages and the service's JSON writes stay closed.
 Everything else is closed.
 An event stream ends with its client, also while it is quiet. At shutdown a stream in progress has
 20 seconds to finish (`SHUTDOWN_GRACE`), then is closed.
@@ -1851,7 +1851,8 @@ each conversation one line for each provider whose part changed since it was las
   remove stays removed, and `claude-models disable` takes it out.
 - **Codex:** the hook for [messages](#messages-between-conversations) brings the news too. Without
   that hook, Codex threads only hear of it when they read the advice.
-- A machine that reaches the pool by a public name has no dashboard address, and gets no news.
+- A machine that reaches the pool by its public name reads the advice with its key, at the gateway's
+  `GET /v1/agent-pools/dashboard/work`, as the dashboard there asks for a sign-in.
 
 ### Codex turns that wait for work
 
@@ -1901,7 +1902,11 @@ Agents learn how to use the pool from three places, so that no user has to write
 The client carries the skill and writes it to the Claude profile it manages and to the user's
 Codex (`skills/agent-pools`), when it is configured and at each start, so an update brings the new text.
 `Connect-Machine` writes the same files for Codex on a machine without that client. Both put in the
-dashboard's address, and leave a skill of that name alone when it lacks their marker line.
+dashboard's address, and leave a skill of that name alone when it lacks their marker line. On a machine
+that reaches the pool by its public name, where the dashboard asks for a sign-in, the client's text names
+`pool.cmd` (`pool.sh`) in the client directory instead: `pool.cmd work` prints `/api/work`, read with the
+machine's key from `GET /v1/agent-pools/dashboard/{name}`. It reads `work`, `model-guide`, `summary`,
+`status`, `capacity` and `value`. Declaring work stays with machines that reach the dashboard.
 
 Current models, quotas and prices do not belong in it: it says where to read them.
 
@@ -2139,6 +2144,8 @@ Other environment APIs and managed-agent session inference are not implicitly al
 The CLI's notice configuration and metrics export, read-only session history, and legacy
 session archival also have explicit method-scoped control routes; session creation/events
 on the managed-agent API remain denied.
+The user's claude.ai artifacts (the `claude-artifacts` MCP server and the built-in Artifact tool's
+`/api/frame/` services, by name) go to the signed-in account that owns them; an unnamed service there is refused.
 The frame-contract lookup, plugin directory and MCP server catalog are read-only control routes. The exact
 session MCP endpoint permits its HTTP discovery/tool calls, event stream and teardown with
 the original first-party identity, not the pool key; neighboring session/agent-proxy paths

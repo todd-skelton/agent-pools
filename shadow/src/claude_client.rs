@@ -4,6 +4,7 @@
 mod alerts;
 pub mod bridge;
 mod certificates;
+pub mod data;
 pub mod desktop_picker;
 pub mod instructions;
 mod key;
