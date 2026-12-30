@@ -6,8 +6,8 @@
 //!   [`DELAY`] keeps it for [`OPEN`].
 //! - Commands: Codex has nothing for them, so `bridge-wake` ([`command`]) queues a message for the
 //!   thread a command ran in. On Linux a process of its own does it ([`watch`]), which outlives the
-//!   command, the thread and Codex, and has Codex open the thread again. On Windows, where Codex has no
-//!   daemon that could, and ends its commands with all they started, the command's own shell does it.
+//!   command, the thread and Codex, and has Codex open the thread again. On Windows the command's own shell
+//!   does it: Codex ran no daemon there that could open a thread.
 //! - [`text`] tells the agents, as a marked block in Codex's `developer_instructions`: Claude reads
 //!   `AGENTS.md` too on some machines, and must not follow this.
 //!
