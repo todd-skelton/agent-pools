@@ -32,7 +32,7 @@ fn age(wish: &Value) -> f64 {
 }
 
 /// The thread's last turn; `None` when Codex has no such thread any more, or has it archived.
-async fn last_turn(codex: &mut Codex, id: &str) -> Result<Option<Value>, String> {
+pub(super) async fn last_turn(codex: &mut Codex, id: &str) -> Result<Option<Value>, String> {
     // Codex still lists the turns of an archived thread; only where its file is tells.
     if let Ok(read) = codex.request("thread/read", json!({ "threadId": id })).await
         && read["thread"]["path"].as_str().is_some_and(|p| p.split(['/', '\\']).any(|part| part == "archived_sessions"))

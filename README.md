@@ -1938,7 +1938,7 @@ and a change reaches them all at once, without an update of any machine.
 An agent in the Claude or ChatGPT (Codex) app can list the conversations in either app, send one a
 message, and start a new one, on its own machine or on another machine of the pool. Both apps run the
 same MCP server, `pools-rs bridge mcp <client-dir>`, which has five tools: `list_conversations`,
-`send_message`, `start_conversation`, `archive_conversation` and `transfer_conversation`.
+`send_message`, `start_conversation`, `archive_conversation`, `restart_chatgpt` and `transfer_conversation`.
 
 | Part | Where | What |
 |---|---|---|
@@ -2039,6 +2039,21 @@ request in `bridge-archive` in the client directory, and the splitter archives t
 and nothing has it open: within about a minute for one that `start_conversation` started, else when the app
 closes it. A new turn in the thread cancels the request, and after a day it is dropped. The outcome is a
 `bridge-archive` line in `splitter-events.jsonl`.
+
+**Restarting the ChatGPT app on Windows.** Windows downloads the app's updates, but applies one only while the
+app is closed, and the app's own updater waits as long as tasks run. `restart_chatgpt` is for a user who asks for
+it from elsewhere, such as a phone. A process of its own (`bridge restart`) on that computer:
+
+1. notes the threads whose turn is open, among those that wrote something in the last three hours; if it cannot,
+   it closes nothing
+2. ends the app, and its Codex if that does not end with it
+3. has Windows apply a downloaded update (`Add-AppxPackage -RegisterByFamilyName`)
+4. opens the app, again each minute for 20 minutes until the app and its Codex run; this works while the session
+   is locked, but not while the user is signed out
+5. waits up to five minutes for a new turn in each of those threads, which the app starts by itself, and reports
+   those with and without one to the conversation that asked
+
+Commands that ran are cut off. The outcome is also a `chatgpt-restart` line in `splitter-events.jsonl`.
 
 **Copying a conversation to another machine (prototype).** `transfer_conversation` takes a machine, a
 folder there and, for another conversation than the one that asks, its app and id. By hand:

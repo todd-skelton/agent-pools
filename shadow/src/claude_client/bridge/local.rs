@@ -486,7 +486,7 @@ pub(in crate::claude_client) struct Codex {
     next: u64,
     /// Its notifications and own requests that came while [`Codex::request`] waited for an answer.
     passed: VecDeque<Value>,
-    patience: Duration,
+    pub(super) patience: Duration,
     /// Where it keeps its threads.
     pub(super) home: PathBuf,
 }

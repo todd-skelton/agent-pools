@@ -61,6 +61,12 @@ struct ArchiveArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RestartArgs {
+    machine: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransferArgs {
     machine: String,
     app: Option<App>,
@@ -147,6 +153,16 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
         },
         {
+            "name": "restart_chatgpt",
+            "description": "Restart the ChatGPT desktop app on this Windows computer or another one of the user's pool, which also applies an update it has waiting. Only when the user asked for the restart: it cuts off the turn and the commands of every thread the app runs there. The app then resumes the threads that were working by itself. The outcome, with the threads that did not come back, arrives a few minutes later as a new message here; do not poll for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "machine": machine("this computer") },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        },
+        {
             "name": "transfer_conversation",
             "description": "Copy a Claude Code session or ChatGPT (Codex) thread, with what it knows, to another machine of the user's pool, where it goes on in the same app under a new id. Only when the user asked for it. The original stays as it is. Files do not go along: commit and push first what the copy needs, and name a folder there that has the same project. Copying a long ChatGPT thread can take a few minutes; do not start a second copy, look with list_conversations.",
             "inputSchema": {
@@ -188,10 +204,10 @@ impl Server {
         Ok(Sender { app: caller.app, title, reply_to: caller.id.clone().filter(|_| expects_reply), user_said })
     }
 
-    /// Has this computer's splitter start a ChatGPT thread, as another machine's would: Claude Code
+    /// Has this computer's splitter do something that starts a process, such as a ChatGPT thread's, as another machine's would: Claude Code
     /// ends whatever its MCP servers started when it closes, and the thread's process with it.
     async fn start_here(&self, settings: &Settings, request: &Request) -> Result<Value, String> {
-        let unavailable = |e: String| format!("this computer's own splitter has to start the thread, and did not: {e}. If bridge.acceptFrom in splitter.json names machines, this one must be among them.");
+        let unavailable = |e: String| format!("this computer's own splitter has to do this, and did not: {e}. If bridge.acceptFrom in splitter.json names machines, this one must be among them.");
         let peers = peers(&self.profile, settings).await.map_err(unavailable)?;
         let own = peers["machine"].as_str().ok_or_else(|| unavailable("the pool did not name this computer".into()))?;
         ask(&self.profile, settings, own, request).await.map_err(unavailable)
@@ -251,6 +267,16 @@ impl Server {
                 match &args.machine {
                     Some(machine) => ask(&self.profile, &settings, machine, &request).await,
                     None => request.run(&local, None).await,
+                }
+            }
+            "restart_chatgpt" => {
+                let args: RestartArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                self.sender(caller, &settings, &local, args.machine.as_deref(), true, None).await?;
+                let request = Request::Restart { app: caller.app, reply_to: caller.id.clone() };
+                match &args.machine {
+                    Some(machine) => ask(&self.profile, &settings, machine, &request).await,
+                    // This server ends with the app.
+                    None => self.start_here(&settings, &request).await,
                 }
             }
             "transfer_conversation" => {

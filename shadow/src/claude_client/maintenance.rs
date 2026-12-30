@@ -152,13 +152,33 @@ async fn update_apps(profile: &Path, at_once: bool) -> std::io::Result<Vec<(&'st
     Ok(done)
 }
 
-const CHATGPT: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+pub(super) const CHATGPT: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
 /// Whether the process `info` tells of is the ChatGPT app itself, not a helper of it or another
 /// program of that name. One that cannot be read counts, so that nothing is started beside it.
 fn is_chatgpt(info: &Value) -> bool {
     let Some(path) = info["ExecutablePath"].as_str() else { return true };
     path.to_ascii_lowercase().contains(r"\windowsapps\openai.codex_") && !info["CommandLine"].as_str().is_some_and(|c| c.contains("--type="))
+}
+
+/// The ChatGPT app's own process, and what is known of it; none that cannot be read.
+pub(super) fn chatgpt_app() -> Vec<(u32, Value)> {
+    use crate::live::machine;
+    let known = |pid| Some((pid, machine::win_process_info(pid)?));
+    machine::processes_named("ChatGPT.exe").into_iter().filter_map(known).filter(|(_, i)| i["ExecutablePath"].is_string() && is_chatgpt(i)).collect()
+}
+
+/// The Codex the ChatGPT app runs its threads in, not one a terminal or this client started.
+pub(super) fn chatgpt_codex() -> Vec<u32> {
+    use crate::live::machine;
+    let has = |info: &Value, key: &str, text: &str| info[key].as_str().is_some_and(|v| v.to_ascii_lowercase().contains(text));
+    let own = |info: &Value| has(info, "ExecutablePath", r"\windowsapps\openai.codex_") && has(info, "CommandLine", " app-server");
+    machine::processes_named("codex.exe").into_iter().filter(|pid| machine::win_process_info(*pid).is_some_and(|i| own(&i))).collect()
+}
+
+/// Opens it as the Start menu does, also while the session is locked. Explorer's exit code says nothing.
+pub(super) fn open_chatgpt() -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{CHATGPT}!App")).spawn().map(drop)
 }
 
 fn chatgpt_runs() -> bool {
@@ -187,7 +207,7 @@ async fn keep_chatgpt(starts: &mut Vec<Instant>) -> Option<Value> {
         return Some(json!({"route":"chatgpt-app","state":"gone again; not opened, as it was several times in the last hour"}));
     }
     starts.push(now);
-    let opened = std::process::Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{CHATGPT}!App")).spawn();
+    let opened = open_chatgpt();
     Some(json!({"route":"chatgpt-app","state":"was gone; opened","error":opened.err().map(|e| e.to_string())}))
 }
 

@@ -8,6 +8,7 @@
 //! | [`local`] | either | lists, messages and starts the conversations on this machine |
 //! | [`local::hold`] | a process of its own (`bridge hold`) | runs a Codex thread the bridge started until its turn ends |
 //! | [`archive`] | either asks, the splitter does it | archives a Codex thread once it is done and nothing has it open |
+//! | [`restart`] | a process of its own (`bridge restart`) | restarts the ChatGPT app on Windows, for a user who is away |
 //! | [`transfer`] | either | copies a conversation to another machine, and takes one in |
 //! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
@@ -22,6 +23,7 @@ pub(super) mod archive;
 mod local;
 mod mcp;
 mod programs;
+mod restart;
 pub(super) mod tools;
 mod transfer;
 pub(super) mod wake;
@@ -37,7 +39,7 @@ pub(super) use local::Codex;
 pub(super) use programs::installed;
 
 const PATH: &str = "/v1/agent-pools/bridge";
-const USAGE: &str = "usage: bridge mcp|hook|hold|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]\n       bridge wake <client-dir> [exit-code] [what ended]\n       bridge wake <client-dir> after <shell-pid> [what ends]";
+const USAGE: &str = "usage: bridge mcp|hook|hold|restart|receive|status <client-dir>\n       bridge transfer <client-dir> <claude|chatgpt> <conversation-id> <machine> <folder-there> [message]\n       bridge wake <client-dir> [exit-code] [what ended]\n       bridge wake <client-dir> after <shell-pid> [what ends]";
 /// Below the gateway's own limit, so a slow machine still answers that it was slow.
 const HANDLE: Duration = Duration::from_secs(50);
 const MAX_ANSWER: usize = 512 * 1024;
@@ -134,6 +136,8 @@ enum Request {
     Send { app: App, conversation_id: String, message: String, sender: Sender },
     Start { app: App, folder: String, title: String, message: String, sender: Sender },
     Archive { conversation_id: String },
+    /// Restart the ChatGPT app; the outcome goes to `reply_to` in `app`.
+    Restart { app: App, reply_to: Option<String> },
     /// The four steps of a [`transfer`]: may it come, its parts, all of them are there, go on with it.
     Offer { transfer: String, app: App, folder: String },
     Part { transfer: String, index: usize, data: String },
@@ -197,6 +201,7 @@ impl Request {
                 Err("conversation_id must be an id from list_conversations".into())
             }
             Request::Start { sender, .. } if !sender.reply_to.as_deref().is_none_or(is_id) => Err("reply_to must be a conversation's id".into()),
+            Request::Restart { reply_to, .. } if !reply_to.as_deref().is_none_or(is_id) => Err("reply_to must be a conversation's id".into()),
             // Windows signs in to the server a network path names, whoever named it.
             Request::Start { folder, .. } | Request::Offer { folder, .. } | Request::Resume { folder, .. } if folder.starts_with(['\\', '/']) && folder[1..].starts_with(['\\', '/']) => Err("folder must not be a network path".into()),
             Request::Start { title, .. } if title.trim().is_empty() => Err("title must not be empty".into()),
@@ -224,6 +229,10 @@ impl Request {
                 local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, Some(*app)), reply).await
             }
             Request::Archive { conversation_id } => archive::ask(&local.profile, &local.codex, conversation_id).await,
+            Request::Restart { app, reply_to } => {
+                let reply = reply_to.clone().map(|id| Reply { machine: from.map(String::from), app: *app, id });
+                restart::ask(&local.profile, reply).await
+            }
             Request::Offer { transfer, app, folder } => incoming()?.offer(transfer, *app, folder),
             Request::Part { transfer, index, data } => incoming()?.part(transfer, *index, data),
             Request::Import { transfer, title, parts, sha256 } => incoming()?.import(transfer, &self::title(Some(title)), *parts, sha256).await,
@@ -342,7 +351,7 @@ async fn attempt(profile: &Path, settings: &Settings, machine: &str, request: &R
 
 /// Runs one request another machine sent; the answer for it.
 async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value) -> Value {
-    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start" | "archive" | "offer" | "part" | "import" | "resume")).map(String::from);
+    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start" | "archive" | "restart" | "offer" | "part" | "import" | "resume")).map(String::from);
     let result = if !settings.accepts(from) {
         Err("this machine does not accept messages from yours".to_string())
     } else {
@@ -471,6 +480,7 @@ pub async fn command(args: &[String]) -> std::io::Result<()> {
             Ok(())
         }
         "hold" => local::hold(&profile, &Settings::read(&profile)?).await,
+        "restart" => restart::run(&profile, &Settings::read(&profile)?).await,
         // What the splitter does, for a client directory without one.
         "receive" => {
             receive(profile).await;
