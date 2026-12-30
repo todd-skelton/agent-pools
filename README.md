@@ -2018,7 +2018,7 @@ message for its user unless its `crossSessionInbound` setting is `accept`.
 **New conversations.** `start_conversation` takes the app, the full path of an existing folder on that
 machine (not a network path), a title and the first message. It answers with the new conversation's id
 once the work has begun, about 2 s for Claude and 10 to 30 s for Codex, or `starting` after 40 s. For a report at the end, ask with
-`expects_reply`.
+`expects_reply`. A Codex thread's report that cannot reach the machine is tried again for about 40 minutes.
 
 A Claude session starts with `claude --bg`: Claude Code's own background service runs it, `claude agents`
 lists it, and a question or permission prompt waits there. Claude refuses a folder whose trust prompt

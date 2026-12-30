@@ -243,7 +243,11 @@ pub(super) async fn pool_call(
     let response = request
         .send()
         .await
-        .map_err(|_| invalid("Pool gateway unavailable"))?;
+        .map_err(|e| {
+            // Whoever may send something once only has to know that this never went out.
+            let kind = if e.is_connect() { std::io::ErrorKind::ConnectionRefused } else { std::io::ErrorKind::Other };
+            std::io::Error::new(kind, "Pool gateway unavailable")
+        })?;
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();

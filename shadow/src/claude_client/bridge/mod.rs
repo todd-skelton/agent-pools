@@ -153,6 +153,10 @@ struct Reply {
     id: String,
 }
 
+/// The pauses before a report that did not go out is tried again: nobody asks for it a second time,
+/// and a machine is out of reach for a moment whenever its line or the pool's gateway restarts.
+const AGAIN: [u64; 7] = [10, 20, 60, 120, 300, 600, 1200];
+
 impl Reply {
     /// Sends the report of the ChatGPT thread called `name`.
     async fn send(&self, profile: &Path, settings: &Settings, name: &str, report: &str) {
@@ -160,7 +164,15 @@ impl Reply {
         let message = report.chars().take(MAX_MESSAGE).collect();
         let request = Request::Send { app: self.app, conversation_id: self.id.clone(), message, sender };
         let sent = match &self.machine {
-            Some(machine) => ask(profile, settings, machine, &request).await,
+            Some(machine) => {
+                let mut pauses = AGAIN.into_iter();
+                loop {
+                    match (attempt(profile, settings, machine, &request).await, pauses.next()) {
+                        (Err(Unanswered::NotSent(_)), Some(pause)) => tokio::time::sleep(Duration::from_secs(pause)).await,
+                        (sent, _) => break sent.map_err(String::from),
+                    }
+                }
+            }
             None => request.run(&Local::new(profile, settings), None).await,
         };
         super::log(profile, json!({"route":"bridge-report","to":self.machine,"ok":sent.is_ok(),"error":sent.err()}));
@@ -299,17 +311,41 @@ async fn peers(profile: &Path, settings: &Settings) -> Result<Value, String> {
     }
 }
 
+/// Why a request to another machine has no answer.
+#[derive(Debug)]
+enum Unanswered {
+    /// It never reached the machine, so another try cannot do it twice.
+    NotSent(String),
+    Failed(String),
+}
+
+impl From<Unanswered> for String {
+    fn from(why: Unanswered) -> String {
+        match why {
+            Unanswered::NotSent(error) | Unanswered::Failed(error) => error,
+        }
+    }
+}
+
 /// `request`, run on `machine`.
 async fn ask(profile: &Path, settings: &Settings, machine: &str, request: &Request) -> Result<Value, String> {
-    request.check()?;
+    attempt(profile, settings, machine, request).await.map_err(String::from)
+}
+
+async fn attempt(profile: &Path, settings: &Settings, machine: &str, request: &Request) -> Result<Value, Unanswered> {
+    use Unanswered::{Failed, NotSent};
+    request.check().map_err(Failed)?;
     let body = json!({ "to": machine, "request": request });
     match gateway(profile, settings, reqwest::Method::POST, "/requests", Some(&body), Duration::from_secs(70)).await {
         Ok((200, body)) => match body["answer"]["error"].as_str() {
-            Some(error) => Err(format!("{machine}: {error}")),
+            Some(error) => Err(Failed(format!("{machine}: {error}"))),
             None => Ok(body["answer"]["ok"].clone()),
         },
-        Ok((status, body)) => Err(refused(status, &body)),
-        Err(e) => Err(e.to_string()),
+        // Not online now, or too much waits for it already; the gateway itself is restarting.
+        Ok((status @ (404 | 429 | 502 | 503), body)) => Err(NotSent(refused(status, &body))),
+        Ok((status, body)) => Err(Failed(refused(status, &body))),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Err(NotSent(e.to_string())),
+        Err(e) => Err(Failed(e.to_string())),
     }
 }
 

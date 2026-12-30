@@ -123,6 +123,10 @@ async fn one_machine_asks_another_through_the_gateway() {
 
     let list = Request::List { app: None, search: None, limit: 5 };
     assert!(ask(&desktop, &asking, "laptop", &list).await.unwrap_err().contains("not online"));
+    // A report written now goes out once the laptop is back.
+    let reply = Reply { machine: Some("laptop".into()), app: App::Claude, id: ID.into() };
+    let (from, with) = (desktop.clone(), asking.clone());
+    let report = tokio::spawn(async move { reply.send(&from, &with, "Fix it", "Done.").await });
     let receiver = tokio::spawn(receive(laptop.clone()));
     let mut online = Value::Null;
     for _ in 0..100 {
@@ -140,6 +144,9 @@ async fn one_machine_asks_another_through_the_gateway() {
     let start = |folder: &Path| Request::Start { app: App::Claude, folder: folder.to_string_lossy().into(), title: "Fix it".into(), message: "hi".into(), sender: sender(false) };
     assert!(ask(&desktop, &asking, "laptop", &start(&laptop)).await.unwrap_err().starts_with("laptop: could not start no-such-claude"));
     assert!(ask(&desktop, &asking, "laptop", &start(&laptop.join("none"))).await.unwrap_err().starts_with("laptop: there is no folder"));
+    report.await.unwrap();
+    let log = std::fs::read_to_string(desktop.join("splitter-events.jsonl")).unwrap();
+    assert!(log.contains("laptop: could not start no-such-claude") && !log.contains("not online"), "{log}");
 
     let stranger = Settings { key_file: Some(root.join("desktop").join("splitter.json")), ..asking };
     assert!(peers(&desktop, &stranger).await.is_err());
