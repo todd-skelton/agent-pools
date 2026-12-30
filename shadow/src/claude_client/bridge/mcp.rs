@@ -54,6 +54,13 @@ struct StartArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ArchiveArgs {
+    machine: Option<String>,
+    conversation_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransferArgs {
     machine: String,
     app: Option<App>,
@@ -122,6 +129,19 @@ fn tools() -> Value {
                     "expects_reply": { "type": "boolean", "description": "True to have it report back when it is done: a Codex thread's final message, or a message the Claude session sends. It arrives later as a new message here; do not poll for it." }
                 },
                 "required": ["app", "folder", "title", "message"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        },
+        {
+            "name": "archive_conversation",
+            "description": "Archive a ChatGPT (Codex) thread, this one too, on this computer or another machine of the user's pool: one you started and are done with, or one the user wants archived. It happens by itself once the thread's turn has ended and no app has it open, and not at all when the thread is used again. The user can unarchive it. Use this instead of codex archive, which fails while the thread is open.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": machine("this computer"),
+                    "conversation_id": { "type": "string", "description": "From list_conversations or start_conversation. Leave out for this thread, as the last tool call of its last turn." }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
@@ -221,6 +241,16 @@ impl Server {
                     (Some(machine), _) => ask(&self.profile, &settings, machine, &request).await,
                     (None, App::Claude) => request.run(&local, None).await,
                     (None, App::ChatGpt) => self.start_here(&settings, &request).await,
+                }
+            }
+            "archive_conversation" => {
+                let args: ArchiveArgs = serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+                let own = || caller.id.clone().filter(|_| caller.app == App::ChatGpt && args.machine.is_none());
+                let conversation_id = args.conversation_id.or_else(own).ok_or("name a ChatGPT thread by its conversation_id")?;
+                let request = Request::Archive { conversation_id };
+                match &args.machine {
+                    Some(machine) => ask(&self.profile, &settings, machine, &request).await,
+                    None => request.run(&local, None).await,
                 }
             }
             "transfer_conversation" => {

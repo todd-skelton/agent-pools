@@ -7,6 +7,7 @@
 //! | [`receive`] | the splitter | takes the requests other machines send this one, and delivers them |
 //! | [`local`] | either | lists, messages and starts the conversations on this machine |
 //! | [`local::hold`] | a process of its own (`bridge hold`) | runs a Codex thread the bridge started until its turn ends |
+//! | [`archive`] | either asks, the splitter does it | archives a Codex thread once it is done and nothing has it open |
 //! | [`transfer`] | either | copies a conversation to another machine, and takes one in |
 //! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
@@ -17,6 +18,7 @@
 //! owner registers only machines they trust. A message starts work in an agent with this user's
 //! access. The gateway vouches for the sending machine's name, and this machine checks it again.
 
+pub(super) mod archive;
 mod local;
 mod mcp;
 mod programs;
@@ -131,6 +133,7 @@ enum Request {
     List { app: Option<App>, search: Option<String>, limit: usize },
     Send { app: App, conversation_id: String, message: String, sender: Sender },
     Start { app: App, folder: String, title: String, message: String, sender: Sender },
+    Archive { conversation_id: String },
     /// The four steps of a [`transfer`]: may it come, its parts, all of them are there, go on with it.
     Offer { transfer: String, app: App, folder: String },
     Part { transfer: String, index: usize, data: String },
@@ -189,7 +192,7 @@ impl Request {
             Request::Offer { transfer, .. } | Request::Part { transfer, .. } | Request::Import { transfer, .. } if !is_id(transfer) => Err("transfer must be an id".into()),
             Request::Part { index, data, .. } if *index >= transfer::MAX_PARTS || data.len() > transfer::PART => Err("that part is too large".into()),
             Request::Import { parts, .. } if !(1..=transfer::MAX_PARTS).contains(parts) => Err("that is not a number of parts".into()),
-            Request::Resume { conversation_id, .. } if !is_id(conversation_id) => Err("conversation_id must be an id".into()),
+            Request::Archive { conversation_id } | Request::Resume { conversation_id, .. } if !is_id(conversation_id) => Err("conversation_id must be an id".into()),
             Request::Send { message, .. } | Request::Start { message, .. } | Request::Resume { message, .. } if message.trim().is_empty() || message.chars().count() > MAX_MESSAGE => {
                 Err(format!("message must be 1 to {MAX_MESSAGE} characters"))
             }
@@ -208,6 +211,7 @@ impl Request {
                 let reply = sender.reply_to.clone().map(|id| Reply { machine: from.map(String::from), app: sender.app, id });
                 local.start(*app, folder, &self::title(Some(title)), &envelope(message, sender, from, Some(*app)), reply).await
             }
+            Request::Archive { conversation_id } => archive::ask(&local.profile, &local.codex, conversation_id).await,
             Request::Offer { transfer, app, folder } => incoming()?.offer(transfer, *app, folder),
             Request::Part { transfer, index, data } => incoming()?.part(transfer, *index, data),
             Request::Import { transfer, title, parts, sha256 } => incoming()?.import(transfer, &self::title(Some(title)), *parts, sha256).await,
@@ -302,7 +306,7 @@ async fn ask(profile: &Path, settings: &Settings, machine: &str, request: &Reque
 
 /// Runs one request another machine sent; the answer for it.
 async fn handle(profile: &Path, settings: &Settings, from: &str, request: Value) -> Value {
-    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start" | "offer" | "part" | "import" | "resume")).map(String::from);
+    let op = request["op"].as_str().filter(|op| matches!(*op, "list" | "send" | "start" | "archive" | "offer" | "part" | "import" | "resume")).map(String::from);
     let result = if !settings.accepts(from) {
         Err("this machine does not accept messages from yours".to_string())
     } else {
