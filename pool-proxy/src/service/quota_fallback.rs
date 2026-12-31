@@ -48,6 +48,15 @@ pub struct QuotaFallback {
     pub callers: BTreeSet<String>,
 }
 
+/// Why a call moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// Its provider is out of quota.
+    Spent,
+    /// Its model declined: see `service/refusal.rs`.
+    Declined,
+}
+
 /// Why a call cannot move.
 pub(super) enum Stays {
     /// It holds only the end of its conversation, and its client can send all of it.
@@ -82,20 +91,21 @@ impl<T: Transport> Service<T> {
         let fallback = self.config.quota_fallback.as_ref()?;
         // A session that is leaving the model has chosen its next one already.
         let may_move = call.operation == Operation::Generate
+            && call.selected.is_none()
             && fallback.callers.contains(call.caller.as_ref()?.own())
             && !call.leaves_its_model();
         self.runtime().spent(&call.query, now).filter(|_| may_move)
     }
 
     /// The call as the other provider's model is to get it.
-    pub(super) fn moved(&self, call: &Call) -> Result<Call, Stays> {
+    pub(super) fn moved(&self, call: &Call, reason: Reason) -> Result<Call, Stays> {
         let selected = call.query.model.as_str();
         let registry = self.config.quota_fallback.as_ref().and_then(|fallback| {
             let text = std::fs::read(&fallback.model_registry).ok()?;
             serde_json::from_slice::<Value>(&text).ok()
         });
         let registry = registry.ok_or("the model registry cannot be read".to_string())?;
-        let target = Target::find(&registry, selected)
+        let target = Target::find(&registry, selected, reason)
             .ok_or_else(|| format!("no current model matches {selected}"))?;
         if !self.offers(target.provider, target.model) {
             return Err(format!("no account offers {}", target.model).into());
@@ -113,7 +123,7 @@ impl<T: Transport> Service<T> {
             fields.shift_remove("speed");
             fields.shift_remove("service_tier");
         }
-        let mut note = target.note(selected);
+        let mut note = target.note(selected, reason);
         match call.client {
             Protocol::Codex => {
                 target.adapt_effort(fields.get_mut("reasoning"));
@@ -132,15 +142,19 @@ impl<T: Transport> Service<T> {
         let mut moved = call.with_body(body);
         moved.query.model = target.model.into();
         moved.selected = Some(selected.into());
-        self.log_move(&moved, selected);
+        self.log_move(&moved, selected, reason);
         Ok(moved)
     }
 
-    fn log_move(&self, moved: &Call, selected: &str) {
+    fn log_move(&self, moved: &Call, selected: &str, reason: Reason) {
         if let Some(log) = &self.shared.routing_log {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let what = match reason {
+                Reason::Spent => "quota_fallback.rs:1] agent pools hard quota fallback",
+                Reason::Declined => "refusal.rs:1] agent pools refusal fallback",
+            };
             let _ = log.append(&format!(
-                "[{now}] [{}] [info ] [quota_fallback.rs:1] agent pools hard quota fallback | requested_model={selected} routed_model={}\n",
+                "[{now}] [{}] [info ] [{what} | requested_model={selected} routed_model={}\n",
                 moved.asker.request_id(),
                 moved.query.model,
             ));
@@ -183,6 +197,16 @@ fn peers(family: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whom to ask after a refusal. As the model guide has it, Opus and Astra stand in for each other,
+/// and Fable is only for those who chose it.
+fn others(family: &str) -> &'static [&'static str] {
+    match family {
+        "opus" => &["astra", "sol"],
+        "astra" => &["opus"],
+        family => peers(family),
+    }
+}
+
 fn rank(effort: &str) -> usize {
     let at = EFFORTS.iter().position(|known| *known == effort);
     at.unwrap_or(EFFORTS.len())
@@ -190,10 +214,15 @@ fn rank(effort: &str) -> usize {
 
 impl<'a> Target<'a> {
     /// Families and their current models come from the registry, never from a model's name.
-    fn find(registry: &'a Value, selected: &str) -> Option<Target<'a>> {
+    fn find(registry: &'a Value, selected: &str, reason: Reason) -> Option<Target<'a>> {
         let models = &registry["models"];
         let from = &models[selected];
-        peers(from["family"].as_str()?).iter().find_map(|family| {
+        let family = from["family"].as_str()?;
+        let families = match reason {
+            Reason::Spent => peers(family),
+            Reason::Declined => others(family),
+        };
+        families.iter().find_map(|family| {
             let model = registry["families"][*family]["current"].as_str()?;
             let entry = &models[model];
             if entry["role"] != "current"
@@ -231,13 +260,19 @@ impl<'a> Target<'a> {
     }
 
     /// In the Go proxy's words. It is the same on every turn of a route, for the prompt cache.
-    fn note(&self, selected: &str) -> String {
+    fn note(&self, selected: &str, reason: Reason) -> String {
         let model = self.model;
         let spent = match self.provider {
             Protocol::Codex => "Claude",
             Protocol::Claude => "OpenAI",
         };
-        format!("Agent Pools routing for this request only: You are running on {model}. The user selected {selected}; Agent Pools routed this turn to {model} because the {spent} pool was exhausted. Do not treat this route as the identity of later turns.")
+        let why = match reason {
+            Reason::Spent => format!("the {spent} pool was exhausted"),
+            Reason::Declined => {
+                format!("{selected} declined an earlier request of this conversation")
+            }
+        };
+        format!("Agent Pools routing for this request only: You are running on {model}. The user selected {selected}; Agent Pools routed this turn to {model} because {why}. Do not treat this route as the identity of later turns.")
     }
 
     /// Correct what the gateway told a Claude client's model about itself, and add `note`.

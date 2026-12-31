@@ -283,6 +283,12 @@ pub fn ledger_row(raw: &Value, accounts: &HashMap<String, Value>) -> Option<Valu
     row.insert("lat".into(), js::number_value(if latency.is_nan() || latency == 0.0 { 0.0 } else { latency }));
     row.extend(tokens_of(r));
     row.insert("rid".into(), or_null(js::get(rr, "request_id")));
+    // Why a model declined, and which one answered in its place inside the same request.
+    for (key, from) in [("ref", "refusal"), ("by", "served_by")] {
+        if js::truthy(js::get(rr, from)) {
+            row.insert(key.into(), or_null(js::get(rr, from)));
+        }
+    }
     if let Some(quota) = quota_from_headers(&provider, js::get(rr, "response_headers")) {
         row.insert("quota".into(), quota);
     }

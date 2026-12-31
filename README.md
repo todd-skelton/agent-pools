@@ -1497,6 +1497,41 @@ context window, calls a tool or returns no usable summary, the proxy summarizes 
 transcript without tools instead. A thread that just moved to Claude has no Claude cache
 yet, so its first compaction writes the history once either way. GPT compaction is unchanged.
 
+### When a model declines
+
+A model's safeguards can decline a request, also a harmless one about bugs or security. Codex then
+ends the turn with an error and marks the thread's goal `blocked`. Three things keep it going, each
+for what the one before leaves:
+
+1. **Claude's own fallback.** The proxy sends Codex's requests to Fable 5, Opus 5 and Sonnet 5.5 or
+   later with `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`), so that Anthropic
+   answers a declined request with the model it recommends for the category, in the same stream.
+2. **The other provider, once** (`pool-proxy/src/service/refusal.rs`). Opus and Astra stand in for
+   each other; other families go where quota fallback sends them. Claude's categories `cyber`,
+   `cryptanalysis`, `bio` and `frontier_llm`, and a refusal without a category, move, and so do
+   OpenAI's `cyber_policy` and `bio_policy`. The session stays with the other model for six hours,
+   since the history that was declined goes along with every request, or until the proxy restarts.
+   The second refusal is final. A refusal in the middle of an answer ends that response with
+   `end_turn: false`, after which Codex asks again in the same turn; a tool call it cut off is
+   dropped. Only callers in `quota-fallback.tier-scopes` move, and only Codex sessions.
+3. **One restart** (`shadow/src/claude_client/bridge/refused.rs`), by the client's splitter, of a
+   thread that stopped nevertheless: it sets a goal that the refusal blocked going again and queues a
+   message that tells the agent to leave the declined step for the user and do the rest. Once per
+   thread in six hours; if it stops again, the user gets a notification. `"codexRefusals": false` in
+   `splitter.json` turns it off. Each case is a `codex-refusal` line in `splitter-events.jsonl`.
+
+Never retried, moved or restarted: OpenAI's `misalignment_policy_violation`, and Claude's
+`reasoning_extraction`, `general_harms` and any category not named above. They wait for the user.
+
+The user sees each change of model as a message that begins with `[Agent Pools]`. Claude is not sent
+these back. A ledger row has the category of a refusal in `ref`, and in `by` the Claude model that
+answered instead within the same request; a request that moved to the other provider has a row of its
+own there.
+
+Claude Code falls back by itself, but only to a model on `availableModels`, and may ask first. So the
+client puts the fallbacks of the shown models on that list, and sets `switchModelsOnFlag` to `true`
+where the user has not set it.
+
 ### Mixed-provider Claude sessions
 
 The existing pool translates Claude Messages to the selected provider. OpenAI inference still
@@ -1691,8 +1726,8 @@ served as before.
 2. Claude Code: `GET /v1/agent-pools/models?visibility=1` marks hidden models (`"hidden": true`;
    without the query the catalog is unchanged). `claude-models configure` and the splitter's
    refresh then write picker entries and agents for the shown models only, and set
-   `availableModels` to the shown ids and their picker entries, which also limits Claude Code's
-   built-in lineup. The user's previous list is kept and comes back on disable or when the pool
+   `availableModels` to the shown ids, the models Claude Code falls back to from them after a refusal
+   and their picker entries, which also limits Claude Code's built-in lineup. The user's previous list is kept and comes back on disable or when the pool
    drops the setting; a list the user edits after it was applied is theirs from then on.
 
 ### Client updates

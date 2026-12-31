@@ -102,11 +102,13 @@ mod identity;
 mod metering;
 mod multi_agent;
 mod quota_fallback;
+mod refusal;
 
 use compacting::{Compaction, Watched};
 use metering::{Asker, Meter};
 pub use quota_fallback::QuotaFallback;
-use quota_fallback::Stays;
+use quota_fallback::{Reason, Stays};
+use refusal::Declined;
 
 const CLAUDE_VERSION: &str = "2023-06-01";
 const CLAUDE_OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -1009,6 +1011,7 @@ struct Shared {
     threads: Mutex<Threads>,
     compaction: Option<Compaction>,
     routing_log: Option<RoutingLog>,
+    declined: Mutex<Declined>,
     /// Without one, nothing is recorded.
     usage: OnceLock<Arc<UsageQueue>>,
 }
@@ -1023,6 +1026,10 @@ impl Shared {
         let _ = self
             .runtime()
             .record_result(account_id, query, result, self.clock.now());
+    }
+
+    fn declined(&self) -> MutexGuard<'_, Declined> {
+        self.declined.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn threads(&self) -> MutexGuard<'_, Threads> {
@@ -1055,8 +1062,10 @@ struct Call {
     stream: bool,
     query: RouteQuery,
     caller: Option<CallerScope>,
-    /// What the client asked for, when quota fallback put another model in its place.
+    /// What the client asked for, when another model was put in its place.
     selected: Option<String>,
+    /// What the user is told ahead of the answer.
+    announce: Option<String>,
     asker: Arc<Asker>,
 }
 
@@ -1125,6 +1134,7 @@ impl Call {
             query,
             caller,
             selected: None,
+            announce: None,
             asker,
         })
     }
@@ -1166,6 +1176,7 @@ impl Call {
             query,
             caller,
             selected: None,
+            announce: None,
             asker,
         })
     }
@@ -1235,6 +1246,7 @@ impl<T: Transport> Service<T> {
             routing_log: config.routing_log_path.take().map(|path| {
                 RoutingLog::new(path, routing_log::FILE_LIMIT, config.routing_log_limit)
             }),
+            declined: Mutex::default(),
             usage: OnceLock::new(),
         };
         Service {
@@ -1371,6 +1383,27 @@ impl<T: Transport> Service<T> {
     }
 
     async fn dispatch(&self, call: &Call) -> Result<ServiceResponse<T::Body>, ApiError> {
+        if self.was_declined(call) {
+            return self.ask_other(self.second_opinion(call, None)?).await;
+        }
+        let answer = self.dispatch_to_own(call).await;
+        let Err(error) = &answer else { return answer };
+        // Codex has seen nothing of this answer yet.
+        let code = refusal::openai_refusal(error);
+        let key = code.and_then(|_| self.refusal_key(call));
+        if self.shared.decline(key.as_deref(), code) || self.was_declined(call) {
+            return self.ask_other(self.second_opinion(call, code)?).await;
+        }
+        answer
+    }
+
+    async fn ask_other(&self, moved: Call) -> Result<ServiceResponse<T::Body>, ApiError> {
+        let mut response = self.dispatch_to_own(&moved).await?;
+        quota_fallback::mark(&mut response.headers, &moved);
+        Ok(response)
+    }
+
+    async fn dispatch_to_own(&self, call: &Call) -> Result<ServiceResponse<T::Body>, ApiError> {
         let clock = &self.shared.clock;
         // A count is no turn worth holding, and its success does not show that an outage is over.
         let counts = call.operation == Operation::CountTokens;
@@ -1422,7 +1455,7 @@ impl<T: Transport> Service<T> {
             }
             let refused = if spent.is_some() {
                 held.finish(false);
-                match self.moved(call) {
+                match self.moved(call, Reason::Spent) {
                     Ok(other) => {
                         moved = Some((other, end));
                         attempt = 0;
@@ -1824,6 +1857,9 @@ impl<T: Transport> Service<T> {
             message_id: String::new(),
             compaction: Watched::new(&self.shared, call, picked),
             meter,
+            refusal_key: self.refusal_key(call),
+            goes_on: call.stream,
+            response_id: String::new(),
         };
         if !call.stream {
             let answer = source.collect().await?;
@@ -1918,11 +1954,15 @@ impl<T: Transport> Service<T> {
                     // First, since a breakpoint may go on an image.
                     claude_image::fit_request(&mut body);
                     translation::ensure_claude_cache_control(&mut body, lifetime);
+                    if refusal::can_fall_back(model) {
+                        body["fallbacks"] = json!("default");
+                    }
                     body
                 })
                 .and_then(|body| {
-                    let way_back =
+                    let mut way_back =
                         ClaudeToResponses::new(&call.body, self.shared.clock.now() / 1000)?;
+                    way_back.announce(call.announce.clone());
                     Ok((body, Translator::ToCodex(Box::new(way_back))))
                 })
             }
@@ -2362,6 +2402,9 @@ fn upstream_headers(
             {
                 betas.push(CLAUDE_FALLBACK_CREDIT_BETA);
             }
+            if call.client != Protocol::Claude && refusal::can_fall_back(&call.query.model) {
+                betas.push(refusal::FALLBACK_BETA);
+            }
             if call.client != Protocol::Claude
                 && oauth
                 && !betas.contains(&CLAUDE_EXTENDED_CACHE_TTL_BETA)
@@ -2562,6 +2605,12 @@ struct Source<B> {
     message_id: String,
     compaction: Option<Watched>,
     meter: Meter,
+    /// See [`Call::refusal_key`].
+    refusal_key: Option<String>,
+    /// Whether Codex can be told to ask again.
+    goes_on: bool,
+    /// The id of a GPT answer.
+    response_id: String,
 }
 
 impl<B: UpstreamBody> Source<B> {
@@ -2611,6 +2660,17 @@ impl<B: UpstreamBody> Source<B> {
             watched.observe(&self.shared, &event);
         }
         self.meter.observe(&event);
+        if event["type"] == "response.created" {
+            self.response_id = event["response"]["id"].as_str().unwrap_or_default().into();
+        }
+        if let Some(category) =
+            refusal::claude_refusal(&event).filter(|_| self.from == Protocol::Claude)
+        {
+            let moves = self.shared.decline(self.refusal_key.as_deref(), category);
+            if let Some(Translator::ToCodex(way_back)) = &mut self.translator {
+                way_back.declined(category, moves && self.goes_on);
+            }
+        }
         let Some(translator) = &mut self.translator else {
             let changed = self.renamed && multi_agent::restore(&mut event);
             return Ok(Piece {
@@ -2810,6 +2870,9 @@ impl<B: UpstreamBody> EventStream<B> {
                 Err(failed)
                     if self.source.from == Protocol::Codex
                         && failed.is_request_fault()
+                        // It may go to another model instead.
+                        && (self.source.refusal_key.is_none()
+                            || refusal::openai_refusal(&failed.error).is_none())
                         && !self.ready.is_empty() =>
                 {
                     self.fail(failed);
@@ -2847,7 +2910,22 @@ impl<B: UpstreamBody> EventStream<B> {
     }
 
     fn fail(&mut self, failed: Failed) {
-        let frame = self.source.failure_frame(&failed.error);
+        let source = &self.source;
+        let frame = match refusal::openai_refusal(&failed.error) {
+            Some(code)
+                if refusal::ends_unfinished(source.from, source.client)
+                    && source
+                        .shared
+                        .decline(source.refusal_key.as_deref(), Some(code)) =>
+            {
+                frames_of(&refusal::unfinished(
+                    &source.response_id,
+                    code,
+                    source.sequence,
+                ))
+            }
+            _ => self.source.failure_frame(&failed.error),
+        };
         self.ready.push_back(frame);
         self.finish(Err(&failed.failure));
     }

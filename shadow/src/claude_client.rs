@@ -292,6 +292,18 @@ pub async fn run(command: &str, profile: &Path) -> std::io::Result<()> {
             _ = signal.aborted() => {}
         }
     });
+    let refused_profile = profile.to_path_buf();
+    let app = app.task("codex-refusals", move |signal| async move {
+        tokio::select! {
+            _ = async {
+                if !update::standalone() {
+                    return std::future::pending().await;
+                }
+                bridge::refused::keep(&refused_profile).await
+            } => {}
+            _ = signal.aborted() => {}
+        }
+    });
     let remote_profile = profile.to_path_buf();
     let app = app.task("codex-remote", move |signal| async move {
         tokio::select! {
