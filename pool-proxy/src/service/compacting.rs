@@ -211,6 +211,7 @@ impl Call {
             query: self.query.clone(),
             caller: self.caller.clone(),
             selected: self.selected.clone(),
+            announce: self.announce.clone(),
             asker: self.asker.clone(),
         }
     }
@@ -311,7 +312,10 @@ impl<T: Transport> Service<T> {
         let (ring, caller) = (compaction.ring()?, call.known_caller()?);
         let written = match self.continued_summary(call, picked).await? {
             Continued::Written(written) => written,
-            Continued::Unusable => self.quoted_summary(call, picked, false).await?,
+            Continued::Unusable => match self.declined_summary(call) {
+                Some(declined) => return Err(declined),
+                None => self.quoted_summary(call, picked, false).await?,
+            },
             Continued::TooLong => self.quoted_summary(call, picked, true).await?,
         };
         let model = call.query.model.clone();
@@ -493,6 +497,7 @@ impl<T: Transport> Service<T> {
             },
             caller: None,
             selected: None,
+            announce: None,
             asker: asker.clone(),
         };
         let (mut shorter, mut last) = (false, String::new());

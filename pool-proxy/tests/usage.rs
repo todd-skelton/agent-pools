@@ -40,6 +40,8 @@ fn a_record_has_what_the_ledger_reads_and_nothing_private() {
         service_tier: Some(" ".into()),
         response_service_tier: Some("priority".into()),
         failure: None,
+        refusal: Some("cyber".into()),
+        served_by: Some("claude-opus-4-8".into()),
         tokens: TokenUsage {
             uncached_input: 10,
             cache_read: 100,
@@ -63,6 +65,7 @@ fn a_record_has_what_the_ledger_reads_and_nothing_private() {
                 "unclassified_tokens": 0 },
             "session_id": "110cb002-8887-8534-951f-5b939603ee2c", "parent_session_id": SESSION,
             "reasoning_effort": "high", "response_service_tier": "priority",
+            "refusal": "cyber", "served_by": "claude-opus-4-8",
             "response_headers": { "anthropic-ratelimit-unified-7d-utilization": ["0.25"],
                 "anthropic-ratelimit-unified-7d-reset": ["1794000000"], "x-codex-primary-used-percent": ["12"] },
         })

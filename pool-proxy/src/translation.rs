@@ -31,6 +31,9 @@ use crate::claude_image;
 const MAX_RESPONSES_NAME: usize = 64;
 /// Marks an `encrypted_content` that carries Claude's `redacted_thinking` data.
 const REDACTED_PREFIX: &str = "claude-redacted-thinking:";
+/// How the note begins that tells the user another model goes on after a refusal. It is a message
+/// of its own, which Claude is not sent back.
+const NOTE: &str = "[Agent Pools] ";
 /// Reasoning efforts from lowest to highest.
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 /// Claude's name for the tool search that Codex runs itself.
@@ -1258,6 +1261,16 @@ impl ClaudeTurns {
         self.parts.push(block);
     }
 
+    /// Another model went on here in the middle of an answer. Claude refuses thinking from both of
+    /// them in one message.
+    fn fell_back(&mut self) {
+        if self.role == Some(Role::Assistant) {
+            self.parts.retain(|block| {
+                !matches!(get_str(block, "type"), "thinking" | "redacted_thinking")
+            });
+        }
+    }
+
     fn turn(&mut self, role: Role) {
         if self.role != Some(role) {
             self.flush();
@@ -1338,6 +1351,12 @@ impl Request {
                     } else {
                         system.extend(blocks);
                     }
+                }
+                Item::Message {
+                    role: Role::Assistant,
+                    parts,
+                } if matches!(parts.as_slice(), [Part::Text(text)] if is_note(text)) => {
+                    turns.fell_back()
                 }
                 Item::Message { role, parts } => turns.add(*role, claude_parts(parts)),
                 Item::Reasoning { text, seal } => {
@@ -2974,6 +2993,12 @@ pub enum Event {
     BlockStopped {
         block: u64,
     },
+    /// Claude's own fallback: `from` declined, and `to` writes what follows.
+    FellBack {
+        from: String,
+        to: String,
+        category: Option<String>,
+    },
     Finished {
         stop: StopReason,
         stop_sequence: Option<String>,
@@ -3098,6 +3123,11 @@ impl ClaudeReader {
                             results: content["content"].clone(),
                         }]
                     }
+                    "fallback" => vec![Event::FellBack {
+                        from: get_str(&content["from"], "model").into(),
+                        to: get_str(&content["to"], "model").into(),
+                        category: content["trigger"]["category"].as_str().map(String::from),
+                    }],
                     _ => return unsupported(kind, format!("a block with {}", type_label(content))),
                 };
                 self.open = Some(block);
@@ -3749,6 +3779,8 @@ impl ClaudeWriter {
             | Event::WebSearchResults { .. } => {
                 return unsupported("response", "a web search or its citations for Claude");
             }
+            // Only Claude falls back so, and its own clients read its stream as it is.
+            Event::FellBack { .. } => return unsupported("response", "a fallback for Claude"),
             Event::BlockStopped { block } => {
                 let Some(queued) = self.queue.iter_mut().find(|q| q.block == *block) else {
                     return invalid("block stop", "an open block");
@@ -3918,6 +3950,12 @@ pub struct ResponsesWriter {
     searches: Vec<OpenSearch>,
     /// Every item in the order it was started; null until it is closed.
     output: Vec<Value>,
+    /// Why Claude declined, once it has.
+    declined: Option<String>,
+    /// Whether Codex is to ask again after a refusal, for another model to go on.
+    goes_on: bool,
+    /// A note ahead of the answer.
+    announce: Option<String>,
 }
 
 impl ResponsesWriter {
@@ -3934,6 +3972,9 @@ impl ResponsesWriter {
             open: None,
             searches: Vec::new(),
             output: Vec::new(),
+            declined: None,
+            goes_on: false,
+            announce: None,
         })
     }
 
@@ -3960,6 +4001,9 @@ impl ResponsesWriter {
                     "response.in_progress",
                     json!({"response": response}),
                 );
+                if let Some(text) = self.announce.take() {
+                    self.note(&text, &mut out);
+                }
             }
             Event::TextStarted { block } => {
                 self.close_items(None, &mut out);
@@ -4134,9 +4178,26 @@ impl ResponsesWriter {
                 }
             }
             Event::BlockStopped { .. } => self.finish_reasoning_text(&mut out),
+            Event::FellBack { from, to, category } => {
+                self.close_items(None, &mut out);
+                let why = category.as_deref().unwrap_or(NO_CATEGORY);
+                self.note(
+                    &format!("{from} declined this ({why}). {to} goes on."),
+                    &mut out,
+                );
+            }
             Event::Finished { stop, usage, .. } => {
+                let refused = is_refusal(stop);
+                if refused {
+                    self.drop_open_call();
+                }
                 self.close_items(Some(stop), &mut out);
                 match self.no_answer(stop) {
+                    Some(_) if refused && self.goes_on => {
+                        let why = self.declined.as_deref().unwrap_or(NO_CATEGORY);
+                        self.note(&other_provider_goes_on("Claude", why), &mut out);
+                        self.finish("completed", Value::Null, *usage, &mut out);
+                    }
                     Some(why) => {
                         let error = json!({"code": "invalid_prompt", "message": why});
                         self.finish("failed", error, *usage, &mut out);
@@ -4330,16 +4391,41 @@ impl ResponsesWriter {
         self.close_output(index, item, out);
     }
 
+    /// A message to the user that is no part of the answer.
+    fn note(&mut self, text: &str, out: &mut Vec<Value>) {
+        let id = format!("msg_{}_{}", self.response_id, self.messages);
+        self.messages += 1;
+        let index = self.reserve_output();
+        let item = note_item(&id, text);
+        self.emit(
+            out,
+            "response.output_item.added",
+            json!({"output_index": index, "item": item}),
+        );
+        self.close_output(index, item, out);
+    }
+
+    /// A refusal can cut off the input of a tool call, which must not run then.
+    fn drop_open_call(&mut self) {
+        if matches!(self.open, Some((_, _, OpenItem::Call { .. }))) {
+            self.open = None;
+        }
+    }
+
     /// Why the user got no answer. Codex shows nothing at all for a completed response without
     /// output; an error with the code `invalid_prompt` it shows at once, without trying again.
-    fn no_answer(&self, stop: &StopReason) -> Option<&'static str> {
+    fn no_answer(&self, stop: &StopReason) -> Option<String> {
+        // Codex does not show thinking as an answer either.
+        let silent = |item: &Value| {
+            item["type"] == "reasoning" || is_note(get_str(&item["content"][0], "text"))
+        };
         match stop {
-            StopReason::Other(reason) if reason == "refusal" => Some(
-                "Claude declined to answer this (stop reason: refusal). Put it another way, or switch this thread to another model.",
-            ),
-            // Codex does not show thinking as an answer either.
-            StopReason::EndTurn if self.output.iter().all(|item| item["type"] == "reasoning") => Some(
-                "Claude ended its turn without an answer. Send the message again in other words, or switch this thread to another model.",
+            stop if is_refusal(stop) => {
+                let why = self.declined.as_deref().unwrap_or(NO_CATEGORY);
+                Some(format!("Claude declined to answer this (stop reason: refusal, {why}). Put it another way, or switch this thread to another model."))
+            }
+            StopReason::EndTurn if self.output.iter().all(silent) => Some(
+                "Claude ended its turn without an answer. Send the message again in other words, or switch this thread to another model.".into(),
             ),
             _ => None,
         }
@@ -4375,11 +4461,17 @@ impl ResponsesWriter {
         if status == "incomplete" {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
         }
+        if status == "completed" && self.goes_on {
+            // Codex then asks again in the same turn.
+            response["end_turn"] = json!(false);
+        }
         for key in ECHOED {
             if let Some(value) = self.request.get(key) {
                 response[key] = value.clone();
             }
         }
+        // A tool call that a refusal cut off leaves its place empty.
+        self.output.retain(|item| !item.is_null());
         if !self.output.is_empty() {
             response["output"] = std::mem::take(&mut self.output).into();
         }
@@ -4401,6 +4493,34 @@ impl ResponsesWriter {
             json!({"response": response}),
         );
     }
+}
+
+/// For a refusal that names no category.
+pub(crate) const NO_CATEGORY: &str = "no category given";
+
+fn is_refusal(stop: &StopReason) -> bool {
+    matches!(stop, StopReason::Other(reason) if reason == "refusal")
+}
+
+/// Whether a message is a note of the pool's and not the model's.
+pub(crate) fn is_note(text: &str) -> bool {
+    text.starts_with(NOTE)
+}
+
+pub(crate) fn other_provider_goes_on(declined: &str, why: &str) -> String {
+    let other = if declined == "Claude" {
+        "GPT"
+    } else {
+        "Claude"
+    };
+    format!("{declined} declined this ({why}). {other} goes on.")
+}
+
+pub(crate) fn note_item(id: &str, text: &str) -> Value {
+    json!({
+        "id": id, "type": "message", "status": "completed",
+        "content": [output_text(&format!("{NOTE}{text}"))], "role": "assistant", "phase": "commentary",
+    })
 }
 
 fn summary_text(text: &str) -> Value {
@@ -4561,6 +4681,18 @@ impl ClaudeToResponses {
 
     pub fn push(&mut self, event: &Value) -> Result<Vec<Value>> {
         translate(self.reader.read(event)?, |event| self.writer.write(event))
+    }
+
+    /// Tell the user this ahead of the answer.
+    pub fn announce(&mut self, text: Option<String>) {
+        self.writer.announce = text;
+    }
+
+    /// Claude declined, for a reason of this category. With `goes_on` Codex is not told of a
+    /// failure but to ask again, which is for the caller to send to another model.
+    pub fn declined(&mut self, category: Option<&str>, goes_on: bool) {
+        self.writer.declined = category.map(String::from);
+        self.writer.goes_on = goes_on;
     }
 
     /// Whether the response ended or failed. An upstream that closes before this was cut off.

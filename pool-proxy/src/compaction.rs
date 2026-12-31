@@ -39,6 +39,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::account_runtime::{format_time, Millis};
+use crate::translation::is_note;
 
 /// Every pool checkpoint starts with this, of whatever version. None is ever sent to a provider.
 const NAMESPACE: &str = "pool-compact-";
@@ -775,6 +776,9 @@ pub fn read_summary(response: &Value) -> Result<String> {
                 for part in item["content"].as_array().into_iter().flatten() {
                     if text(part, "type") != "output_text" {
                         return refused("compaction summary returned non-text content");
+                    }
+                    if is_note(text(part, "text")) {
+                        continue;
                     }
                     summary.push_str(text(part, "text"));
                 }

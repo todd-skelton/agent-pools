@@ -528,8 +528,9 @@ fn a_codex_request_is_served_by_a_claude_account() {
     assert_eq!(sent.headers["accept"], "application/json");
     assert_eq!(sent.headers["accept-encoding"], "gzip, deflate, br, zstd");
     assert_eq!(sent.headers["connection"], "keep-alive");
-    assert_eq!(sent.headers["anthropic-beta"], "claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,oauth-2025-04-20,fallback-credit-2026-06-01,extended-cache-ttl-2025-04-11");
+    assert_eq!(sent.headers["anthropic-beta"], "claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,oauth-2025-04-20,fallback-credit-2026-06-01,server-side-fallback-2026-07-01,extended-cache-ttl-2025-04-11");
     let body = pool.sent_json(0);
+    assert_eq!(body["fallbacks"], "default");
     assert_eq!(
         (&body["model"], &body["stream"]),
         (&json!(OPUS), &json!(true))

@@ -14,7 +14,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Call, Failed, Operation, Picked, Protocol, Shared};
+use super::{refusal, Call, Failed, Operation, Picked, Protocol, Shared};
 use crate::account_runtime::SessionIdentity;
 use crate::usage::{merge_usage, TokenUsage, UsageRecord};
 
@@ -167,7 +167,24 @@ impl Meter {
             (Protocol::Claude, "message_start") => {
                 merge_usage(&mut open.seen, &event["message"]["usage"])
             }
-            (Protocol::Claude, "message_delta") => merge_usage(&mut open.seen, &event["usage"]),
+            (Protocol::Claude, "content_block_start") => {
+                let block = &event["content_block"];
+                if block["type"] == "fallback" {
+                    let category = block["trigger"]["category"].as_str();
+                    open.record.refusal = Some(refusal::recorded(category));
+                    open.record.served_by = block["to"]["model"].as_str().map(String::from);
+                }
+            }
+            (Protocol::Claude, "message_delta") => {
+                merge_usage(&mut open.seen, &event["usage"]);
+                if let Some(model) = refusal::served_by(event) {
+                    open.record.served_by = Some(model.into());
+                }
+                if let Some(category) = refusal::claude_refusal(event) {
+                    open.record.refusal = Some(refusal::recorded(category));
+                    open.record.served_by = None;
+                }
+            }
             (Protocol::Claude, "message_stop") => {
                 let tokens = TokenUsage::claude(&open.seen);
                 self.end(None, tokens);
@@ -201,9 +218,20 @@ impl Meter {
         struct Answer {
             #[serde(default)]
             usage: Value,
+            #[serde(default)]
+            stop_reason: Value,
+            #[serde(default)]
+            stop_details: Value,
         }
-        let Some(open) = &self.0 else { return };
-        let Answer { usage } = serde_json::from_slice(answer).unwrap_or_default();
+        let Some(open) = &mut self.0 else { return };
+        let Answer {
+            usage,
+            stop_reason,
+            stop_details,
+        } = serde_json::from_slice(answer).unwrap_or_default();
+        if open.from == Protocol::Claude && stop_reason == "refusal" {
+            open.record.refusal = Some(refusal::recorded(stop_details["category"].as_str()));
+        }
         let tokens = match open.from {
             Protocol::Claude => TokenUsage::claude(&usage),
             Protocol::Codex => TokenUsage::codex(&usage),
@@ -214,6 +242,9 @@ impl Meter {
     /// Record the failure, and hand it on.
     pub(super) fn failed(&mut self, failed: Failed) -> Failed {
         let status = failed.failure.error.http_status;
+        if let (Some(open), Some(code)) = (&mut self.0, refusal::openai_refusal(&failed.error)) {
+            open.record.refusal = Some(code.into());
+        }
         self.end_early(if status == 0 { NO_STATUS } else { status });
         failed
     }

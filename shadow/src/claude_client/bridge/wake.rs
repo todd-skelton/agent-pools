@@ -254,7 +254,7 @@ async fn watch(program: &str, thread: &str, (pid, started): (u32, Value), label:
     queue(program, &["queue", "--resume"], thread, &message).await
 }
 
-async fn queue(program: &str, how: &[&str], thread: &str, message: &str) -> Result<(), String> {
+pub(super) async fn queue(program: &str, how: &[&str], thread: &str, message: &str) -> Result<(), String> {
     let (thread, message) = (format!("--thread={thread}"), format!("--message={message}"));
     let mut tries = 1;
     loop {

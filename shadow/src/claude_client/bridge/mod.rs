@@ -13,6 +13,7 @@
 //! | [`programs`] | either | finds the apps' commands |
 //! | [`hook`] | both apps, after each tool call (`bridge hook`) | gives a running turn the messages queued for it, and news of the quota |
 //! | [`tools`] | the splitter, at startup | puts the MCP server in both apps' settings, once |
+//! | [`refused`] | the splitter | starts a Codex thread again, once, that stopped because a model declined |
 //! | [`wake`] | the splitter; a Codex thread's shell (`bridge wake`) | has the end of a subagent or a background command start a Codex thread's next turn |
 //!
 //! Every machine registered with the pool may send, unless `splitter.json` says otherwise: the
@@ -23,6 +24,7 @@ pub(super) mod archive;
 mod local;
 mod mcp;
 mod programs;
+pub(super) mod refused;
 mod restart;
 pub(super) mod tools;
 mod transfer;

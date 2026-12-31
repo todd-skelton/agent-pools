@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use common::{diff, golden};
 use pool_core::{js, ledger};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[test]
 fn rows_configs_and_clients_match_agent_pools() {
@@ -43,4 +43,17 @@ fn rows_configs_and_clients_match_agent_pools() {
         }
     }
     assert!(failures.is_empty(), "{} differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn a_refusal_and_the_model_that_answered_instead_are_kept() {
+    let record = |more: serde_json::Value| {
+        let mut record = json!({"timestamp": "2026-12-31T00:00:00Z", "provider": "claude", "model": "claude-opus-5-6"});
+        record.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        pool_core::ledger::ledger_row(&record, &Default::default()).unwrap()
+    };
+    let row = record(json!({"refusal": "cyber", "served_by": "claude-opus-4-8"}));
+    assert_eq!((&row["ref"], &row["by"]), (&json!("cyber"), &json!("claude-opus-4-8")));
+    let row = record(json!({}));
+    assert_eq!((row.get("ref"), row.get("by")), (None, None));
 }

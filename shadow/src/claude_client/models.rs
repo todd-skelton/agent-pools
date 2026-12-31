@@ -13,6 +13,8 @@ use std::{
 };
 
 const STATE: &str = "model-picker-state.json";
+/// Claude Code's own setting.
+const SWITCH: &str = "switchModelsOnFlag";
 const LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 fn invalid(message: &str) -> std::io::Error {
@@ -135,13 +137,57 @@ fn reconcile_windows(settings: &mut Value, owned: &BTreeMap<String, u64>, desire
     Ok(kept)
 }
 
-/// The `availableModels` the pool's visibility policy asks for: each shown model's plain id
-/// and its picker choices. `None` while the pool shows every model.
+/// The models Claude Code goes on with when `model`'s safeguards flag a request, one for each kind
+/// (<https://code.claude.com/docs/en/model-config#automatic-model-fallback>). Without one of them on
+/// the list the session stops with the refusal.
+fn fallbacks(model: &str) -> &'static [&'static str] {
+    match model {
+        "claude-fable-5-2" => &["claude-opus-4-8", "claude-opus-5", "claude-fable-5-1"],
+        "claude-opus-5-6" => &["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"],
+        "claude-fable-5-1" | "claude-fable-5" | "claude-opus-5-5" => &["claude-opus-4-8", "claude-opus-5"],
+        "claude-opus-5" => &["claude-opus-4-8"],
+        "claude-sonnet-5-6" => &["claude-sonnet-5", "claude-sonnet-5-5"],
+        "claude-sonnet-5-5" => &["claude-sonnet-5"],
+        _ => &[],
+    }
+}
+
+/// Has Claude Code switch models after a flagged request without asking, which would stop a session
+/// nobody watches. Answers whether the setting is this program's: only one the user never set is, and
+/// one the user changes is theirs from then on.
+fn reconcile_switch(settings: &mut Value, owned: Option<bool>, disable: bool) -> Option<bool> {
+    let root = settings.as_object_mut().unwrap();
+    let ours = match owned {
+        None => !root.contains_key(SWITCH),
+        Some(ours) => ours && root.get(SWITCH) == Some(&Value::Bool(true)),
+    };
+    if disable {
+        if ours && owned.is_some() {
+            root.remove(SWITCH);
+        }
+        return None;
+    }
+    if ours {
+        root.insert(SWITCH.into(), json!(true));
+    }
+    Some(ours)
+}
+
+/// The `availableModels` the pool's visibility policy asks for: each shown model's plain id, what
+/// Claude Code falls back to from it, and its picker choices. `None` while the pool shows every model.
 fn allowlist(catalog: &Catalog) -> Option<Value> {
     if !catalog.hides_any() {
         return None;
     }
     let mut ids: Vec<String> = catalog.shown().map(|m| m.id.clone()).collect();
+    // Claude Code moves a flagged request only to a model on this list.
+    for model in catalog.shown() {
+        for fallback in fallbacks(&model.id) {
+            if !ids.iter().any(|id| id == fallback) {
+                ids.push(fallback.to_string());
+            }
+        }
+    }
     ids.extend(catalog.picker()["options"].as_array().into_iter().flatten().filter_map(|o| o["model"].as_str().map(str::to_string)));
     Some(json!(ids))
 }
@@ -451,6 +497,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         .and_then(|s| s["hadModelSettings"].as_bool())
         .unwrap_or_else(|| settings.get("modelSettings").is_some());
     let owned_allowlist = previous.as_ref().and_then(|s| s.get("availableModels")).filter(|v| v.is_object()).cloned();
+    let owned_switch = previous.as_ref().and_then(|s| s[SWITCH].as_bool());
     let next_state = if let Some(catalog) = &catalog {
         settings["modelPicker"] = catalog.picker();
         let windows = reconcile_windows(&mut settings, &owned_windows, &compact_windows(catalog), had_model_settings)?;
@@ -459,6 +506,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         if let Some(allowed) = allowed {
             state["availableModels"] = allowed;
         }
+        state[SWITCH] = json!(reconcile_switch(&mut settings, owned_switch, false));
         Some(state)
     } else {
         if previous.is_none() {
@@ -471,6 +519,7 @@ fn install(profile: &Path, config: &Path, catalog: Option<Catalog>) -> std::io::
         }
         reconcile_windows(&mut settings, &owned_windows, &BTreeMap::new(), had_model_settings)?;
         reconcile_allowlist(&mut settings, owned_allowlist.as_ref(), None, true);
+        reconcile_switch(&mut settings, owned_switch, true);
         None
     };
     private::directory(profile)?;
@@ -747,6 +796,31 @@ mod tests {
     }
 
     #[test]
+    fn a_flagged_request_can_go_on_without_asking_unless_the_user_chose_otherwise() {
+        let model = |id: &str, family: &str| json!({"id":id,"provider":"anthropic","efforts":["high"],"admittedEfforts":["high"],"hidden":family == "x"});
+        let catalog: Catalog = serde_json::from_value(json!({"schema":pools_gateway::model_catalog::SCHEMA,"generatedAt":null,
+            "models":[model("claude-opus-5-6", ""), model("claude-sonnet-5-6", "x")]})).unwrap();
+        let list = allowlist(&catalog).unwrap();
+        let list: Vec<&str> = list.as_array().unwrap().iter().filter_map(Value::as_str).filter(|id| !id.starts_with("pool--")).collect();
+        assert_eq!(list, ["claude-opus-5-6", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"]);
+
+        let mut settings = json!({});
+        assert_eq!(reconcile_switch(&mut settings, None, false), Some(true));
+        assert_eq!(settings, json!({"switchModelsOnFlag": true}));
+        assert_eq!(reconcile_switch(&mut settings, Some(true), true), None);
+        assert_eq!(settings, json!({}));
+        // Taken out or changed by the user after it was set, or there before.
+        assert_eq!(reconcile_switch(&mut settings, Some(true), false), Some(false));
+        assert_eq!(settings, json!({}));
+        for (chosen, owned) in [(false, Some(true)), (false, None), (true, None)] {
+            let mut settings = json!({"switchModelsOnFlag": chosen});
+            assert_eq!(reconcile_switch(&mut settings, owned, false), Some(false));
+            reconcile_switch(&mut settings, Some(false), true);
+            assert_eq!(settings, json!({"switchModelsOnFlag": chosen}));
+        }
+    }
+
+    #[test]
     fn an_allowlist_the_pool_added_is_removed_on_disable() {
         let root = std::env::temp_dir().join(format!("claude-model-visibility-{}", uuid::Uuid::new_v4().simple()));
         let profile = root.join("client");
@@ -807,6 +881,7 @@ mod tests {
         install(&profile, &config, Some(c.clone())).unwrap();
         let mut actual = crate::live::read_json(&config.join("settings.json")).unwrap();
         actual.as_object_mut().unwrap().remove("modelPicker");
+        assert_eq!(actual.as_object_mut().unwrap().remove(SWITCH), Some(json!(true)));
         assert_eq!(actual, settings);
         assert_eq!(
             std::fs::read_to_string(config.join(".claude.json")).unwrap(),

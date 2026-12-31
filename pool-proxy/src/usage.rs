@@ -91,6 +91,10 @@ pub struct UsageRecord {
     pub response_service_tier: Option<String>,
     /// The status of a failure.
     pub failure: Option<u16>,
+    /// The category of a refusal, also of one after which Claude fell back by itself.
+    pub refusal: Option<String>,
+    /// The model Claude fell back to, when that one answered.
+    pub served_by: Option<String>,
     pub tokens: TokenUsage,
     /// The provider's. Only those about quotas get into the record.
     pub response_headers: HeaderMap,
@@ -122,6 +126,8 @@ impl UsageRecord {
             ("reasoning_effort", &self.reasoning_effort),
             ("service_tier", &self.service_tier),
             ("response_service_tier", &self.response_service_tier),
+            ("refusal", &self.refusal),
+            ("served_by", &self.served_by),
         ] {
             if let Some(value) = value
                 .as_deref()
