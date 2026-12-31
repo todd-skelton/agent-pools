@@ -93,7 +93,7 @@ pub fn control_endpoint(method: &Method, path: &str) -> Option<&'static str> {
     }
 }
 
-/// The user's own claude.ai artifacts, which Claude Code lists, reads and publishes with the
+/// The user's own claude.ai artifacts, which Claude Code lists, reads, publishes and deletes with the
 /// session's login: the `claude-artifacts` MCP server and the built-in Artifact tool's calls. They
 /// store pages and are no inference. Only the services Claude Code names (2.1.358) are let through.
 fn artifact_endpoint(method: &Method, path: &str) -> Option<&'static str> {
@@ -134,12 +134,12 @@ fn artifact_endpoint(method: &Method, path: &str) -> Option<&'static str> {
     let mut parts = path.strip_prefix("/api/frame/")?.split('/');
     let service = parts.next()?;
     let rest: Vec<_> = parts.collect();
-    // The Artifact tool reads an artifact at its ID alone: a UUID, or the short form in its link.
+    // The Artifact tool reads and deletes an artifact at its ID alone: a UUID, or the short form in its link.
     let artifact = |s: &str| {
         (s.len() == 36 && uuid::Uuid::try_parse(s).is_ok())
             || ((20..=24).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric()))
     };
-    if *method == Method::GET && rest.is_empty() && artifact(service) {
+    if matches!(*method, Method::GET | Method::DELETE) && rest.is_empty() && artifact(service) {
         return Some("/api/frame/:artifact");
     }
     let endpoint = FRAME.iter().find(|(name, _)| *name == service)?.1;
@@ -395,10 +395,13 @@ mod tests {
         // One artifact, by either form of its ID.
         for artifact in ["24f0d3ba-bca4-412c-8d9f-e15629528e45", "5ZaDgugmzcLs8xyEuwtcw6"] {
             let path = format!("/api/frame/{artifact}");
-            assert_eq!(control_endpoint(&Method::GET, &path), Some("/api/frame/:artifact"));
-            assert_eq!(classify(&Method::POST, &path), Route::Unsupported);
-            assert_eq!(classify(&Method::DELETE, &path), Route::Unsupported);
-            assert_eq!(classify(&Method::GET, &format!("{path}/messages")), Route::Unsupported);
+            for method in [Method::GET, Method::DELETE] {
+                assert_eq!(control_endpoint(&method, &path), Some("/api/frame/:artifact"), "{method} {path}");
+                assert_eq!(classify(&method, &format!("{path}/messages")), Route::Unsupported, "{method} {path}/messages");
+            }
+            for method in [Method::POST, Method::PUT, Method::PATCH] {
+                assert_eq!(classify(&method, &path), Route::Unsupported, "{method} {path}");
+            }
         }
         assert_eq!(control_endpoint(&Method::PUT, "/api/artifacts/mcp/pre-publish/private"), Some("/api/artifacts/mcp/pre-publish/:upload"));
         for (method, path) in [
