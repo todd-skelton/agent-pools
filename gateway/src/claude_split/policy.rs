@@ -133,8 +133,16 @@ fn artifact_endpoint(method: &Method, path: &str) -> Option<&'static str> {
     }
     let mut parts = path.strip_prefix("/api/frame/")?.split('/');
     let service = parts.next()?;
-    let endpoint = FRAME.iter().find(|(name, _)| *name == service)?.1;
     let rest: Vec<_> = parts.collect();
+    // The Artifact tool reads an artifact at its ID alone: a UUID, or the short form in its link.
+    let artifact = |s: &str| {
+        (s.len() == 36 && uuid::Uuid::try_parse(s).is_ok())
+            || ((20..=24).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+    };
+    if *method == Method::GET && rest.is_empty() && artifact(service) {
+        return Some("/api/frame/:artifact");
+    }
+    let endpoint = FRAME.iter().find(|(name, _)| *name == service)?.1;
     (rest.len() <= 4 && rest.iter().all(|p| part(p))).then_some(endpoint)
 }
 
@@ -384,6 +392,14 @@ mod tests {
             assert_eq!(classify(&method, path), Route::Control, "{method} {path}");
         }
         assert_eq!(control_endpoint(&Method::GET, "/api/frame/read/private-slug"), Some("/api/frame/read"));
+        // One artifact, by either form of its ID.
+        for artifact in ["24f0d3ba-bca4-412c-8d9f-e15629528e45", "5ZaDgugmzcLs8xyEuwtcw6"] {
+            let path = format!("/api/frame/{artifact}");
+            assert_eq!(control_endpoint(&Method::GET, &path), Some("/api/frame/:artifact"));
+            assert_eq!(classify(&Method::POST, &path), Route::Unsupported);
+            assert_eq!(classify(&Method::DELETE, &path), Route::Unsupported);
+            assert_eq!(classify(&Method::GET, &format!("{path}/messages")), Route::Unsupported);
+        }
         assert_eq!(control_endpoint(&Method::PUT, "/api/artifacts/mcp/pre-publish/private"), Some("/api/artifacts/mcp/pre-publish/:upload"));
         for (method, path) in [
             (Method::PUT, "/api/artifacts/mcp"),
@@ -395,6 +411,7 @@ mod tests {
             (Method::POST, "/api/frame"),
             (Method::POST, "/api/frame/"),
             (Method::POST, "/api/frame/messages"),
+            (Method::GET, "/api/frame/messages"),
             (Method::POST, "/api/frame/framesx"),
             (Method::GET, "/api/frame/read/"),
             (Method::GET, "/api/frame/read/a%2fb"),
