@@ -2145,7 +2145,8 @@ The CLI's notice configuration and metrics export, read-only session history, an
 session archival also have explicit method-scoped control routes; session creation/events
 on the managed-agent API remain denied.
 The user's claude.ai artifacts (the `claude-artifacts` MCP server and the built-in Artifact tool's
-`/api/frame/` services, by name) go to the signed-in account that owns them; an unnamed service there is refused.
+`/api/frame/` services, by name, and its read of one artifact by ID) go to the signed-in account that owns them; an
+unnamed service there is refused.
 The frame-contract lookup, plugin directory and MCP server catalog are read-only control routes. The exact
 session MCP endpoint permits its HTTP discovery/tool calls, event stream and teardown with
 the original first-party identity, not the pool key; neighboring session/agent-proxy paths
